@@ -684,6 +684,7 @@ callback (200 when ready, 503 otherwise)."
                                 "channels" (map 'vector #'channel-object
                                                 (getf report :channels))
                                 "heartbeat" (json-value (getf report :heartbeat))
+                                "assertion_deriver" (not (null (getf report :assertion-deriver)))
                                 "persistence" (json-value (getf report :persistence))
                                 "providers" (json-value (getf report :providers))
                                 "writes" (json-value (getf report :writes))))))

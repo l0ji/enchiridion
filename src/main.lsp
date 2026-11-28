@@ -1130,6 +1130,7 @@ heartbeat thread is dead."
                                   (enchiridion.supervisor:supervisor-started supervisor)))
                 :channels rows
                 :heartbeat heartbeat
+                :assertion-deriver (not (null enchiridion.memory:*assertion-deriver*))
                 :persistence (persistence-health)
                 :providers (provider-health context)
                 :writes (enchiridion.supervisor:supervisor-write-report)))))))

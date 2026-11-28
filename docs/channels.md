@@ -111,6 +111,7 @@ curl -sS -X POST http://127.0.0.1:8787/message \
     "running": false,
     "report": "idle"
   },
+  "assertion_deriver": true,
   "persistence": {"failures": 0, "last": null},
   "providers": {"state": "done", "report": ""},
   "writes": {"ok": true, "report": "", "age": 0}

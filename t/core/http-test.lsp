@@ -307,7 +307,7 @@ before this is reached"
   (testing "a live process answers with what it knows"
     (let ((service (service-with
                     :health (lambda ()
-                              (list :ok-p t :uptime 812
+                              (list :ok-p t :uptime 812 :assertion-deriver t
                                     :channels (list (list :name "http"
                                                           :state "live"
                                                           :enabled t)))))))
@@ -317,6 +317,7 @@ before this is reached"
         (let ((data (json-of body)))
           (ok (eq t (gethash "ok" data)))
           (ok (eql 812 (gethash "uptime" data)))
+          (ok (eq t (gethash "assertion_deriver" data)))
           (ok (= 1 (length (gethash "channels" data))))))))
   (testing "a process that is not running says so with 503"
     (multiple-value-bind (status body)
@@ -346,6 +347,9 @@ before this is reached"
         (let ((data (json-of body)))
           (ok (null (gethash "ok" data)))
           (ok (null (gethash "ready" data)))
+          (multiple-value-bind (deriver present-p) (gethash "assertion_deriver" data)
+            (ok present-p)
+            (ok (null deriver)))
           (ok (equal "channel fluxer is failed"
                      (aref (gethash "reasons" data) 0)))
           (testing "the heartbeat is an object, not an array"

@@ -1412,6 +1412,7 @@ file a block is backed by."
          (getf report :tail-tasks) enchiridion.memory:*tail-min-n* (getf report :tail-pending))
     (say "canary families: ~D/~D"
          (length (getf report :families)) enchiridion.memory:*canary-min-families*)
+    (say "T2 preflight checks this process, not a running supervisor.")
     (say "assertion deriver: ~:[not installed~;installed~]" enchiridion.memory:*assertion-deriver*)
     (cond
       ((getf report :missing) (say "missing: ~{~(~A~)~^, ~}" (getf report :missing)))

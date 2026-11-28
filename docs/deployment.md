@@ -68,6 +68,10 @@ After editing `config.lsp` or `.env`, run `docker compose up -d
 --force-recreate`. Use `docker compose stop` to stop without losing state
 (`docker compose down -v` deletes the volume).
 
+In `/health`, `assertion_deriver` shows whether the running service loaded the
+T2 memory deriver. It does not test model requests. `enchiridion memory
+preflight` inspects the CLI process itself, not the running service.
+
 ### Running CLI commands inside the container
 
 Commands that load `config.lsp` need `ENCHIRIDION_CONFIG` passed explicitly,

@@ -142,10 +142,10 @@ Default `:block-limits`: `(:persona 6000 :operator 1600 :world 3000 :adapt 1200
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `:t2-enabled` | `t` | Allow scheduled T2 promotion passes |
-| `:t2-interval-seconds` | `86400` | Normal interval between passes |
+| `:t2-interval-seconds` | `21600` | Normal interval between passes |
 | `:t2-frozen-interval-seconds` | `604800` | Slowdown interval while quarantined |
 | `:t2-episode-threshold` | `200` | New episodes that trigger a pass early |
-| `:t2-max-episodes-per-tick` | `5` | Episodes derived per tick |
+| `:t2-max-episodes-per-tick` | `25` | Episodes derived per tick |
 | `:t2-max-tokens-per-pass` | `2000000` | Rolling 24h token cap for T2 |
 | `:t2-deriver-max-tokens` | `16384` | Max tokens per derivation call |
 | `:t2-deriver-model` | `nil` | Derivation model (unset uses `:model-cheap`) |

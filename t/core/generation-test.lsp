@@ -1140,7 +1140,7 @@ shipped schedule."
       (ng (getf failed :recovered))
       (ok (string= "quarantined" (status-of store generation)))
       (let ((report (enchiridion.memory:run-t2-pass
-                     store :canaries (passing-canaries) :scorer #'assertion-scorer)))
+                     store :limit 1 :canaries (passing-canaries) :scorer #'assertion-scorer)))
         (ok (eq :building (getf report :outcome)))
         (ok (= 2 (generation-count store)))
         (ng (getf report :recovered))))))

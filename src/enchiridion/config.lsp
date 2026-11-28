@@ -180,9 +180,9 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:rerank nil)
     (:graph-limit 20000)
     (:t2-enabled t)
-    (:t2-interval-seconds 86400)
+    (:t2-interval-seconds 21600)
     (:t2-episode-threshold 200)
-    (:t2-max-episodes-per-tick 5)
+    (:t2-max-episodes-per-tick 25)
     (:t2-max-tokens-per-pass 2000000)
     ;; Higher reply cap for T2 deriver calls (reasoning models need headroom).
     (:t2-deriver-max-tokens 16384)

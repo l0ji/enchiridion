@@ -28,8 +28,8 @@
      (:allowed-users nil)            ; e.g. ("your-user-id")
      (:token-env "FLUXER_BOT_TOKEN")
      (:typing-wait-seconds 8)        ; wait for a sender who is typing
-     (:custom-status nil)            ; temporary public status
-     (:custom-status-user nil))      ; only this user may set it
+     (:custom-status t)              ; temporary public mood
+     (:custom-status-user nil))      ; optionally restrict status to one user
 
     :sleep
     ;; Background work during serve. NIL disables the schedule

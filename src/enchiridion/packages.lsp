@@ -361,7 +361,8 @@ before text reaches models, transcripts, or channels."))
   (:export
    #:register-builtin-tools #:file-index #:file-index-forms #:shell-run
    #:search-run #:block-ops #:memory-run #:meta-run #:presence-run
-   #:register-presence-tools #:web-fetch #:cap-result #:spill-path)
+   #:register-presence-tools #:+status-moods+ #:status-mood
+   #:web-fetch #:cap-result #:spill-path)
   (:documentation "Built-in tools with result capping and oversized-output spilling."))
 
 (defpackage #:enchiridion.plugin

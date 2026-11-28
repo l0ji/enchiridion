@@ -2,6 +2,17 @@
 
 (in-package #:enchiridion.tools.builtin)
 
+(defparameter +status-moods+
+  '("Curious" "Focused" "Pleased" "Concerned" "Reflective" "Calm"))
+
+(declaim (ftype (function (t) (or null string)) status-mood))
+
+(defun status-mood (value)
+  "Return the canonical public mood label for VALUE, or NIL."
+  (when (stringp value)
+    (find (string-trim '(#\Space #\Tab #\Newline #\Return) value)
+          +status-moods+ :test #'string-equal)))
+
 (declaim (ftype (function (t) t) presence-run))
 
 (defun presence-run (args)
@@ -29,7 +40,11 @@
   (list
    (enchiridion.tools:make-tool
     :name "presence"
-    :description "Propose a short, public custom status for the agent's Fluxer presence, or clear it. One line, at most 128 characters. The Fluxer channel validates, rate limits, deduplicates and expires it; never propose private reasoning, message content, or secrets."
+    :description (format nil "Propose a public Fluxer mood: ~{~A~^, ~}. ~
+                              Only the configured status user can request custom text ~
+                              (one line, at most 128 characters). Use clear to propose removing it. ~
+                              Never propose message content, private reasoning, or secrets."
+                         +status-moods+)
     :schema '(:object :properties ((:text :string) (:clear :boolean)))
     :handler #'presence-run)))
 

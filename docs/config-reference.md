@@ -80,8 +80,8 @@ field by field.
 | `:fluxer` | `:allowed-users` | `nil` | List of allowed string user IDs (empty admits nobody) |
 | `:fluxer` | `:token-env` | `"FLUXER_BOT_TOKEN"` | Env var for bot token |
 | `:fluxer` | `:typing-wait-seconds` | `8` | Maximum wait for a typing sender before sending a ready reply (`0` to `30`, `0` disables) |
-| `:fluxer` | `:custom-status` | `nil` | Allow agent to propose a temporary profile status |
-| `:fluxer` | `:custom-status-user` | sole allowed user | User ID whose turns may set status (required if >1 allowed user) |
+| `:fluxer` | `:custom-status` | `t` | Publish a temporary public mood after replies |
+| `:fluxer` | `:custom-status-user` | `nil` | Restrict updates to one allowed user and permit custom text |
 | `:fluxer` | `:custom-status-ttl-seconds` | `300` | Status lifetime before clearing |
 | `:fluxer` | `:custom-status-cooldown-seconds` | `60` | Minimum seconds between status changes (`0` disables) |
 

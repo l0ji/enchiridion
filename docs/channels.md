@@ -167,20 +167,14 @@ dropped.
 
 ### Custom status
 
-Optionally let the agent set a short temporary status on its Fluxer profile:
+After a successful reply, Fluxer can show the agent's mood on its public profile.
+By default, it uses fixed labels such as `Curious`, `Focused`, and `Concerned`,
+never text from the conversation. Status updates are rate-limited and expire
+after five minutes by default. Unless you set `:custom-status-user`, a reply to
+any allowed user can update the mood.
 
-```lisp
-(:fluxer
- (:enabled t)
- (:allowed-users ("123456789012345678"))
- (:custom-status t)
- (:custom-status-user "123456789012345678") ; required if >1 allowed user
- (:custom-status-ttl-seconds 300)
- (:custom-status-cooldown-seconds 60))
-```
-
-The agent proposes status text via its `presence` tool; the channel publishes it
-*after* delivering the reply, enforces a single line of ≤128 characters
-(scrubbed for secrets and control characters), and clears it after the TTL. Only
-the named operator's turns can change the status; permission to send direct
-messages does not grant permission to set the profile status.
+Set `:custom-status nil` in `:fluxer` to turn this off. Set
+`:custom-status-user` to an allowed user ID to limit updates to that user and
+permit custom status requests. The channel accepts one line of up to 128
+characters and rejects embedded control characters or text the secret scrubber
+would redact.

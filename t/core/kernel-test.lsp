@@ -90,6 +90,22 @@
     (ng (search enchiridion.kernel::+live-style-note+
                 (enchiridion.llm:message-content (first (fake-backend-transcript backend)))))))
 
+(deftest fluxer-mood-guidance-follows-configuration-and-tool-budget ()
+  (let ((agent (enchiridion.kernel:make-agent :tool-rounds 2))
+        (enchiridion:*config* nil))
+    (flet ((prompt (channel tools)
+             (enchiridion.kernel::turn-prompt-text agent tools channel t nil nil)))
+      (ok (search "Curious, Focused" (prompt :fluxer t)))
+      (ng (search "On request" (prompt :fluxer t)))
+      (ng (search "use presence" (prompt :cli t)))
+      (ng (search "use presence" (prompt :fluxer nil)))
+      (let ((enchiridion:*config* '(:channels (:fluxer (:custom-status-user "u-1")))))
+        (ok (search "On request, propose one short public line" (prompt :fluxer t))))
+      (let ((enchiridion:*config* '(:channels (:fluxer (:custom-status nil)))))
+        (ng (search "use presence" (prompt :fluxer t))))
+      (setf (enchiridion.kernel::agent-tool-rounds agent) 0)
+      (ng (search "use presence" (prompt :fluxer t))))))
+
 (deftest opencode-deepseek-replays-only-the-current-tool-rounds ()
   (let* ((directory (merge-pathnames (format nil "enchiridion-replay-~D/"
                                             (random most-positive-fixnum))

@@ -189,6 +189,18 @@ calls. When it answers a follow-up, reply directly rather than repeating work.")
         (format stream "~%~%~A" +steer-note+))
       (when reuse-p
         (format stream "~%~%~A" +reuse-note+))
+      (when (and tools (plusp (agent-tool-rounds agent)) (eq channel :fluxer))
+        (let* ((options (enchiridion:channel-config :fluxer))
+               (operator (getf options :custom-status-user)))
+          (when (getf options :custom-status)
+            (format stream "~%~%Before replying, use presence once to express your conversational mood. ~
+                            Use one public label: ~{~A~^, ~}. ~
+                            If staying silent, do not call presence. ~
+                            Do not include conversation details or mention the status in your reply."
+                    enchiridion.tools.builtin:+status-moods+)
+            (when (and (stringp operator) (not (blank-text-p operator)))
+              (format stream " On request, propose one short public line instead. ~
+                              Only the configured status user's turns can update the profile.")))))
       (when tools
         (format stream "~%~%Tool budget: ~D rounds per turn. A round may contain multiple tool calls."
                 (agent-tool-rounds agent)))

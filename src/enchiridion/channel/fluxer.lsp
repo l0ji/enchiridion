@@ -946,18 +946,20 @@ Merges a section plist over the active config key-by-key so partial overrides pr
 (declaim (ftype (function (fluxer-channel) boolean) channel-custom-status-p))
 
 (defun channel-custom-status-p (channel)
-  "Return T when :CUSTOM-STATUS is explicitly enabled for CHANNEL (default NIL)."
+  "Return T unless :CUSTOM-STATUS is disabled for CHANNEL."
   (not (null (getf (channel-options channel) :custom-status))))
+
+(declaim (ftype (function (fluxer-channel) (or null string)) channel-status-user))
+
+(defun channel-status-user (channel)
+  (non-blank-string (getf (channel-options channel) :custom-status-user)))
 
 (declaim (ftype (function (fluxer-channel) (or null string))
                 custom-status-operator))
 
 (defun custom-status-operator (channel)
-  "Return the user ID permitted to update CHANNEL's custom status, or NIL.
-Uses :CUSTOM-STATUS-USER if allowlisted; otherwise the sole allowlisted user if there is exactly one.
-Multiple allowlisted users without an explicit :CUSTOM-STATUS-USER permits nobody."
-  (let ((configured (non-blank-string
-                     (getf (channel-options channel) :custom-status-user)))
+  "Return the allowlisted status operator, inferring the sole user without a pin."
+  (let ((configured (channel-status-user channel))
         (allowed (channel-allowlist channel)))
     (if configured
         (and (allowed-p allowed configured) configured)
@@ -1248,9 +1250,9 @@ Holds STATUS-LOCK across the socket write to preserve wire ordering and prevent 
 
 (defun propose-custom-status (channel proposal &key (now (get-universal-time))
                                                 author)
-  "Propose PROPOSAL (string, :CLEAR, or NIL) as CHANNEL's custom status, enforcing opt-in,
-operator authorization (when AUTHOR is given), validation, cooldown, and deduplication.
-Returns (:outcome KEYWORD :reason STRING-OR-NIL :sent BOOL)."
+  "Propose PROPOSAL (string, :CLEAR, or NIL) as CHANNEL's custom status.
+When AUTHOR is given, require the operator or an allowlisted user proposing a
+fixed mood with no pin. Returns (:outcome KEYWORD :reason STRING-OR-NIL :sent BOOL)."
   (cond
     ((null proposal)
      (list :outcome :unchanged :reason nil :sent nil))
@@ -1258,7 +1260,11 @@ Returns (:outcome KEYWORD :reason STRING-OR-NIL :sent BOOL)."
      (list :outcome :disabled
            :reason "the Fluxer channel is not opted in to a custom status."
            :sent nil))
-    ((and author (not (custom-status-author-p channel author)))
+    ((and author
+          (not (or (custom-status-author-p channel author)
+                   (and (enchiridion.tools.builtin:status-mood proposal)
+                        (not (channel-status-user channel))
+                        (allowed-p (channel-allowlist channel) author)))))
      (let ((reason (format nil "~A may not set the custom status." author)))
        (note "refused a custom status from ~A: not the operator." author)
        (list :outcome :refused :reason reason :sent nil)))
@@ -1272,6 +1278,18 @@ Returns (:outcome KEYWORD :reason STRING-OR-NIL :sent BOOL)."
            (progn
              (note "refused a custom status proposal: ~A" reason)
              (list :outcome :refused :reason reason :sent nil)))))))
+
+(declaim (ftype (function (fluxer-channel enchiridion.channel:msg t) (or null list))
+                publish-turn-status))
+
+(defun publish-turn-status (channel message status)
+  "Publish a delivered turn's status, requiring a fixed mood for unpinned text."
+  (when (and status (channel-custom-status-p channel))
+    (let ((mood (enchiridion.tools.builtin:status-mood status)))
+      (if (or mood (eq status :clear) (channel-status-user channel))
+          (propose-custom-status channel (or mood status)
+                                 :author (enchiridion.channel:msg-author message))
+          (note "refused a custom status proposal: use a public mood label.")))))
 
 (declaim (ftype (function (fluxer-channel &key (:now integer)) list)
                 expire-custom-status))
@@ -2009,11 +2027,8 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
                                          :reply-to (reply-anchor data))
                              (when route
                                (enchiridion.channel:remember-turn-work reuse route (getf result :work)))
-                             (when (getf result :status)
-                               (ignore-errors
-                                 (propose-custom-status
-                                  channel (getf result :status)
-                                  :author (enchiridion.channel:msg-author message))))
+                             (ignore-errors
+                               (publish-turn-status channel message (getf result :status)))
                              t)
                          (error (condition)
                            (note "the reply for ~A did not finish: ~A"

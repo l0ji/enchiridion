@@ -922,7 +922,8 @@ Merges a section plist over the active config key-by-key so partial overrides pr
   (let ((config (fluxer-channel-config channel)))
     (cond
       ((null config) (enchiridion:channel-config :fluxer))
-      ((getf config :channels) (enchiridion:channel-config :fluxer config))
+      ((enchiridion:sectioned-config-p config)
+       (enchiridion:channel-config :fluxer config))
       (t (let ((options (enchiridion:channel-config :fluxer)))
            (loop for (key value) on config by #'cddr
                  do (setf (getf options key) value))

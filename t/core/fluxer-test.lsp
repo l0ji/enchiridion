@@ -64,6 +64,32 @@ message: the frame tests do that once, at the edge.")
                     :config '(:channels (:fluxer (:enabled t)
                                                  (:allowed-users ("u-8")))))))
       (ok (equal '("u-8") (enchiridion.channel.fluxer::channel-allowlist channel)))))
+  (testing "the sectioned shape config.example.lsp uses is a whole configuration"
+    ;; Six :LLM entries put :CHANNELS in a value position for GETF, and the
+    ;; 21-element list then failed as a malformed property list.
+    (let ((channel
+            (enchiridion.channel.fluxer:make-fluxer-channel
+             :config '(:llm (:provider nil)
+                            (:model-primary "m")
+                            (:model-cheap "m")
+                            (:model-sleep "m")
+                            (:max-tokens 1024)
+                            (:providers-ttl-seconds 86400)
+                            :channels
+                            (:http (:enabled nil))
+                            (:fluxer (:enabled t)
+                                     (:allowed-users ("u-9"))
+                                     (:token-env "FLUXER_SECTIONED_TOKEN"))
+                            :sleep (:enabled t) (:interval-seconds 900)
+                            :budget (:max-tokens-per-tick 1000)
+                                    (:max-tokens-per-day 2000)
+                            :memory (:t2-enabled t)
+                                    (:t2-interval-seconds 86400)
+                                    (:t2-max-episodes-per-tick 5)
+                                    (:t2-deriver-max-tokens 32768)))))
+      (ok (equal '("u-9") (enchiridion.channel.fluxer::channel-allowlist channel)))
+      (ok (string= "FLUXER_SECTIONED_TOKEN"
+                   (enchiridion.channel.fluxer::channel-token-env channel)))))
   (testing "a section that names no allowlist admits nobody"
     (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel
                     :config '(:enabled t))))

@@ -485,16 +485,7 @@ When REFRESH-MODELS is T (used by ASK), refresh stale provider catalogs first."
                     :timeout 30
                     :log (merge-pathnames "broker.log"
                                           (uiop:ensure-directory-pathname
-                                           (enchiridion:run-directory))))))
-         (agent (when (requirement-p requirements :agent)
-                  (enchiridion.kernel:make-agent
-                   :name "default"
-                   :backend backend
-                   :directory directory
-                   :budget (agent-budget-plist config)
-                   :tool-rounds tool-rounds
-                   :store store
-                   :broker broker))))
+                                           (enchiridion:run-directory)))))))
     (when config
       (enchiridion.log:configure-logging :config config)
       (enchiridion.memory:configure-memory config))
@@ -505,7 +496,15 @@ When REFRESH-MODELS is T (used by ASK), refresh stale provider catalogs first."
                    :store store
                    :backend backend
                    :broker broker
-                   :agent agent
+                   :agent (when (requirement-p requirements :agent)
+                            (enchiridion.kernel:make-agent
+                             :name "default"
+                             :backend backend
+                             :directory directory
+                             :budget (agent-budget-plist config)
+                             :tool-rounds tool-rounds
+                             :store store
+                             :broker broker))
                    :generation (handler-case
                                    (enchiridion.memory:state-generation directory)
                                  (error () 0))))))

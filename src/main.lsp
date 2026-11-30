@@ -419,15 +419,22 @@ The T2 parser has a backend of its own, resolved with :T2-DERIVER-MAX-TOKENS as
 the reply cap: a reasoning model spent the turn's 4096 thinking and returned no
 text at all. Dense retrieval has its own endpoint and key, so a store can use an
 embeddings provider other than the chat one."
-  (setf enchiridion.memory:*assertion-deriver*
-        (when backend
-          (enchiridion.memory:make-model-assertion-deriver
-           (enchiridion.llm:resolve-backend
-            :config (enchiridion:config-with-llm-value
-                     config :max-tokens enchiridion.memory:*t2-deriver-max-tokens*)
-            :api-key key)
-           :model (or enchiridion.memory:*t2-deriver-model*
-                      (enchiridion:model-for :cheap)))))
+  (let ((deriver-model (or enchiridion.memory:*t2-deriver-model*
+                           (enchiridion:model-for :cheap))))
+    (setf enchiridion.memory:*assertion-deriver*
+          (when backend
+            (enchiridion.memory:make-model-assertion-deriver
+             (enchiridion.llm:resolve-backend
+              :config (enchiridion:config-with-llm-value
+                       config :max-tokens enchiridion.memory:*t2-deriver-max-tokens*)
+              :api-key key)
+             :model deriver-model)))
+    ;; Bulk derivation pays per output token, and a primary reasoning model
+    ;; spends thousands per episode. Say so rather than inherit it silently.
+    (when (and backend (null deriver-model))
+      (enchiridion.log:log-warn
+       :memory "the T2 deriver has no model of its own and uses the primary model (~A); set :t2-deriver-model to a cheap model that does not think at length"
+       (or (enchiridion:model-for :primary) "the provider default"))))
   (let ((settings enchiridion.memory::*memory-embed-settings*))
     (setf enchiridion.memory:*memory-embedder* nil)
     (when (getf settings :enabled)

@@ -1427,19 +1427,25 @@ Always returns NIL until the precondition evaluation sandbox is implemented."
 
 (defvar *derivation-tokens* nil
   "Token counter bound to 0 by BUILD-CANDIDATE; model-backed derivers add
-billed tokens here for the cost gate.")
+billed tokens here for the token budget and the cost gate.")
+
+(defvar *derivation-cost* nil
+  "Cost-weighted token counter bound to 0 by BUILD-CANDIDATE; model-backed
+derivers add input plus output at *T2-OUTPUT-TOKEN-WEIGHT* here.")
 
 (defparameter *assertion-deriver* nil
-  "Function (STORE EPISODE) -> (values ASSERTIONS CHANGE-EVENTS), or NIL when
-no deriver is installed (builder must not watermark un-derived episodes).")
+  "Function (STORE EPISODE) -> (values ASSERTIONS CHANGE-EVENTS TRUNCATED-P), or
+NIL when no deriver is installed (builder must not watermark un-derived
+episodes). TRUNCATED-P is T when the model's reply was cut off at the reply
+cap.")
 
 (defun assertions-for-episode (store episode)
-  "Derive (values ASSERTIONS CHANGE-EVENTS) from EPISODE via *ASSERTION-DERIVER*,
-or (values NIL NIL) when NIL. Derivers must attach episode-id, character span,
-provenance, authority, and run-id."
+  "Derive (values ASSERTIONS CHANGE-EVENTS TRUNCATED-P) from EPISODE via
+*ASSERTION-DERIVER*, or (values NIL NIL NIL) when NIL. Derivers must attach
+episode-id, character span, provenance, authority, and run-id."
   (if *assertion-deriver*
       (funcall *assertion-deriver* store episode)
-      (values nil nil)))
+      (values nil nil nil)))
 
 (defun assertion-from-row (row)
   "Return ROW, one assertions row as a plist, as an ASSERTION."

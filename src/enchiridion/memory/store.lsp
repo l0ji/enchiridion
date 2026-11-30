@@ -299,8 +299,9 @@ Rejects control characters and queries with no alphanumeric terms."
 
 ;;;; Opening and closing.
 
-(defparameter +schema-version+ 11
-  "Current schema version stored in PRAGMA user_version (v11: shadow canary proposals).
+(defparameter +schema-version+ 12
+  "Current schema version stored in PRAGMA user_version (v12: T2 derivation cache
+and cost-weighted generation totals).
 Bumped whenever an existing table, column, or FTS tokenizer changes so OPEN-STORE
 runs the idempotent schema/column/index migration path.")
 
@@ -308,6 +309,7 @@ runs the idempotent schema/column/index migration path.")
   '(("memory_state" "precision_reset_generation" "INTEGER")
     ("memory_state" "last_t2_episode" "INTEGER")
     ("generations" "episodes_derived" "INTEGER NOT NULL DEFAULT 0")
+    ("generations" "cost_used" "INTEGER NOT NULL DEFAULT 0")
     ("generations" "claim_owner" "TEXT NOT NULL DEFAULT ''")
     ("generations" "claim_ts" "INTEGER")
     ("episodes" "final_p" "INTEGER"))

@@ -94,26 +94,122 @@ span is not an assertion."
        :cue-type "semantic"
        :run-id 0))))
 
-(defun assertions-from-model-text (text episode)
-  "Return the assertions in TEXT that describe EPISODE."
-  (let ((objects (parse-assertion-json text)))
+(defun json-object-spans (text)
+  "Return the character spans of the complete objects in TEXT, a JSON array.
+Strings and escapes are skipped, so a brace inside one does not open or close
+an object, and a last object cut off at the reply cap is not included."
+  (let ((start (position #\[ text))
+        (depth 0) (in-string nil) (escaped nil)
+        (object-start nil) (spans '()))
+    (when start
+      (loop for index from start below (length text)
+            for character = (char text index)
+            do (cond
+                 (escaped (setf escaped nil))
+                 ((and in-string (char= character #\\))
+                  (setf escaped t))
+                 ((char= character #\")
+                  (setf in-string (not in-string)))
+                 (in-string)
+                 ((char= character #\{)
+                  (when (zerop depth) (setf object-start index))
+                  (incf depth))
+                 ((char= character #\})
+                  (when (plusp depth)
+                    (decf depth)
+                    (when (and (zerop depth) object-start)
+                      (push (cons object-start (1+ index)) spans)
+                      (setf object-start nil))))
+                 ((and (char= character #\]) (zerop depth))
+                  (return)))))
+    (nreverse spans)))
+
+(defun parse-truncated-assertion-json (text)
+  "Return the complete objects of TEXT, an array cut off at the reply cap."
+  (loop for (start . end) in (json-object-spans text)
+        for object = (handler-case
+                         (enchiridion.llm:parse-json (subseq text start end))
+                       (error () nil))
+        when object collect object))
+
+(defun assertions-from-model-text (text episode &key truncated-p)
+  "Return the assertions in TEXT that describe EPISODE.
+When TRUNCATED-P and TEXT is not a complete array, the complete objects before
+the cut are parsed rather than losing the whole reply."
+  (let ((objects (or (parse-assertion-json text)
+                     (and truncated-p (parse-truncated-assertion-json text)))))
     (loop for object in objects
           for assertion = (assertion-from-json object episode)
           when assertion collect assertion)))
+
+(defparameter +derivation-cache-seconds+ 86400
+  "How long a derivation reply is reused for the same prompt and model.
+A failed candidate is retried by building a new generation, which would
+otherwise call the model over the same episodes again. Reuse makes a retry
+inside the horizon free; the horizon lets a later retry sample afresh.")
+
+(defun derivation-cache-key (backend model messages)
+  "Return the cache key for MODEL and MESSAGES on BACKEND: a digest of the whole
+prompt, so a changed brief, body, context, or model is a different key."
+  (content-hash
+   (format nil "~A/~A~%~{~A~^~%~}"
+           (enchiridion.llm:backend-name backend)
+           (or model "")
+           (mapcar #'enchiridion.llm:message-content messages))))
+
+(defun cached-derivation-reply (store key now)
+  "Return the reply cached under KEY and still fresh at NOW, or NIL."
+  (when (and store key)
+    (let ((row (first (enchiridion.memory.store:query-rows
+                       store
+                       "SELECT response, created_ts FROM derivation_cache
+                         WHERE key = ?"
+                       (list key)))))
+      (when (and row
+                 (let ((created (enchiridion.memory.store:field row "created_ts")))
+                   (and (integerp created)
+                        (> (+ created +derivation-cache-seconds+) now))))
+        (enchiridion.memory.store:field row "response")))))
+
+(defun cache-derivation-reply (store key model reply now)
+  "Remember REPLY under KEY and drop entries past the horizon at NOW."
+  (when (and store key reply)
+    (enchiridion.memory.store:with-store-transaction (store)
+      (enchiridion.memory.store:exec
+       store
+       "INSERT OR REPLACE INTO derivation_cache
+          (key, model, response, created_ts) VALUES (?, ?, ?, ?)"
+       (list key (or model "") reply now))
+      (enchiridion.memory.store:exec
+       store
+       "DELETE FROM derivation_cache WHERE created_ts < ?"
+       (list (- now +derivation-cache-seconds+))))))
 
 (defparameter +deriver-context-limit+ 600
   "How much of the turn before a record reaches the deriver's prompt.")
 
 (defparameter +deriver-body-limit+ 20000
-  "How much of the record itself reaches the deriver's prompt.
+  "How much of a conversation record reaches the deriver's prompt.
 The cut is a prefix of the body, and a span is validated against the whole
 record.")
 
-(defun deriver-record-text (body)
-  "Return BODY cut to the characters the deriver's prompt carries."
-  (if (> (length body) +deriver-body-limit+)
-      (subseq body 0 +deriver-body-limit+)
-      body))
+(defparameter +deriver-tool-body-limit+ 4000
+  "How much of a tool result reaches the deriver's prompt.
+Tool output is the longest, lowest-yield text in the log: a file dump or a test
+log states few facts about the world. Conversation keeps the larger limit.")
+
+(defun deriver-body-limit (role)
+  "Return the character budget for one record of ROLE."
+  (if (member (string-downcase (or role "")) +tool-result-roles+ :test #'string=)
+      +deriver-tool-body-limit+
+      +deriver-body-limit+))
+
+(defun deriver-record-text (body role)
+  "Return BODY cut to the characters the deriver's prompt carries for ROLE."
+  (let ((limit (deriver-body-limit role)))
+    (if (> (length body) limit)
+        (subseq body 0 limit)
+        body)))
 
 (defun previous-episode-body (store episode)
   "Return the body of the preceding non-sleep, non-memory episode in EPISODE's
@@ -132,46 +228,69 @@ session (truncated to +DERIVER-CONTEXT-LIMIT+), or NIL."
               (subseq body 0 +deriver-context-limit+)
               body))))))
 
+(defun deriver-context-body (store episode)
+  "Return the earlier turn to show the deriver for EPISODE, or NIL.
+A user turn states its own subject; the turn before it is the agent's answer,
+so only an answer or a tool result needs the extra text."
+  (unless (string-equal (episode-role episode) "user")
+    (previous-episode-body store episode)))
+
 (defun make-model-assertion-deriver (backend &key model
                                          (deadline-seconds *t2-deriver-deadline-seconds*))
   "Return an assertion deriver calling BACKEND with a per-request HTTP deadline.
-Records usage to STORE on :t2 and *DERIVATION-TOKENS*; malformed model output
-returns NIL rather than signalling."
+Records usage to STORE on :t2, *DERIVATION-TOKENS*, and *DERIVATION-COST*;
+malformed model output returns NIL rather than signalling. A reply already paid
+for under the same prompt and model is reused. Returns
+(values ASSERTIONS NIL TRUNCATED-P CACHED-P)."
   (lambda (store episode)
-    (let* ((body (episode-body episode))
-           (context (previous-episode-body store episode))
+    (let* ((role (episode-role episode))
+           (body (episode-body episode))
            (messages (list (enchiridion.llm:system-message
                             +assertion-parser-brief+)
                            (enchiridion.llm:user-message
                             (format nil "~@[Earlier turn, for context only:~%~A~%~%~]Record. Session ~A, role ~A, channel ~A.~%~A"
-                                    context
+                                    (deriver-context-body store episode)
                                     (episode-session episode)
-                                    (episode-role episode)
+                                    role
                                     (episode-channel episode)
-                                    (deriver-record-text body)))))
-           (completion (let ((enchiridion.llm:*http-deadline-limit-seconds* deadline-seconds))
-                         (enchiridion.llm:complete backend messages :model model))))
-      (when *derivation-tokens*
-        (incf *derivation-tokens*
-              (enchiridion.llm:completion-total-tokens completion)))
-      (when store
-        (handler-case
-            (enchiridion.memory.store:record-usage
-             store
-             :session (episode-session episode)
-             :model (enchiridion.llm:completion-model completion)
-             :input (enchiridion.llm:completion-input-tokens completion)
-             :output (enchiridion.llm:completion-output-tokens completion)
-             :cache-read (enchiridion.llm:completion-cache-read-tokens completion)
-             :cache-write (enchiridion.llm:completion-cache-write-tokens completion)
-             :channel :t2)
-          (error (condition)
-            (format *error-output* "~&enchiridion: could not write the T2 usage row: ~A~%"
-                    condition))))
-      (values (assertions-from-model-text
-               (enchiridion.llm:completion-text completion)
-               episode)
-              nil))))
+                                    (deriver-record-text body role)))))
+           (key (and store (derivation-cache-key backend model messages)))
+           (now (get-universal-time))
+           (cached (cached-derivation-reply store key now)))
+      (if cached
+          (values (assertions-from-model-text cached episode) nil nil t)
+          (let* ((completion (let ((enchiridion.llm:*http-deadline-limit-seconds* deadline-seconds))
+                               (enchiridion.llm:complete backend messages :model model)))
+                 (reply (enchiridion.llm:completion-text completion))
+                 (truncated-p (string= "length"
+                                       (enchiridion.llm:completion-stop-reason completion)))
+                 (input (enchiridion.llm:completion-input-tokens completion))
+                 (output (enchiridion.llm:completion-output-tokens completion)))
+            (when *derivation-tokens*
+              (incf *derivation-tokens*
+                    (enchiridion.llm:completion-total-tokens completion)))
+            (when *derivation-cost*
+              (incf *derivation-cost*
+                    (+ (or input 0) (* +t2-output-token-weight+ (or output 0)))))
+            (when store
+              (handler-case
+                  (enchiridion.memory.store:record-usage
+                   store
+                   :session (episode-session episode)
+                   :model (enchiridion.llm:completion-model completion)
+                   :input input
+                   :output output
+                   :cache-read (enchiridion.llm:completion-cache-read-tokens completion)
+                   :cache-write (enchiridion.llm:completion-cache-write-tokens completion)
+                   :channel :t2)
+                (error (condition)
+                  (format *error-output* "~&enchiridion: could not write the T2 usage row: ~A~%"
+                          condition))))
+            ;; A cut reply is kept out of the cache so a retry can do better.
+            (unless truncated-p
+              (cache-derivation-reply store key model reply now))
+            (values (assertions-from-model-text reply episode :truncated-p truncated-p)
+                    nil truncated-p nil))))))
 
 ;;;; Optional cheap-model reranking (falls back to score order on error).
 

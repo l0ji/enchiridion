@@ -409,10 +409,22 @@ attempts included."
        "n")
       0))
 
+(defparameter +t2-output-token-weight+ 4
+  "How many input tokens one output token represents in T2's budgets.
+Providers price output about four times input, and a deriver's thinking is
+output. Counting both at one made the caps bind on volume, not money.")
+
 (defun promotion-tokens (store generation-id)
-  "Return the tokens the generations since the live one have cost, up to and
+  "Return the raw tokens the generations since the live one have cost, up to and
 including GENERATION-ID."
   (promotion-sum store generation-id "tokens_used"))
+
+(defun promotion-cost (store generation-id)
+  "Return the cost-weighted tokens the generations since the live one have cost,
+up to and including GENERATION-ID. Rows written before cost was recorded count
+their raw tokens instead, so an old attempt is never free."
+  (max (promotion-sum store generation-id "cost_used")
+       (promotion-tokens store generation-id)))
 
 (defun promotion-episodes (store generation-id)
   "Return the episodes the generations since the live one derived themselves,
@@ -421,14 +433,17 @@ up to and including GENERATION-ID."
 
 (defun cost-gate (store generation-id &key (per-episode *memory-writes-per-episode*)
                                            (tokens-per-episode *t2-max-tokens-per-episode*))
-  "Return (values PASS-P REPORT) when VOLUME-GATE passes and cumulative tokens
-since the live generation are at most TOKENS-PER-EPISODE per derived episode."
+  "Return (values PASS-P REPORT) when VOLUME-GATE passes and the cost-weighted
+tokens since the live generation are at most TOKENS-PER-EPISODE per derived
+episode."
   (let ((tokens (promotion-tokens store generation-id))
+        (cost (promotion-cost store generation-id))
         (episodes (promotion-episodes store generation-id)))
     (values (and (volume-gate store generation-id :per-episode per-episode)
-                 (<= tokens (* tokens-per-episode episodes)))
+                 (<= cost (* tokens-per-episode episodes)))
             (let ((row (generation-row store generation-id)))
               (list :tokens tokens
+                    :cost cost
                     :episodes-since-promotion episodes
                     :writes (enchiridion.memory.store:field row "writes")
                     :assertions (build-assertion-count store generation-id)
@@ -442,7 +457,8 @@ since the live generation are at most TOKENS-PER-EPISODE per derived episode."
       VALUES (?, ?, ?, ?, ?, ?)"
    (list generation-id kind (if pass-p "pass" "fail")
          (let ((value (or (getf report :p) (getf report :candidate)
-                          (getf report :tokens) (getf report :passed))))
+                          (getf report :cost) (getf report :tokens)
+                          (getf report :passed))))
            (and (realp value) (coerce value 'double-float)))
          (prin1-to-string report) now))
   pass-p)
@@ -714,14 +730,18 @@ episode it ended at, and return NOW."
   now)
 
 (defun new-episode-count (store)
-  "Return how many episodes arrived after the last T2 pass ended."
+  "Return how many derivable episodes arrived after the last T2 pass ended.
+Sleep turns and saved memories do not make a pass due; see
++DERIVATION-SCOPE-SQL+."
   (ensure-generation-state store)
   (or (enchiridion.memory.store:field
        (first (enchiridion.memory.store:query-rows
                store
-               "SELECT COUNT(*) AS n FROM episodes
-                 WHERE id > (SELECT COALESCE(last_t2_episode, 0) FROM memory_state
-                              WHERE id = 1)"))
+               (format nil "SELECT COUNT(*) AS n FROM episodes e
+                             WHERE ~A
+                               AND e.id > (SELECT COALESCE(last_t2_episode, 0)
+                                             FROM memory_state WHERE id = 1)"
+                       +derivation-scope-sql+)))
        "n")
       0))
 
@@ -738,9 +758,12 @@ quarantine-frozen), unless throttled by a recent missing-instrument preflight."
              (not (t2-preflight-wait-p store canaries now))))))
 
 (defun t2-pass-spend (store &key (now (get-universal-time)))
-  "Return the tokens T2 has spent in the rolling twenty-four hours before NOW."
-  (getf (enchiridion.memory.store:usage-total-since store (- now 86400) :channel :t2)
-        :total))
+  "Return the cost-weighted tokens T2 spent in the rolling twenty-four hours
+before NOW: input plus output at +T2-OUTPUT-TOKEN-WEIGHT+."
+  (let ((usage (enchiridion.memory.store:usage-total-since
+                store (- now 86400) :channel :t2)))
+    (+ (getf usage :input)
+       (* +t2-output-token-weight+ (getf usage :output)))))
 
 (defun t2-refusal (store &key (now (get-universal-time)))
   "Return why no T2 pass may run on this tick, or NIL."

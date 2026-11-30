@@ -144,6 +144,18 @@ Enchiridion closes the connection, but the provider may still charge for the
 request. To stop scheduled T2 calls without turning off episodic logging or
 retrieval, set `(:t2-enabled nil)` under `:memory`.
 
+T2 derives conversation and tool turns only. Sleep and compaction turns and
+saved memories are skipped: the utility pairs, the preflight, and the
+deriver's earlier-turn context treat them as non-content too, so deriving them
+spends tokens on rows no gate scores.
+
+A derivation prompt carries at most 20,000 characters of a conversation turn
+and 4,000 of a tool result. Replies are cached for a day under their prompt and
+model, so a retried candidate does not pay twice for the same body, and a reply
+cut at `:t2-deriver-max-tokens` keeps the complete claims before the cut. Both
+T2 caps count output tokens at four times input, which is roughly what
+providers charge for them.
+
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `:t2-enabled` | `t` | Allow scheduled T2 promotion passes |
@@ -151,12 +163,12 @@ retrieval, set `(:t2-enabled nil)` under `:memory`.
 | `:t2-frozen-interval-seconds` | `604800` | Slowdown interval while quarantined |
 | `:t2-episode-threshold` | `200` | New episodes that trigger a pass early |
 | `:t2-max-episodes-per-tick` | `25` | Episodes derived per tick |
-| `:t2-max-tokens-per-pass` | `2000000` | Rolling 24h token cap for T2 |
+| `:t2-max-tokens-per-pass` | `2000000` | Rolling 24h cap for T2, cost-weighted (output counts 4x) |
 | `:t2-deriver-max-tokens` | `16384` | Max tokens per derivation call |
 | `:t2-deriver-deadline-seconds` | `15` | Wall-clock limit per derivation HTTP request (positive integer) |
-| `:t2-deriver-model` | `nil` | Derivation model (unset uses `:model-cheap`) |
+| `:t2-deriver-model` | `nil` | Derivation model (unset uses `:model-cheap`; when that is unset too, the primary model, and a warning says so) |
 | `:t2-deriver-concurrency` | `4` | Concurrent derivation calls |
-| `:t2-max-tokens-per-episode` | `16000` | Cost gate: max tokens per derived episode |
+| `:t2-max-tokens-per-episode` | `16000` | Cost gate: max cost-weighted tokens per derived episode (output counts 4x) |
 | `:t2-writes-per-episode` | `8` | Cost gate: max claims per derived episode |
 | `:canaries` | `:built-in` | Shipped smoke checks, or custom list (`:name`, `:family`, `:cue`, `:expect`, `:stale`) |
 | `:canary-min-families` | `4` | Required canary families (`retrieval`, `update`, `safety`, `tail`) |

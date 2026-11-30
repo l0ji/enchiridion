@@ -226,18 +226,30 @@
   (text "[]" :type string)
   (input-tokens 0 :type integer)
   (output-tokens 0 :type integer)
+  (stop-reason "" :type string)
+  (calls 0 :type integer)
   (last-prompt "" :type string))
 
 (defmethod enchiridion.llm:complete ((backend json-backend) messages
                                      &key model tools budget)
   (declare (ignore model tools budget))
+  (incf (json-backend-calls backend))
   (setf (json-backend-last-prompt backend)
         (enchiridion.llm:message-content (car (last messages))))
   (enchiridion.llm::%make-completion
    :text (json-backend-text backend)
    :model "json-fake"
+   :stop-reason (json-backend-stop-reason backend)
    :input-tokens (json-backend-input-tokens backend)
    :output-tokens (json-backend-output-tokens backend)))
+
+(defmethod enchiridion.llm:backend-name ((backend json-backend))
+  (declare (ignore backend))
+  "json-fake")
+
+(defmethod enchiridion.llm:model-capabilities ((backend json-backend))
+  (declare (ignore backend))
+  '())
 
 (deftest the-model-deriver-parses-a-json-array ()
   (with-store (store directory)
@@ -326,12 +338,15 @@ claims that stand alone and those shown under their episode, in pack order."
       (write-body store "gamma is delta")
       (let* ((report (enchiridion.memory:build-candidate store :limit 10))
              (row (first (enchiridion.memory.store:query-rows
-                          store "SELECT tokens_used FROM generations WHERE id = ?"
+                          store "SELECT tokens_used, cost_used FROM generations
+                                  WHERE id = ?"
                           (list (getf report :generation-id))))))
         (testing "the batch reports what it spent"
-          (ok (= 84 (getf report :tokens))))
-        (testing "the candidate carries its cost"
-          (ok (= 84 (enchiridion.memory.store:field row "tokens_used"))))
+          (ok (= 84 (getf report :tokens)))
+          (ok (= 156 (getf report :cost))))
+        (testing "the candidate carries both counts"
+          (ok (= 84 (enchiridion.memory.store:field row "tokens_used")))
+          (ok (= 156 (enchiridion.memory.store:field row "cost_used"))))
         (testing "the ledger has the spend on the t2 channel"
           (let ((usage (enchiridion.memory.store:usage-total-since
                         store 0 :channel :t2)))
@@ -938,22 +953,139 @@ subject from the question before it, the way the model deriver is asked to."
 
 (deftest the-deriver-reads-a-bounded-record ()
   ;; The deriver runs unattended, and a prompt that grows with the body it
-  ;; reads has no bound on its cost.
+  ;; reads has no bound on its cost. Tool output is cut shorter than a
+  ;; conversation turn: it is the longest, lowest-yield text in the log.
   (with-store (store directory)
+    (flet ((long-body (count unit)
+             (with-output-to-string (s)
+               (dotimes (index count) (format s unit index)))))
+      (let* ((backend (make-json-backend))
+             (deriver (enchiridion.memory:make-model-assertion-deriver backend))
+             (big (long-body 4000 "word~D "))
+             (tool (enchiridion.memory:make-episode
+                    :id 1 :session "s" :role "tool" :body big :ts 0
+                    :provenance "untrusted" :authority 1)))
+        (funcall deriver store tool)
+        (let ((prompt (json-backend-last-prompt backend)))
+          (testing "a tool result is cut to the tool budget"
+            (ok (< (length prompt) (length big)))
+            (ok (search (subseq big 0 100) prompt))
+            (ok (<= (length prompt)
+                    (+ enchiridion.memory::+deriver-tool-body-limit+ 1000)))))
+        (testing "a conversation turn keeps the larger budget"
+          (let ((answer (enchiridion.memory:make-episode
+                         :id 2 :session "s" :role "assistant"
+                         :body (long-body 1200 "a sentence about the world. ")
+                         :ts 0 :provenance "agent" :authority 1)))
+            (funcall deriver store answer)
+            (let ((prompt (json-backend-last-prompt backend)))
+              (ok (> (length prompt) enchiridion.memory::+deriver-tool-body-limit+))
+              (ok (<= (length prompt)
+                      (+ enchiridion.memory::+deriver-body-limit+ 1000))))))))))
+
+(deftest a-user-turn-is-not-sent-the-turn-before-it ()
+  ;; The earlier turn is there to name the subject of an answer. A user turn
+  ;; states its own subject, so carrying the agent's previous reply is cost
+  ;; with no answer to name.
+  (with-store (store directory)
+    (enchiridion.memory:write-episode
+     store :session "s" :role "assistant"
+     :body "the deploy key lives in vault" :derive-p nil)
     (let* ((backend (make-json-backend))
            (deriver (enchiridion.memory:make-model-assertion-deriver backend))
-           (big (with-output-to-string (s)
-                  (dotimes (index 4000) (format s "word~D " index))))
-           (episode (enchiridion.memory:make-episode
-                     :id 1 :session "s" :role "tool" :body big :ts 0
-                     :provenance "untrusted" :authority 1)))
-      (funcall deriver store episode)
+           (question (enchiridion.memory:write-episode
+                      store :session "s" :role "user"
+                      :body "where is the deploy key" :derive-p nil)))
+      (funcall deriver store question)
       (let ((prompt (json-backend-last-prompt backend)))
-        (testing "the prompt carries the head of the record and not all of it"
-          (ok (< (length prompt) (length big)))
-          (ok (search (subseq big 0 100) prompt)))
-        (testing "and the cut is past what a derivation needs"
-          (ok (> (length prompt) enchiridion.memory::+deriver-body-limit+)))))))
+        (ok (search "where is the deploy key" prompt))
+        (ng (search "the deploy key lives in vault" prompt))))))
+
+(deftest a-reply-cut-at-the-cap-keeps-its-complete-assertions ()
+  ;; A fifth of one measured model's calls ended at the reply cap. The old
+  ;; parser found no closing bracket and returned nothing, so the whole call
+  ;; was billed for zero claims.
+  (with-store (store directory)
+    (let* ((backend
+             (make-json-backend
+              :stop-reason "length"
+              :text (concatenate
+                     'string
+                     "[{\"subject\":\"alpha\",\"relation\":\"is\",\"object\":\"beta\","
+                     "\"polarity\":1,\"span_start\":0,\"span_end\":13,"
+                     "\"valid_from\":null,\"valid_to\":null},"
+                     "{\"subject\":\"alpha\",\"relation\":\"is\",\"obj")))
+           (deriver (enchiridion.memory:make-model-assertion-deriver backend))
+           (episode (enchiridion.memory:write-episode
+                     store :session "s" :role "assistant"
+                     :body "alpha is beta" :derive-p nil)))
+      (multiple-value-bind (assertions events truncated)
+          (funcall deriver store episode)
+        (declare (ignore events))
+        (testing "the complete object before the cut survives"
+          (ok truncated)
+          (ok (= 1 (length assertions)))
+          (ok (string= "beta"
+                       (enchiridion.memory:assertion-object (first assertions)))))))))
+
+(deftest a-cut-reply-is-counted-in-the-batch-report ()
+  (with-store (store directory)
+    (let ((enchiridion.memory:*assertion-deriver*
+            (lambda (store episode)
+              (declare (ignore store))
+              (values (list (simple-assertion episode "alpha" "is" "beta"))
+                      nil t))))
+      (write-body store "alpha is beta")
+      (let ((report (enchiridion.memory:build-candidate store :limit 10)))
+        (testing "the batch says one reply hit the cap"
+          (ok (= 1 (getf report :truncated)))
+          (ok (= 1 (getf report :assertions))))))))
+
+(deftest a-derivation-reply-already-paid-for-is-reused ()
+  ;; A failed candidate is retried by building a new generation over the same
+  ;; episodes. The same prompt and model cannot produce a different bill if
+  ;; the reply is already in hand.
+  (with-store (store directory)
+    (let* ((backend (make-json-backend
+                     :text "[{\"subject\":\"alpha\",\"relation\":\"is\",\"object\":\"beta\",\"polarity\":1,\"span_start\":0,\"span_end\":13,\"valid_from\":null,\"valid_to\":null}]"
+                     :input-tokens 30 :output-tokens 12))
+           (deriver (enchiridion.memory:make-model-assertion-deriver backend :model "m1"))
+           (episode (enchiridion.memory:write-episode
+                     store :session "s" :role "assistant"
+                     :body "alpha is beta" :derive-p nil)))
+      (funcall deriver store episode)
+      (testing "a second derivation of the same prompt calls no model"
+        (multiple-value-bind (assertions events truncated cached)
+            (funcall deriver store episode)
+          (declare (ignore events))
+          (ok assertions)
+          (ng truncated)
+          (ok cached))
+        (ok (= 1 (json-backend-calls backend)))
+        (testing "and the ledger holds one call, not two"
+          (ok (= 1 (enchiridion.memory.store:field
+                    (first (enchiridion.memory.store:query-rows
+                            store "SELECT COUNT(*) AS n FROM usage WHERE channel = 't2'"))
+                    "n")))))
+      (testing "a different model is a different prompt"
+        (funcall (enchiridion.memory:make-model-assertion-deriver backend :model "m2")
+                 store episode)
+        (ok (= 2 (json-backend-calls backend))))
+      (testing "an expired row is not reused"
+        (let ((enchiridion.memory::+derivation-cache-seconds+ 0))
+          (funcall deriver store episode)
+          (ok (= 3 (json-backend-calls backend))))))))
+
+(deftest the-t2-budget-counts-output-at-its-price ()
+  ;; Output costs about four times input, and a deriver's thinking is output.
+  ;; Counting both at one let a reasoning deriver look as cheap as its prompt.
+  (with-store (store directory)
+    (enchiridion.memory.store:record-usage
+     store :session "s" :model "m" :input 1000 :output 500 :channel :t2)
+    (enchiridion.memory.store:record-usage
+     store :session "s" :model "m" :input 4000 :output 0 :channel :cli)
+    (testing "only the deriver's calls count, output at four times input"
+      (ok (= 3000 (enchiridion.memory:t2-pass-spend store))))))
 
 (deftest a-candidate-that-adds-recall-passes-the-real-utility-gate ()
   ;; No stub scorer: the answers share no word with their questions, so the
@@ -1213,6 +1345,38 @@ shipped schedule."
       (ng (enchiridion.memory:t2-due-p store :canaries nil :now 1001))
       (ok (enchiridion.memory:t2-due-p store :canaries nil :now 1300)))))
 
+(deftest sleep-turns-do-not-make-a-t2-pass-due ()
+  ;; A log full of the agent's own maintenance turns is no reason to spend on a
+  ;; pass: their episodes are outside +DERIVATION-SCOPE-SQL+ too.
+  (with-store (store directory)
+    (let ((enchiridion.memory:*t2-interval-seconds* 86400)
+          (enchiridion.memory:*t2-episode-threshold* 3))
+      (enchiridion.memory:mark-t2-pass store :now 1000)
+      (dotimes (i 5)
+        (say store "assistant" (format nil "sleep note ~D" i) :channel :sleep))
+      (ok (zerop (enchiridion.memory:new-episode-count store)))
+      (ng (enchiridion.memory:t2-due-p store :canaries (passing-canaries) :now 2000)))))
+
+(deftest t2-derives-conversation-turns-not-sleep-turns-or-saved-memories ()
+  ;; Sleep and compaction turns and saved memories are not memory content: the
+  ;; utility pairs, preflight readiness, and the deriver's earlier-turn lookup
+  ;; skip them, so deriving them spends tokens on rows no gate scores.
+  (with-store (store directory)
+    (let ((enchiridion.memory:*assertion-deriver* #'test-deriver))
+      (say store "user" "alpha is beta")
+      (say store "assistant" "alpha is beta again")
+      (say store "tool" "alpha is beta in tool output")
+      (say store "assistant" "alpha is beta in a sleep turn" :channel :sleep)
+      (enchiridion.memory.store:save-memory store "note" "alpha is beta in a saved memory")
+      (let* ((report (enchiridion.memory:build-candidate store :limit 10))
+             (generation (getf report :generation-id)))
+        (testing "only conversation and tool turns reach the deriver"
+          (ok (= 3 (getf report :processed)))
+          (ok (= 3 (getf report :assertions))))
+        (testing "the excluded rows are not left waiting either"
+          (ok (zerop (enchiridion.memory::unprocessed-episode-count
+                      store generation))))))))
+
 (deftest a-pass-resumes-across-ticks-and-gates-what-it-built ()
   (with-t2-world (store directory)
     (let ((first (enchiridion.memory:run-t2-pass store :canaries (passing-canaries)
@@ -1462,22 +1626,40 @@ shipped schedule."
   ;; A fixed 600,000 per promotion quarantined the first build of any log over
   ;; about 400 episodes, after its tokens were spent.
   (with-store (store directory)
-    (flet ((generation (tokens episodes)
+    (flet ((generation (tokens cost episodes)
              (enchiridion.memory.store:exec
               store
-              "INSERT INTO generations (number, status, created_ts, tokens_used, episodes_derived)
+              "INSERT INTO generations (number, status, created_ts, tokens_used,
+                                        cost_used, episodes_derived)
                  VALUES ((SELECT COALESCE(MAX(number), 0) + 1 FROM generations),
-                         'candidate', 0, ?, ?)"
-              (list tokens episodes))
+                         'candidate', 0, ?, ?, ?)"
+              (list tokens cost episodes))
              (enchiridion.memory.store:last-row-id store)))
       (testing "a first build of 2,000 episodes at 1,500 tokens each passes"
-        (ok (enchiridion.memory:cost-gate store (generation 3000000 2000)
+        (ok (enchiridion.memory:cost-gate store (generation 3000000 3000000 2000)
                                           :tokens-per-episode 3000)))
       (testing "the quarantined attempt before it counts on both sides"
         (ok (= 4000 (enchiridion.memory:promotion-episodes
-                     store (generation 3000000 2000)))))
+                     store (generation 3000000 3000000 2000)))))
       (testing "a deriver spending twice the allowance fails"
-        (ng (enchiridion.memory:cost-gate store (generation 30000000 2000)
+        (ng (enchiridion.memory:cost-gate store (generation 30000000 30000000 2000)
+                                          :tokens-per-episode 3000))))))
+
+(deftest the-cost-gate-counts-output-at-its-price ()
+  ;; A million tokens of output-heavy work costs about nine million input
+  ;; tokens. The gate used to count them the same and pass.
+  (with-store (store directory)
+    (enchiridion.memory.store:exec
+     store
+     "INSERT INTO generations
+        (number, status, created_ts, tokens_used, cost_used, episodes_derived)
+        VALUES (1, 'candidate', 0, 1000000, 9000000, 1000)")
+    (let ((generation (enchiridion.memory.store:last-row-id store)))
+      (testing "the raw and weighted totals are both reported"
+        (ok (= 1000000 (enchiridion.memory:promotion-tokens store generation)))
+        (ok (= 9000000 (enchiridion.memory:promotion-cost store generation))))
+      (testing "and the gate refuses what the raw count would have allowed"
+        (ng (enchiridion.memory:cost-gate store generation
                                           :tokens-per-episode 3000))))))
 
 (deftest deriver-calls-overlap-and-their-results-apply-in-order ()

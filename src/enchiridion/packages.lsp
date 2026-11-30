@@ -255,7 +255,7 @@ before text reaches models, transcripts, or channels."))
    #:candidates-for #:assertion-candidates-for #:graph-for
    #:episode-from-row
    #:episode-candidate #:item-terms
-   #:*assertion-deriver* #:*derivation-tokens*
+   #:*assertion-deriver* #:*derivation-tokens* #:*derivation-cost*
    #:make-model-assertion-deriver #:parse-assertion-json
    #:assertions-from-model-text
    ;; Extension layer.
@@ -269,7 +269,7 @@ before text reaches models, transcripts, or channels."))
    #:canary-predicate #:utility-tasks #:answer-hit-p #:answer-scorer
    #:rare-episode-ids #:tail-tasks #:t2-preflight
    #:sign-test-p #:paired-outcomes #:tail-gate #:provenance-gate #:cost-gate
-   #:promotion-tokens #:gate-candidate #:check-promoted
+   #:promotion-tokens #:promotion-cost #:gate-candidate #:check-promoted
    #:promotion-precision #:quarantine-rate #:precision-frozen-p #:quarantine-frozen-p
    #:promotion-freeze #:reset-promotion-precision #:t2-interval
    #:*precision-min* #:*precision-window* #:*precision-min-checked* #:*quarantine-max*

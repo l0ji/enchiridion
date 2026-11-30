@@ -11,7 +11,7 @@
 DROP-STORE drops these before the tables they read.")
 
 (defparameter *episodic-tables*
-  '("generation_checks" "generation_derivations" "conflict_resolutions"
+  '("derivation_cache" "generation_checks" "generation_derivations" "conflict_resolutions"
     "conflicts" "assertions_fts" "assertions" "change_events" "summaries" "procedures"
     "schemas" "canary_proposals" "episodes_fts" "episode_vectors" "episodes" "cue_index" "activation" "links"
     "retrievals" "calibration" "canary" "gate_log" "change_proposals"
@@ -187,6 +187,7 @@ content tables, children before parents, because foreign keys are enabled).")
       parser_version TEXT   NOT NULL DEFAULT '',
       config_hash   TEXT    NOT NULL DEFAULT '',
       tokens_used   INTEGER NOT NULL DEFAULT 0,
+      cost_used     INTEGER NOT NULL DEFAULT 0,
       writes        INTEGER NOT NULL DEFAULT 0,
       episodes_derived INTEGER NOT NULL DEFAULT 0,
       promotion_result TEXT NOT NULL DEFAULT '',
@@ -194,6 +195,15 @@ content tables, children before parents, because foreign keys are enabled).")
       quarantine_reason TEXT NOT NULL DEFAULT '',
       detail        TEXT    NOT NULL DEFAULT '')"
    "CREATE INDEX IF NOT EXISTS generations_status ON generations(status, id)"
+   ;; One row per (prompt, model) reply T2 already paid for. A failed candidate
+   ;; is retried by building a new generation over the same episodes; reuse
+   ;; keeps that retry free until the row expires.
+   "CREATE TABLE IF NOT EXISTS derivation_cache (
+      key        TEXT    PRIMARY KEY,
+      model      TEXT    NOT NULL DEFAULT '',
+      response   TEXT    NOT NULL,
+      created_ts INTEGER NOT NULL)"
+   "CREATE INDEX IF NOT EXISTS derivation_cache_ts ON derivation_cache(created_ts)"
 
    "CREATE TABLE IF NOT EXISTS memory_state (
       id                  INTEGER PRIMARY KEY CHECK (id = 1),

@@ -228,32 +228,44 @@ no candidate and both insert one."
           "UPDATE generations SET status = ?, detail = ? WHERE id = ?"
           (list status (or detail "") generation-id))))
 
+(defparameter +derivation-scope-sql+
+  "e.role <> 'memory' AND e.channel <> 'sleep'"
+  "The episodes T2 derives: saved memories and sleep or compaction turns are
+not memory content. The utility pairs, preflight readiness, and the deriver's
+earlier-turn lookup skip the same rows, so deriving them spends tokens on
+content no gate scores.")
+
 (defun candidate-episodes (store generation-id limit)
-  "Return episodes this generation has not derived yet, oldest first."
+  "Return episodes this generation has not derived yet, oldest first.
+Candidates are limited to +DERIVATION-SCOPE-SQL+."
   (mapcar #'episode-from-row
           (enchiridion.memory.store:query-rows
            store
-           "SELECT e.id, e.session, e.role, e.body, e.ts, e.event_ts,
-                   e.channel, e.provenance, e.origin, e.authority,
-                   e.cue_type, e.depth, e.span, e.rarity_raw, e.arousal_raw,
-                   e.context_key, e.scene_trace, e.horizon
-              FROM episodes e
-             WHERE NOT EXISTS
-                   (SELECT 1 FROM generation_derivations d
-                     WHERE d.generation_id = ? AND d.episode_id = e.id)
-             ORDER BY e.id ASC
-             LIMIT ?"
+           (format nil "SELECT e.id, e.session, e.role, e.body, e.ts, e.event_ts,
+                               e.channel, e.provenance, e.origin, e.authority,
+                               e.cue_type, e.depth, e.span, e.rarity_raw, e.arousal_raw,
+                               e.context_key, e.scene_trace, e.horizon
+                          FROM episodes e
+                         WHERE ~A
+                           AND NOT EXISTS
+                               (SELECT 1 FROM generation_derivations d
+                                 WHERE d.generation_id = ? AND d.episode_id = e.id)
+                         ORDER BY e.id ASC
+                         LIMIT ?"
+                   +derivation-scope-sql+)
            (list generation-id (max 1 limit)))))
 
 (defun unprocessed-episode-count (store generation-id)
-  "Return how many episodes generation GENERATION-ID has not derived."
+  "Return how many in-scope episodes generation GENERATION-ID has not derived."
   (or (enchiridion.memory.store:field
        (first (enchiridion.memory.store:query-rows
                store
-               "SELECT COUNT(*) AS n FROM episodes e
-                 WHERE NOT EXISTS
-                       (SELECT 1 FROM generation_derivations d
-                         WHERE d.generation_id = ? AND d.episode_id = e.id)"
+               (format nil "SELECT COUNT(*) AS n FROM episodes e
+                             WHERE ~A
+                               AND NOT EXISTS
+                                   (SELECT 1 FROM generation_derivations d
+                                     WHERE d.generation_id = ? AND d.episode_id = e.id)"
+                       +derivation-scope-sql+)
                (list generation-id)))
        "n")
       0))
@@ -403,29 +415,35 @@ objects exist for (subject, relation); updates still close superseded rows."
     (list :conflicts conflicts :closed closed)))
 
 (defun derive-one (store deriver episode)
-  "Call DERIVER on EPISODE, returning (:ASSERTIONS :EVENTS :TOKENS) or
-(:ERROR :TOKENS). Binds *DERIVATION-TOKENS* locally for thread safety."
-  (let ((*derivation-tokens* 0))
+  "Call DERIVER on EPISODE, returning (:ASSERTIONS :EVENTS :TOKENS :COST
+:TRUNCATED) or (:ERROR :TOKENS :COST). Binds the derivation counters locally
+for thread safety."
+  (let ((*derivation-tokens* 0)
+        (*derivation-cost* 0))
     (handler-case
-        (multiple-value-bind (assertions events) (funcall deriver store episode)
-          (list :assertions assertions :events events :tokens *derivation-tokens*))
+        (multiple-value-bind (assertions events truncated)
+            (funcall deriver store episode)
+          (list :assertions assertions :events events
+                :tokens *derivation-tokens* :cost *derivation-cost*
+                :truncated (not (null truncated))))
       (error (condition)
         (list :error (enchiridion.errors:condition-report-line condition)
               :timed-out (typep condition 'enchiridion.errors:http-deadline-exceeded)
-              :tokens *derivation-tokens*)))))
+              :tokens *derivation-tokens* :cost *derivation-cost*)))))
 
 (defun derive-concurrently (store episodes &key (deriver *assertion-deriver*)
                                                 (concurrency *t2-deriver-concurrency*)
                                                 (attempts 2))
   "Run DERIVE-ONE across EPISODES with up to CONCURRENCY threads, returning
-results in input order with cumulative :TOKENS. Failures other than deadline
-expirations requeue until ATTEMPTS is reached. The breaker trips after
+results in input order with cumulative :TOKENS and :COST. Failures other than
+deadline expirations requeue until ATTEMPTS is reached. The breaker trips after
 2*CONCURRENCY consecutive errors, leaving untried items NIL."
   (let* ((items (coerce episodes 'vector))
          (n (length items))
          (results (make-array n :initial-element nil))
          (tries (make-array n :initial-element 0))
          (spent (make-array n :initial-element 0))
+         (spent-cost (make-array n :initial-element 0))
          (queue (loop for i below n collect i))
          (streak 0)
          (breaker (* 2 (max 1 concurrency)))
@@ -439,6 +457,7 @@ expirations requeue until ATTEMPTS is reached. The breaker trips after
                    (bordeaux-threads:with-lock-held (lock)
                      (incf (aref tries i))
                      (incf (aref spent i) (or (getf result :tokens) 0))
+                     (incf (aref spent-cost i) (or (getf result :cost) 0))
                      (setf (aref results i) result)
                      (if (getf result :error) (incf streak) (setf streak 0))
                      ;; The worker that puts it back is still looping, so the
@@ -454,8 +473,10 @@ expirations requeue until ATTEMPTS is reached. The breaker trips after
                       collect (bordeaux-threads:make-thread #'work :name "t2-deriver")))))
     (loop for i below n
           for result = (aref results i)
-          collect (and result (list* :tokens (aref spent i)
-                                     (alexandria:remove-from-plist result :tokens))))))
+          collect (and result
+                       (list* :tokens (aref spent i) :cost (aref spent-cost i)
+                              (alexandria:remove-from-plist
+                               result :tokens :cost))))))
 
 (defun apply-derivation (store episode generation-id parser-version now
                          assertions events)
@@ -530,20 +551,25 @@ another builder holds the lease, or :NO-DERIVER if *ASSERTION-DERIVER* is NIL."
                 (let ((episodes (candidate-episodes store generation-id limit))
                       (now (get-universal-time))
                       (accepted 0) (rejected 0) (conflicts 0) (closed 0)
-                      (tokens 0) (derived '()) (failure nil) (failure-note nil)
-                      (skipped 0))
+                      (tokens 0) (cost 0) (truncated 0) (derived '())
+                      (failure nil) (failure-note nil) (skipped 0))
                   ;; Derive concurrently, bill tokens upfront, then apply in episode order.
                   ;; If >50% fail (outage), stop at the first failure so untried episodes retry next tick;
                   ;; otherwise mark individual failed episodes derived with no writes so the batch progresses.
                   (let ((results (derive-concurrently store episodes)))
                     (dolist (result results)
-                      (incf tokens (or (getf result :tokens) 0)))
+                      (incf tokens (or (getf result :tokens) 0))
+                      (incf cost (or (getf result :cost) 0))
+                      (when (getf result :truncated) (incf truncated)))
                     ;; Billing survives an apply failure: these calls happened
-                    (when (plusp tokens)
+                    (when (or (plusp tokens) (plusp cost))
                       (enchiridion.memory.store:exec
                        store
-                       "UPDATE generations SET tokens_used = tokens_used + ? WHERE id = ?"
-                       (list tokens generation-id)))
+                       "UPDATE generations
+                           SET tokens_used = tokens_used + ?,
+                               cost_used = cost_used + ?
+                         WHERE id = ?"
+                       (list tokens cost generation-id)))
                     (let ((outage (> (* 2 (count-if (lambda (r)
                                                       (or (null r) (getf r :error)))
                                                     results))
@@ -589,9 +615,9 @@ another builder holds the lease, or :NO-DERIVER if *ASSERTION-DERIVER* is NIL."
                     (when (zerop remaining)
                       (set-generation-status store generation-id "candidate"))
                     (enchiridion.log:log-info
-                     :memory "T2 generation ~D batch: processed=~D skipped=~D remaining=~D assertions=~D rejected=~D conflicts=~D tokens=~D status=~(~A~)"
+                     :memory "T2 generation ~D batch: processed=~D skipped=~D remaining=~D assertions=~D rejected=~D conflicts=~D tokens=~D cost=~D truncated=~D status=~(~A~)"
                      generation-id (length derived) skipped remaining
-                     accepted rejected conflicts tokens
+                     accepted rejected conflicts tokens cost truncated
                      (if (zerop remaining) :candidate :building))
                     (list :built t
                           :generation-id generation-id
@@ -604,6 +630,8 @@ another builder holds the lease, or :NO-DERIVER if *ASSERTION-DERIVER* is NIL."
                           :conflicts conflicts
                           :closed closed
                           :tokens tokens
+                          :cost cost
+                          :truncated truncated
                           :status (if (zerop remaining) :candidate :building))))
              (release-generation store generation-id owner)))))))
 

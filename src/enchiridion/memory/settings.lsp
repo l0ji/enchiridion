@@ -75,8 +75,9 @@ retention-only before the tail gate fails.")
 
 (defvar *t2-max-tokens-per-episode*)
 (setf (documentation '*t2-max-tokens-per-episode* 'variable)
-      "The most tokens the candidates built since the last promotion may have
-cost for each episode they derived, for the next one to be promoted.")
+      "The most cost-weighted tokens the candidates built since the last
+promotion may have cost for each episode they derived, for the next one to be
+promoted; output counts four times input.")
 
 (defvar *memory-writes-per-episode*)
 (setf (documentation '*memory-writes-per-episode* 'variable)
@@ -137,8 +138,9 @@ interval has elapsed. Ignored while the quarantine rate is over its ceiling.")
 
 (defvar *t2-max-tokens-per-pass*)
 (setf (documentation '*t2-max-tokens-per-pass* 'variable)
-      "Most tokens T2 may spend in any rolling twenty-four hours. A candidate
-that reaches it pauses and resumes once the window has room.")
+      "Most cost-weighted tokens T2 may spend in any rolling twenty-four hours;
+output counts four times input. A candidate that reaches it pauses and resumes
+once the window has room.")
 
 (defvar *t2-deriver-max-tokens*)
 (setf (documentation '*t2-deriver-max-tokens* 'variable)

@@ -400,6 +400,7 @@ here: their handlers own that refusal."
      ("memory build" "Derive the next batch of episodes for a candidate generation.")
      ("memory promote <id>" "Run promotion gates on candidate ID.")
      ("memory regate <id>" "Re-run promotion gates on a quarantined generation.")
+     ("memory adopt <id>" "Make a completed generation live without the gates (operator override).")
      ("memory rollback <id>" "Roll back a live generation to its parent.")
      ("memory canaries" "List configured, approved, and shadow canary checks.")
      ("memory canaries approve|discard|revoke <id>" "Approve, discard, or revoke a canary.")
@@ -1459,7 +1460,7 @@ Anything else is a search query, so the common call keeps working."
                             (let ((r (f "promotion_result"))) (and r (plusp (length r)) r))
                             (let ((r (f "quarantine_reason"))) (and r (plusp (length r)) r))))))
                0))
-            ((member action '("gates" "promote" "regate" "rollback") :test #'string=)
+            ((member action '("gates" "promote" "regate" "adopt" "rollback") :test #'string=)
              (let ((id (ignore-errors (parse-integer (or (second arguments) "")))))
                (cond
                  ((or (null id) (null (enchiridion.memory:generation-row store id)))
@@ -1494,6 +1495,15 @@ Anything else is a search query, so the common call keeps working."
                                   id (getf report :reason) (getf report :failed)
                                   (or (getf report :freeze) (getf report :status)))
                              1))))
+                 ((string= action "adopt")
+                  (let ((report (enchiridion.memory:adopt-generation store id)))
+                    (if (getf report :promoted)
+                        (progn (say "generation ~D adopted as live~:[.~; (already live).~]"
+                                    id (getf report :already-live))
+                               0)
+                        (progn (say "generation ~D not adopted: ~(~A~)~@[ (~(~A~))~]."
+                                    id (getf report :reason) (getf report :status))
+                               1))))
                  (t
                   (let ((report (enchiridion.memory:rollback-generation store id)))
                     (if (getf report :rolled-back)

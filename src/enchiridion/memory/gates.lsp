@@ -517,6 +517,48 @@ tasks' hashes, so each gate reads only its own pairs."
      WHERE id = ?"
    (list result now reason result result generation-id)))
 
+(defun adopt-generation (store generation-id &key (now (get-universal-time)))
+  "Make a completed non-live GENERATION-ID live without running the gates.
+The operator override is recorded as a generation check. A building generation
+is refused because its assertions are incomplete; a retired or rolled-back one
+is refused because it is not a candidate."
+  (let ((row (generation-row store generation-id)))
+    (cond
+      ((null row)
+       (list :promoted nil :reason :no-such-generation))
+      ((string= (enchiridion.memory.store:field row "status") "live")
+       (list :promoted t :generation-id generation-id :already-live t))
+      ((string= (enchiridion.memory.store:field row "status") "building")
+       (list :promoted nil :reason :still-building :status "building"))
+      ((not (member (enchiridion.memory.store:field row "status")
+                    '("candidate" "quarantined" "held") :test #'string=))
+       (list :promoted nil :reason :not-adoptable
+             :status (enchiridion.memory.store:field row "status")))
+      (t
+       (let ((status (enchiridion.memory.store:field row "status")))
+         (cond ((string= status "quarantined")
+                (let ((requeue (requeue-generation store generation-id)))
+                  (unless (getf requeue :requeued)
+                    (return-from adopt-generation
+                      (list :promoted nil :reason (getf requeue :reason)
+                            :status (getf requeue :status))))))
+               ((string= status "held")
+                (set-generation-status store generation-id "candidate"
+                                       :detail "operator override")
+                (enchiridion.memory.store:exec
+                 store "UPDATE generations
+                           SET promotion_result = '', promotion_checked_ts = NULL,
+                               quarantine_reason = ''
+                         WHERE id = ?"
+                 (list generation-id)))))
+       (let ((promotion (promote-generation store generation-id)))
+         (when (getf promotion :promoted)
+           (record-check store generation-id "operator-override" t
+                         (list :reason "operator override" :now now))
+           (set-promotion-result store generation-id "adopted"
+                                 :reason "operator override" :now now))
+         promotion)))))
+
 (defun gate-candidate (store generation-id &key (canaries *memory-canaries*)
                                                (scorer #'answer-scorer) (tail :current))
   "Run GENERATION-ID through promotion gates in order: provenance, canary,

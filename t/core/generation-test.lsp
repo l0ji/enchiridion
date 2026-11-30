@@ -1167,6 +1167,59 @@ subject from the question before it, the way the model deriver is asked to."
       (ok (zerop (getf (enchiridion.memory:promotion-precision store) :checked)))
       (ng (enchiridion.memory:promotion-freeze store)))))
 
+(deftest an-operator-can-adopt-a-quarantined-generation ()
+  (with-gate-world (store directory generation)
+    (enchiridion.memory:gate-candidate store generation :canaries '())
+    (ok (string= "quarantined" (status-of store generation)))
+    (let ((report (enchiridion.memory:adopt-generation store generation)))
+      (ok (getf report :promoted))
+      (ok (= generation (enchiridion.memory:live-generation-id store)))
+      (ok (string= "live" (status-of store generation)))
+      (ok (equal "pass"
+                 (enchiridion.memory.store:field
+                  (first (enchiridion.memory.store:query-rows
+                          store "SELECT result FROM generation_checks
+                                  WHERE generation_id = ? AND kind = 'operator-override'"
+                          (list generation)))
+                  "result")))
+      (ok (string= "adopted"
+                   (enchiridion.memory.store:field
+                    (first (enchiridion.memory.store:query-rows
+                            store "SELECT promotion_result FROM generations WHERE id = ?"
+                            (list generation)))
+                    "promotion_result"))))))
+
+(deftest an-operator-can-adopt-a-held-generation ()
+  (with-gate-world (store directory generation)
+    (dotimes (i 5) (gated-generation store "quarantined"))
+    (enchiridion.memory:gate-candidate store generation
+                                       :canaries (passing-canaries)
+                                       :scorer #'assertion-scorer)
+    (ok (string= "held" (status-of store generation)))
+    (let ((report (enchiridion.memory:adopt-generation store generation)))
+      (ok (getf report :promoted))
+      (ok (= generation (enchiridion.memory:live-generation-id store)))
+      (ok (string= "live" (status-of store generation)))
+      (ok (string= "adopted"
+                   (enchiridion.memory.store:field
+                    (first (enchiridion.memory.store:query-rows
+                            store "SELECT promotion_result FROM generations WHERE id = ?"
+                            (list generation)))
+                    "promotion_result"))))))
+
+(deftest an-operator-cannot-adopt-a-building-generation ()
+  (with-store (store directory)
+    (let ((enchiridion.memory:*assertion-deriver* #'test-deriver))
+      (write-body store "alpha is beta")
+      (write-body store "alpha is beta again")
+      (let* ((report (enchiridion.memory:build-candidate store :limit 1))
+             (generation (getf report :generation-id)))
+        (ok (eq :building (getf report :status)))
+        (let ((adopt (enchiridion.memory:adopt-generation store generation)))
+          (ng (getf adopt :promoted))
+          (ok (eq :still-building (getf adopt :reason)))
+          (ok (zerop (enchiridion.memory:live-generation-id store))))))))
+
 (deftest a-candidate-that-passes-during-a-freeze-is-held ()
   (with-gate-world (store directory generation)
     (dotimes (i 5) (gated-generation store "quarantined"))

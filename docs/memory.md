@@ -99,7 +99,11 @@ promoting it:
 A failing candidate is quarantined without touching the live generation. On a
 fresh log, T2 skips until enough Q&A pairs exist (`enchiridion memory preflight`
 reports any missing prerequisites). Manage generations with `enchiridion memory
-candidates|gates|build|promote|regate|rollback`.
+candidates|gates|build|promote|regate|adopt|rollback`.
+
+`memory adopt <id>` makes a completed candidate live without running the
+gates and records an operator-override check. Use it to rescue a generation
+after a gate is known to be wrong, not as a routine promotion path.
 
 ### Canaries
 

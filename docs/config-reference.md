@@ -139,6 +139,11 @@ Default `:block-limits`: `(:persona 6000 :operator 1600 :world 3000 :adapt 1200
 
 ### T2 claim derivation and promotion gates
 
+T2 does not retry a request that hits its deadline within the same batch.
+Enchiridion closes the connection, but the provider may still charge for the
+request. To stop scheduled T2 calls without turning off episodic logging or
+retrieval, set `(:t2-enabled nil)` under `:memory`.
+
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `:t2-enabled` | `t` | Allow scheduled T2 promotion passes |
@@ -148,6 +153,7 @@ Default `:block-limits`: `(:persona 6000 :operator 1600 :world 3000 :adapt 1200
 | `:t2-max-episodes-per-tick` | `25` | Episodes derived per tick |
 | `:t2-max-tokens-per-pass` | `2000000` | Rolling 24h token cap for T2 |
 | `:t2-deriver-max-tokens` | `16384` | Max tokens per derivation call |
+| `:t2-deriver-deadline-seconds` | `15` | Wall-clock limit per derivation HTTP request (positive integer) |
 | `:t2-deriver-model` | `nil` | Derivation model (unset uses `:model-cheap`) |
 | `:t2-deriver-concurrency` | `4` | Concurrent derivation calls |
 | `:t2-max-tokens-per-episode` | `16000` | Cost gate: max tokens per derived episode |

@@ -1645,6 +1645,29 @@ shipped schedule."
           (enchiridion.memory:build-candidate store :limit 10)
           (ok (= 1 (conflict-count store))))))))
 
+(deftest a-slow-t2-request-is-stopped-without-retrying-the-episode ()
+  (with-store (store directory)
+    (let* ((calls 0)
+           (returned nil)
+           (enchiridion.llm::*http-request-function*
+             (lambda (url &rest options)
+               (declare (ignore url options))
+               (incf calls)
+               (sleep 5)
+               (setf returned t)
+               (values "[]" 200)))
+           (enchiridion.memory:*assertion-deriver*
+             (enchiridion.memory:make-model-assertion-deriver
+              (enchiridion.llm:openai-backend :api-key "k" :timeout 60 :retries 2)
+              :deadline-seconds 1)))
+      (write-body store "alpha is beta")
+      (let ((report (enchiridion.memory:build-candidate store :limit 1)))
+        (ok (= 1 calls))
+        (ng returned)
+        (ok (search "no reply within 1 seconds" (or (getf report :failed) "")))
+        (ok (zerop (getf report :processed)))
+        (ok (= 1 (getf report :remaining)))))))
+
 (deftest an-outage-stops-the-batch-after-a-few-failures ()
   ;; An outage once ground through 384 episodes of timeouts for 85 minutes.
   (with-store (store directory)

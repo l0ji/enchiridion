@@ -77,6 +77,15 @@ via HEADER-PAIRS."
 (defparameter *request-deadline-factor* 5
   "The wall-clock deadline as a multiple of one socket timeout.")
 
+(defvar *http-deadline-limit-seconds* nil
+  "When set, cap each HTTP attempt at this many seconds.")
+
+(defun http-request-deadline (request)
+  (let ((seconds (* *request-deadline-factor* (http-request-timeout request))))
+    (if *http-deadline-limit-seconds*
+        (min seconds *http-deadline-limit-seconds*)
+        seconds)))
+
 (defparameter +http-response-limit+ (* 16 1024 1024)
   "The maximum response body size in bytes.")
 
@@ -109,10 +118,10 @@ via HEADER-PAIRS."
 (defun bounded-http-request (request &key (method :post)
                                          (body-limit +http-response-limit+))
   "Send REQUEST with an overall deadline and a bounded response body."
-  (let ((seconds (* *request-deadline-factor* (http-request-timeout request))))
+  (let ((seconds (http-request-deadline request)))
     (enchiridion.compat:with-deadline
         (seconds :on-timeout
-                 (error 'enchiridion.errors:transport-error
+                 (error 'enchiridion.errors:http-deadline-exceeded
                         :detail (format nil "no reply within ~A seconds" seconds)))
       (handler-bind
           ((dexador.error:http-request-failed
@@ -173,9 +182,9 @@ if non-JSON."
 (defun post-with-retries (transport request retries)
   "Send REQUEST via TRANSPORT, retrying HTTP 429 and 5xx up to RETRIES times
 with linear backoff (*RETRY-DELAY* * attempt). Each attempt has a wall-clock
-deadline of *REQUEST-DEADLINE-FACTOR* * timeout; timeouts and other 4xx fail immediately."
+deadline; timeouts and other 4xx fail immediately."
   (let ((attempt 0)
-        (deadline (* *request-deadline-factor* (http-request-timeout request)))
+        (deadline (http-request-deadline request))
         (url (http-request-url request)))
     (loop
       (let ((started (get-internal-real-time)))
@@ -186,7 +195,7 @@ deadline of *REQUEST-DEADLINE-FACTOR* * timeout; timeouts and other 4xx fail imm
                                          (enchiridion.log:log-warn
                                           :llm "request timed out after ~As: ~A (attempt ~D)"
                                           deadline url (1+ attempt))
-                                         (error 'enchiridion.errors:transport-error
+                                         (error 'enchiridion.errors:http-deadline-exceeded
                                                 :detail (format nil "no reply within ~A seconds"
                                                                 deadline))))
                            (funcall transport request))))

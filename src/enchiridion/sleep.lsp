@@ -679,7 +679,7 @@ Limits retries per turn window to +COMPACTION-ATTEMPTS-PER-WINDOW+ without advan
   (let ((id (getf report :generation-id)))
     (let ((line
             (ecase (getf report :outcome)
-              (:building (format nil "T2 building generation ~D (~D episode~:P remaining~@[; ~D skipped after two failed calls~]~@[; a deriver call failed: ~A~]~:[~;; another builder holds it~])"
+              (:building (format nil "T2 building generation ~D (~D episode~:P remaining~@[; ~D skipped after deriver failures~]~@[; a deriver call failed: ~A~]~:[~;; another builder holds it~])"
                                  id (getf report :remaining)
                                  (let ((skipped (getf report :skipped)))
                                    (and skipped (plusp skipped) skipped))

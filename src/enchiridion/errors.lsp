@@ -65,6 +65,11 @@
                  (format stream "The transport failed."))))
   (:documentation "Transient network, HTTP, or gateway failure."))
 
+(define-condition http-deadline-exceeded (transport-error) ()
+  (:report (lambda (condition stream)
+             (write-string (error-detail condition) stream)))
+  (:documentation "An HTTP request reached its wall-clock deadline."))
+
 ;;;; Tools.
 
 (define-condition tool-error (enchiridion-error)

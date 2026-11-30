@@ -186,6 +186,7 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:t2-max-tokens-per-pass 2000000)
     ;; Higher reply cap for T2 deriver calls (reasoning models need headroom).
     (:t2-deriver-max-tokens 16384)
+    (:t2-deriver-deadline-seconds 15)
     (:t2-deriver-concurrency 4)
     ;; T2 deriver model; NIL falls back to :llm :model-cheap.
     (:t2-deriver-model nil)

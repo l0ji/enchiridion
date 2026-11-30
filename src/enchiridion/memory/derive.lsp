@@ -132,8 +132,9 @@ session (truncated to +DERIVER-CONTEXT-LIMIT+), or NIL."
               (subseq body 0 +deriver-context-limit+)
               body))))))
 
-(defun make-model-assertion-deriver (backend &key model)
-  "Return an assertion deriver calling BACKEND (with optional MODEL).
+(defun make-model-assertion-deriver (backend &key model
+                                         (deadline-seconds *t2-deriver-deadline-seconds*))
+  "Return an assertion deriver calling BACKEND with a per-request HTTP deadline.
 Records usage to STORE on :t2 and *DERIVATION-TOKENS*; malformed model output
 returns NIL rather than signalling."
   (lambda (store episode)
@@ -148,7 +149,8 @@ returns NIL rather than signalling."
                                     (episode-role episode)
                                     (episode-channel episode)
                                     (deriver-record-text body)))))
-           (completion (enchiridion.llm:complete backend messages :model model)))
+           (completion (let ((enchiridion.llm:*http-deadline-limit-seconds* deadline-seconds))
+                         (enchiridion.llm:complete backend messages :model model))))
       (when *derivation-tokens*
         (incf *derivation-tokens*
               (enchiridion.llm:completion-total-tokens completion)))

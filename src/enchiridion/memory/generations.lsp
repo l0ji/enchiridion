@@ -411,14 +411,16 @@ objects exist for (subject, relation); updates still close superseded rows."
           (list :assertions assertions :events events :tokens *derivation-tokens*))
       (error (condition)
         (list :error (enchiridion.errors:condition-report-line condition)
+              :timed-out (typep condition 'enchiridion.errors:http-deadline-exceeded)
               :tokens *derivation-tokens*)))))
 
 (defun derive-concurrently (store episodes &key (deriver *assertion-deriver*)
                                                 (concurrency *t2-deriver-concurrency*)
                                                 (attempts 2))
   "Run DERIVE-ONE across EPISODES with up to CONCURRENCY threads, returning
-results in input order with cumulative :TOKENS. Failed calls requeue up to
-ATTEMPTS times; 2*CONCURRENCY consecutive errors trip the breaker, leaving untried items NIL."
+results in input order with cumulative :TOKENS. Failures other than deadline
+expirations requeue until ATTEMPTS is reached. The breaker trips after
+2*CONCURRENCY consecutive errors, leaving untried items NIL."
   (let* ((items (coerce episodes 'vector))
          (n (length items))
          (results (make-array n :initial-element nil))
@@ -441,7 +443,9 @@ ATTEMPTS times; 2*CONCURRENCY consecutive errors trip the breaker, leaving untri
                      (if (getf result :error) (incf streak) (setf streak 0))
                      ;; The worker that puts it back is still looping, so the
                      ;; retry is picked up even when every other worker is done.
-                     (when (and (getf result :error) (< (aref tries i) attempts))
+                     (when (and (getf result :error)
+                                (not (getf result :timed-out))
+                                (< (aref tries i) attempts))
                        (setf queue (append queue (list i))))))))))
       (if (or (<= concurrency 1) (<= n 1))
           (work)

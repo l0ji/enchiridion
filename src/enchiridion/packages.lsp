@@ -68,7 +68,7 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
   (:use #:cl)
   (:export
    #:enchiridion-error #:configuration-error #:usage-error #:missing-command
-   #:backend-error #:transport-error #:tool-error #:schema-error
+   #:backend-error #:transport-error #:http-deadline-exceeded #:tool-error #:schema-error
    #:block-overflow #:block-frozen #:bootstrap-pending #:budget-exceeded
    #:duplicate-message #:not-found #:unauthorized #:condition-report-line
    #:turn-cancelled #:turn-busy #:busy-agent
@@ -122,6 +122,7 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
    #:http-request #:make-http-request #:http-request-url #:http-request-body
    #:http-request-headers #:http-request-timeout
    #:http-post #:http-get #:post-with-retries #:merge-headers
+   #:*http-deadline-limit-seconds*
    #:ensure-trailing-slash #:new-session-id #:provider-error-message
    ;; The runtime catalog and the provider table that consumes it.
    #:read-catalog-file #:refresh-catalog #:catalog-providers

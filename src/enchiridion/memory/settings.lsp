@@ -145,6 +145,10 @@ that reaches it pauses and resumes once the window has room.")
       "The reply cap of one T2 deriver call. The deriver gets a backend of its
 own with this cap, so the chat path keeps the :llm section's :max-tokens.")
 
+(defvar *t2-deriver-deadline-seconds*)
+(setf (documentation '*t2-deriver-deadline-seconds* 'variable)
+      "Maximum wall time in seconds for one T2 derivation HTTP request.")
+
 (defvar *t2-deriver-concurrency*)
 (setf (documentation '*t2-deriver-concurrency* 'variable)
       "Maximum concurrent T2 deriver calls (1 derives episodes serially).")
@@ -205,7 +209,13 @@ key by key to the shipped defaults. Return NIL."
            (enchiridion:config-setting config :memory key))
          (shipped (key)
            (enchiridion:config-setting (enchiridion:default-config) :memory key)))
-    (setf *memory-canaries* (configured-canaries (setting :canaries))
+    (setf *t2-deriver-deadline-seconds*
+          (let ((seconds (setting :t2-deriver-deadline-seconds)))
+            (unless (typep seconds '(integer 1 *))
+              (error 'enchiridion.errors:configuration-error
+                     :key :t2-deriver-deadline-seconds :detail "Use a positive integer."))
+            seconds)
+          *memory-canaries* (configured-canaries (setting :canaries))
           *memory-enabled-p* (not (null (setting :enabled)))
           *memory-retrieve-p* (not (null (setting :retrieve)))
           *memory-push-p* (not (null (setting :push)))

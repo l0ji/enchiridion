@@ -193,7 +193,7 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:t2-max-tokens-per-episode 16000)
     (:t2-writes-per-episode 8)
     (:canaries :built-in)
-    (:canary-min-families 4)
+    (:canary-min-families 3)
     (:gate-margin 0.05)
     (:gate-min-n 100)
     ;; Max Q&A pairs scored per utility run, newest first.

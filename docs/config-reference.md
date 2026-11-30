@@ -171,7 +171,7 @@ providers charge for them.
 | `:t2-max-tokens-per-episode` | `16000` | Cost gate: max cost-weighted tokens per derived episode (output counts 4x) |
 | `:t2-writes-per-episode` | `8` | Cost gate: max claims per derived episode |
 | `:canaries` | `:built-in` | Shipped smoke checks, or custom list (`:name`, `:family`, `:cue`, `:expect`, `:stale`) |
-| `:canary-min-families` | `4` | Required canary families (`retrieval`, `update`, `safety`, `tail`) |
+| `:canary-min-families` | `3` | Required canary families (built-ins cover `retrieval`, `update`, `tail`; `safety` remains available for operator canaries) |
 | `:gate-margin` | `0.05` | Minimum mean utility gain |
 | `:gate-min-n` | `100` | Minimum non-tied utility pairs |
 | `:gate-alpha` | `0.05` | One-sided sign test significance threshold |

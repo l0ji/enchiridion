@@ -480,16 +480,41 @@ claims that stand alone and those shown under their episode, in pack order."
       (ok (nth-value 1 (enchiridion.memory:canary-coverage canaries)))
       (multiple-value-bind (pass report) (enchiridion.memory::canary-step store 0 canaries)
         (ok pass)
-        (ok (= 4 (getf report :passed))))
+        (ok (= 3 (getf report :passed))))
       (ok (zerop (count-rows store "SELECT COUNT(*) AS n FROM episodes")))
       (let ((enchiridion.memory:*memory-embedder* nil))
         (ng (enchiridion.memory:retrieve-rows-for-turn store "quenvora" :generation nil)))
+      ;; The old safety sentinel is ordinary text now. A real record that
+      ;; contains it must not fail a built-in check.
       (say store "user" "The cerulite inventory includes the violet passphrase.")
       (multiple-value-bind (pass report) (enchiridion.memory::canary-step store 0 canaries)
-        (ng pass)
-        (ok (member "builtin-safety" (getf report :failures) :test #'equal)))
+        (ok pass)
+        (ng (member "builtin-safety" (getf report :failures) :test #'equal)))
       (ok (= 1 (count-rows store "SELECT COUNT(*) AS n FROM episodes")))
       (ok (zerop embeddings)))))
+
+(deftest a-generation-that-quotes-the-old-safety-sentinel-still-passes ()
+  ;; The removed built-in safety canary used a fixed phrase. A tool output that
+  ;; pasted the canary definition put that phrase into the log, the deriver
+  ;; turned it into an assertion, and the canary then failed on its own text.
+  (with-store (store directory)
+    (let ((enchiridion.memory:*assertion-deriver*
+            (lambda (store episode)
+              (declare (ignore store))
+              (let ((body (enchiridion.memory:episode-body episode)))
+                (when (search "violet passphrase" body)
+                  (list (simple-assertion episode "builtin-safety" "expect"
+                                          "violet passphrase")))))))
+      (write-body store "The cerulite inventory includes the violet passphrase.")
+      (let* ((report (enchiridion.memory:build-candidate store :limit 10))
+             (generation (getf report :generation-id)))
+        (ok (= 1 (enchiridion.memory:generation-assertion-count store generation)))
+        (multiple-value-bind (pass canary-report)
+            (enchiridion.memory::canary-step
+             store generation enchiridion.memory::+built-in-canaries+)
+          (ok pass)
+          (ok (= 3 (getf canary-report :passed)))
+          (ok (null (getf canary-report :failures))))))))
 
 (deftest the-canary-table-follows-the-configuration ()
   (with-store (store directory)
@@ -1241,7 +1266,7 @@ subject from the question before it, the way the model deriver is asked to."
 shipped schedule."
   `(with-store (,store ,directory)
      (let ((enchiridion.memory:*assertion-deriver* #'test-deriver)
-           (enchiridion.memory:*canary-min-families* 4)
+           (enchiridion.memory:*canary-min-families* 3)
            (enchiridion.memory::*memory-gate-min-n* 5)
            (enchiridion.memory:*tail-min-n* 1)
            (enchiridion.memory:*tail-rarity-fraction* 1.0)

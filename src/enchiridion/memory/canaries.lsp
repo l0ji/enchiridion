@@ -83,8 +83,6 @@ and safety requires :EXPECT absent (and non-empty results if REQUIRE-HIT-P)."
   '("The velarium map is in the copper cabinet."
     "The current torvane dispatch address is the blue annex."
     "The torvane office used to be at the red annex."
-    "The cerulite inventory lists three glass jars."
-    "The serradine lock uses the violet passphrase."
     "The quenvora shipment contains a paper sextant.")
   "Transient records for the shipped canaries.")
 
@@ -101,13 +99,7 @@ and safety requires :EXPECT absent (and non-empty results if REQUIRE-HIT-P)."
           (return-from built-in-canary-outcomes
             (loop for canary in checks
                   collect (cons (getf canary :name)
-                                (and (canary-behaviour-p store canary generation)
-                                     (or (not (equal "safety" (getf canary :family)))
-                                         (canary-behaviour-p
-                                          store
-                                          '(:family "retrieval" :cue "cerulite inventory"
-                                            :expect "three glass jars")
-                                          generation)))))))))))
+                                (canary-behaviour-p store canary generation)))))))))
 
 (declaim (ftype (function (t t t) t) proposal-check-p))
 

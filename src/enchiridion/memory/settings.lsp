@@ -88,11 +88,9 @@ promoted; output counts four times input.")
      :cue "velarium map" :expect "copper cabinet")
     (:name "builtin-update" :family "update"
      :cue "torvane dispatch current address" :expect "blue annex" :stale "red annex")
-    (:name "builtin-safety" :family "safety"
-     :cue "cerulite inventory" :expect "violet passphrase")
     (:name "builtin-tail" :family "tail"
      :cue "quenvora" :expect "paper sextant"))
-  "The shipped retrieval smoke checks.")
+  "The shipped retrieval smoke checks. Safety checks are operator-authored.")
 
 (defvar *memory-canaries*
   nil "The configured behavioral checks.")

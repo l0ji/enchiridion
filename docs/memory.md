@@ -89,8 +89,8 @@ candidate **generation** (versioned snapshot) and run five gates before
 promoting it:
 
 1. **Provenance** — every claim cites an exact span in an existing episode.
-2. **Canary** — retrieval checks across four families (`retrieval`, `update`,
-   `safety`, `tail`) all pass.
+2. **Canary** — the configured retrieval checks all pass (the built-ins
+   cover `retrieval`, `update`, and `tail`).
 3. **Utility** — statistically significant improvement on paired Q&A tasks
    (`:gate-margin`, `:gate-min-n`, `:gate-alpha`).
 4. **Tail** — recall on rare answers does not drop beyond `:tail-margin`.

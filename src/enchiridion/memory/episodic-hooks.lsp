@@ -251,12 +251,13 @@ a shorter prefix for ranking)."
                                   *pack-body-chars* ids)))
               (setf (gethash (enchiridion.memory.store:field row "id") bodies)
                     (enchiridion.memory.store:field row "body")))
-            (dolist (row rows rows)
+            (dolist (row rows)
               (let ((item (getf row :item)))
                 (when (equal (getf item :kind) "episode")
                   (let ((body (gethash (getf item :id) bodies)))
                     (when body
-                      (setf (getf item :body) body)))))))))))
+                      (setf (getf item :body) body))))))))
+        rows)))
 
 (defun select-pack-rows (store cue ranked)
   "Select final pack rows from RANKED: rerank, cut to :TOP-K, expand neighbours,

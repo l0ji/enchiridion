@@ -642,6 +642,13 @@ CALLS, when given, is a cons whose car counts the requests."
                                           first-store))
                              enchiridion.memory::*vector-indexes*))))))))
 
+(deftest a-claim-only-pack-keeps-its-rows ()
+  (with-store (store)
+    (let* ((row (list :item (list :kind "assertion" :id 1 :episode-id 2
+                                 :body "zebra stripes")))
+           (rows (enchiridion.memory:select-pack-rows store "zebra" (list row))))
+      (ok (equal (list row) rows)))))
+
 (deftest a-candidate-loads-a-prefix-and-the-pack-reads-further ()
   (with-store (store)
     (let ((enchiridion.memory::*retrieval-body-chars* 100)

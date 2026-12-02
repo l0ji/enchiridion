@@ -206,6 +206,21 @@
                              (list (getf report :generation-id))))))
             (ok (= 1 (enchiridion.memory.store:field row "n")))))))))
 
+(deftest an-exact-duplicate-does-not-block-the-candidate ()
+  (with-store (store directory)
+    (let ((enchiridion.memory:*assertion-deriver*
+            (lambda (store episode)
+              (declare (ignore store))
+              (values (list (simple-assertion episode "alpha" "is" "beta")
+                            (simple-assertion episode "alpha" "is" "beta"))
+                      nil))))
+      (write-body store "alpha is beta")
+      (let ((report (enchiridion.memory:build-candidate store :limit 10)))
+        (ok (= 1 (getf report :assertions)))
+        (ok (zerop (getf report :remaining)))
+        (ok (= 1 (enchiridion.memory:generation-assertion-count
+                  store (getf report :generation-id))))))))
+
 (deftest an-invalid-span-is-rejected ()
   (with-store (store directory)
     (let ((enchiridion.memory:*assertion-deriver*

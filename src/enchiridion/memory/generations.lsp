@@ -280,40 +280,42 @@ Candidates are limited to +DERIVATION-SCOPE-SQL+."
    (list generation-id episode-id parser-version (get-universal-time))))
 
 (defun insert-assertion (store assertion generation-id run-id)
-  "Insert ASSERTION under GENERATION-ID and return its new row id.
+  "Insert ASSERTION under GENERATION-ID and return its new row id, or NIL for a duplicate.
 A span that is empty, reversed, or outside the episode body is refused by
 SPAN-VALID-P before this function is called."
   (let ((tx-from (if (plusp (assertion-tx-from assertion))
                      (assertion-tx-from assertion)
                      (get-universal-time))))
-    (enchiridion.memory.store:exec
-     store
-     "INSERT INTO assertions
+    (when (plusp
+           (enchiridion.memory.store:exec
+            store
+            "INSERT INTO assertions
         (generation_id, subject, relation, object, polarity, episode_id,
          span_start, span_end, valid_from, valid_to, tx_from, tx_to,
          authority, authority_basis, provenance, cue_type, schema_id, run_id,
          retired_ts)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-     (list generation-id
-           (assertion-subject assertion)
-           (assertion-relation assertion)
-           (assertion-object assertion)
-           (assertion-polarity assertion)
-           (assertion-episode-id assertion)
-           (assertion-span-start assertion)
-           (assertion-span-end assertion)
-           (assertion-valid-from assertion)
-           (assertion-valid-to assertion)
-           tx-from
-           (assertion-tx-to assertion)
-           (assertion-authority assertion)
-           (assertion-authority-basis assertion)
-           (assertion-provenance assertion)
-           (assertion-cue-type assertion)
-           (assertion-schema-id assertion)
-           (if (plusp run-id) run-id generation-id)
-           nil))
-    (enchiridion.memory.store:last-row-id store)))
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT DO NOTHING"
+            (list generation-id
+                  (assertion-subject assertion)
+                  (assertion-relation assertion)
+                  (assertion-object assertion)
+                  (assertion-polarity assertion)
+                  (assertion-episode-id assertion)
+                  (assertion-span-start assertion)
+                  (assertion-span-end assertion)
+                  (assertion-valid-from assertion)
+                  (assertion-valid-to assertion)
+                  tx-from
+                  (assertion-tx-to assertion)
+                  (assertion-authority assertion)
+                  (assertion-authority-basis assertion)
+                  (assertion-provenance assertion)
+                  (assertion-cue-type assertion)
+                  (assertion-schema-id assertion)
+                  (if (plusp run-id) run-id generation-id)
+                  nil)))
+      (enchiridion.memory.store:last-row-id store))))
 
 (defun span-valid-p (assertion episode)
   "Return T when ASSERTION's span is a non-empty span inside EPISODE's body."
@@ -497,9 +499,10 @@ deadline expirations requeue until ATTEMPTS is reached. The breaker trips after
               (if (span-valid-p assertion episode)
                   (let ((id (insert-assertion store assertion generation-id
                                               generation-id)))
-                    (setf (assertion-id assertion) id)
-                    (push assertion inserted)
-                    (incf accepted))
+                    (when id
+                      (setf (assertion-id assertion) id)
+                      (push assertion inserted)
+                      (incf accepted)))
                   (incf rejected)))
             (dolist (event events)
               (insert-change-event store event generation-id generation-id))

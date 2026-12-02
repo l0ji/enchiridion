@@ -200,7 +200,7 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:utility-max-tasks 400)
     (:gate-alpha 0.05)
     ;; Pack size for utility A/B arms (~25% of :pack-chars).
-    (:gate-pack-chars 1100)
+    (:gate-pack-chars nil)
     (:tail-rarity-fraction 0.10)
     (:tail-min-n 50)
     (:tail-margin 0.02)

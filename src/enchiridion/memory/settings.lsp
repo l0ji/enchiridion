@@ -238,7 +238,7 @@ key by key to the shipped defaults. Return NIL."
           *memory-writes-per-episode* (setting :t2-writes-per-episode)
           *memory-gate-alpha* (setting :gate-alpha)
           *memory-tail-margin* (setting :tail-margin)
-          *gate-pack-chars* (setting :gate-pack-chars)
+          *gate-pack-chars* (or (setting :gate-pack-chars) *memory-pack-chars*)
           *t2-max-tokens-per-episode* (setting :t2-max-tokens-per-episode)
           *canary-min-families* (setting :canary-min-families)
           *tail-rarity-fraction* (setting :tail-rarity-fraction)

@@ -544,8 +544,8 @@ claims that stand alone and those shown under their episode, in pack order."
 
 (deftest utility-tasks-pair-each-question-with-its-answer ()
   (with-store (store directory)
-    (let* ((q1 (say store "user" "where is the deploy key"))
-           (a1 (say store "assistant" "in vault under ops"))
+    (let* ((q1 (say store "user" "where is the deploy key" :session "ops" :channel :fluxer))
+           (a1 (say store "assistant" "in vault under ops" :session "ops" :channel :fluxer))
            (q2 (say store "user" "which port does the api use"))
            (_ (say store "user" "a sleep pass" :channel :sleep))
            (a2 (say store "assistant" "port 9090"))
@@ -557,6 +557,8 @@ claims that stand alone and those shown under their episode, in pack order."
         (ok (string= "which port does the api use" (getf (first tasks) :cue)))
         (ok (= a2 (getf (first tasks) :expect-episode)))
         (ok (= a1 (getf (second tasks) :expect-episode)))
+        (ok (string= "ops" (getf (second tasks) :session)))
+        (ok (string= "fluxer" (getf (second tasks) :channel)))
         (ok (search (princ-to-string q1) (getf (second tasks) :name)))
         (ok (search (princ-to-string q2) (getf (first tasks) :name)))))))
 
@@ -1273,6 +1275,22 @@ subject from the question before it, the way the model deriver is asked to."
       (ok (zerop (enchiridion.memory:live-generation-id store)))
       (testing "and it counts toward the rate as a pass"
         (ok (= 5/6 (getf (enchiridion.memory:quarantine-rate store) :rate)))))))
+
+(deftest copied-live-claims-do-not-count-as-new-utility ()
+  (with-gate-world (store directory parent)
+    (ok (getf (enchiridion.memory:promote-generation store parent) :promoted))
+    (let* ((build (enchiridion.memory:build-candidate store :limit 100))
+           (candidate (getf build :generation-id))
+           (result (enchiridion.memory:gate-candidate
+                    store candidate :canaries (passing-canaries)
+                    :scorer #'assertion-scorer)))
+      (ok (equal "utility" (getf result :failed)))
+      (ok (= 0 (getf (getf result :report) :non-tied)))
+      (ok (= parent (enchiridion.memory:live-generation-id store)))
+      (multiple-value-bind (passes report)
+          (enchiridion.memory:utility-gate store candidate)
+        (ok passes)
+        (ok (= 5 (getf report :wins)))))))
 
 ;;;; The T2 schedule and pass.
 

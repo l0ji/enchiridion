@@ -23,8 +23,9 @@ of at least WINS heads in N fair coin flips, as an exact rational."
       (/ (loop for i from wins to n sum (binomial n i))
          (expt 2 n))))
 
-(defun paired-outcomes (store generation-id &key (task-hashes :all))
-  "Return GENERATION-ID's latest (RETENTION . CANDIDATE) outcome pairs per task.
+(defun paired-outcomes (store generation-id &key (task-hashes :all)
+                                             (baseline "retention"))
+  "Return GENERATION-ID's latest (BASELINE . CANDIDATE) outcome pairs per task.
 TASK-HASHES is :ALL or a list of task hashes to include; NIL matches nothing."
   (when (null task-hashes)
     (return-from paired-outcomes nil))
@@ -35,16 +36,16 @@ TASK-HASHES is :ALL or a list of task hashes to include; NIL matches nothing."
                      FROM gate_log g
                      JOIN (SELECT MAX(id) AS id FROM gate_log
                             WHERE generation_id = ? AND metric = 'outcome'
-                              AND arm IN ('retention', 'candidate')
+                              AND arm IN (?, 'candidate')
                               AND task_hash <> ''
                             GROUP BY task_hash, arm) latest
                        ON latest.id = g.id"
-                  (list generation-id)))
+                  (list generation-id baseline)))
       (let ((hash (enchiridion.memory.store:field row "task_hash")))
         (when (or (eq task-hashes :all) (member hash task-hashes :test #'string=))
           (let ((pair (or (gethash hash by-task) (cons nil nil)))
                 (value (enchiridion.memory.store:field row "value")))
-            (if (string= (enchiridion.memory.store:field row "arm") "retention")
+            (if (string= (enchiridion.memory.store:field row "arm") baseline)
                 (setf (car pair) value)
                 (setf (cdr pair) value))
             (setf (gethash hash by-task) pair)))))
@@ -54,10 +55,12 @@ TASK-HASHES is :ALL or a list of task hashes to include; NIL matches nothing."
 (defun utility-gate (store generation-id &key (margin *memory-gate-margin*)
                                               (min-n *memory-gate-min-n*)
                                               (alpha *memory-gate-alpha*)
-                                              (task-hashes :all))
-  "Return (values PASS-P REPORT) when GENERATION-ID beats retention-only on
+                                              (task-hashes :all)
+                                              (baseline "retention"))
+  "Return (values PASS-P REPORT) when GENERATION-ID beats BASELINE on
 paired tasks: >= MIN-N non-tied pairs, mean delta >= MARGIN, sign-test p < ALPHA."
-  (let* ((pairs (paired-outcomes store generation-id :task-hashes task-hashes))
+  (let* ((pairs (paired-outcomes store generation-id :task-hashes task-hashes
+                                 :baseline baseline))
          ;; Use exact rationals so decimal margins (e.g., 0.05) match without float drift.
          (deltas (mapcar (lambda (pair) (- (rational (cdr pair)) (rational (car pair))))
                          pairs))
@@ -151,6 +154,8 @@ returns a number (errors score 0); GENERATION is :LIVE, an id, or NIL."
              (pushed (if push (push-pack store cue :state (getf task :state)) ""))
              (rows (handler-case
                        (retrieve-rows-for-turn store (task-cue-text cue)
+                                               :session (getf task :session "default")
+                                               :channel (getf task :channel :cli)
                                                :generation generation)
                      (error () nil)))
              (value (handler-case (funcall scorer store task pushed rows)
@@ -232,6 +237,8 @@ fall back to the last assistant episode after the turn's last tool result."
   (let ((cue-id (enchiridion.memory.store:field row "cue_id")))
     (list :name (format nil "answer-~D" cue-id)
           :cue (enchiridion.memory.store:field row "cue")
+          :session (enchiridion.memory.store:field row "session")
+          :channel (enchiridion.memory.store:field row "channel")
           :cue-episode cue-id
           :expect-episode (enchiridion.memory.store:field row "answer_id"))))
 
@@ -242,7 +249,7 @@ excluding sleep-channel and memory-role episodes."
           (enchiridion.memory.store:query-rows
            store
            (format nil "~A
-             SELECT a.turn_key AS cue_id, u.body AS cue, a.answer_id
+             SELECT a.turn_key AS cue_id, u.body AS cue, u.session, u.channel, a.answer_id
                FROM answers a
                JOIN episodes u ON u.id = a.turn_key
               WHERE a.answer_id IS NOT NULL
@@ -341,7 +348,8 @@ by rarity_raw (unlike TAIL-SAMPLE, restricted to TASKS)."
        FROM answers a JOIN episodes ans ON ans.id = a.answer_id
       ORDER BY unscored, rarity DESC, a.answer_id
       LIMIT ?)
-     SELECT s.cue_id, u.body AS cue, s.answer_id, s.eligible, s.ranked
+     SELECT s.cue_id, u.body AS cue, u.session, u.channel,
+            s.answer_id, s.eligible, s.ranked
        FROM sample s JOIN episodes u ON u.id = s.cue_id
       ORDER BY s.unscored, s.rarity DESC, s.answer_id"
            (pair-scope-sql))
@@ -491,7 +499,10 @@ or uncovered suite fails, because it freezes promotion."
                 (list :families families :passed (getf result :passed)
                       :failed (getf result :failed) :failures (getf result :failures)))))))
 
-(defun measure-candidate (store generation-id scorer tail)
+(defun generation-parent (store generation-id)
+  (enchiridion.memory.store:field (generation-row store generation-id) "parent_id"))
+
+(defun measure-candidate (store generation-id scorer tail parent)
   "Score the utility tasks and the tail sample under both arms for
 GENERATION-ID, and return two values: the tail tasks' hashes and the utility
 tasks' hashes, so each gate reads only its own pairs."
@@ -503,6 +514,8 @@ tasks' hashes, so each gate reads only its own pairs."
                                                     :test #'string=))
                                           tail))))
     (compare-arms store generation-id scored scorer)
+    (when parent
+      (run-arm store "parent" tasks scorer :generation parent :generation-id generation-id))
     (values (mapcar #'task-hash tail) utility-hashes)))
 
 (defun set-promotion-result (store generation-id result &key (reason "")
@@ -569,7 +582,11 @@ and passing all five promotes it (unless frozen, which marks it held)."
       (return-from gate-candidate
         (list :promoted nil :reason :not-a-candidate
               :status (and row (enchiridion.memory.store:field row "status"))))))
-  (let ((tail-hashes nil) (utility-hashes nil) (approvals (approved-canaries)))
+  (let* ((parent (generation-parent store generation-id))
+         (baseline (if parent "parent" "retention"))
+         (tail-hashes nil)
+         (utility-hashes nil)
+         (approvals (approved-canaries)))
     (flet ((gate (kind thunk)
              (multiple-value-bind (pass-p report) (funcall thunk)
                (record-check store generation-id kind pass-p report)
@@ -582,8 +599,9 @@ and passing all five promotes it (unless frozen, which marks it held)."
       (gate "canary" (lambda () (canary-step store generation-id canaries approvals)))
       (gate "utility" (lambda ()
                         (setf (values tail-hashes utility-hashes)
-                              (measure-candidate store generation-id scorer tail))
-                        (utility-gate store generation-id :task-hashes utility-hashes)))
+                              (measure-candidate store generation-id scorer tail parent))
+                        (utility-gate store generation-id :task-hashes utility-hashes
+                                       :baseline baseline)))
       (gate "tail" (lambda () (tail-gate store generation-id tail-hashes)))
       (gate "cost" (lambda () (cost-gate store generation-id)))
       ;; A held candidate passed all gates and lowers the quarantine rate.
@@ -610,9 +628,12 @@ post-check rows are what the freeze and promotion precision read."
     (record-check store generation-id "post-canary" canary-ok canary-report)
     (let ((utility-ok
             (and canary-ok
-                 (let ((utility-hashes (nth-value 1 (measure-candidate store generation-id scorer nil))))
+                 (let* ((parent (generation-parent store generation-id))
+                        (utility-hashes (nth-value 1 (measure-candidate
+                                                      store generation-id scorer nil parent))))
                         (multiple-value-bind (ok report)
-                            (utility-gate store generation-id :task-hashes utility-hashes)
+                            (utility-gate store generation-id :task-hashes utility-hashes
+                                          :baseline (if parent "parent" "retention"))
                           (record-check store generation-id "post-utility" ok report))))))
       (if (and canary-ok utility-ok)
           (list :held t :generation-id generation-id)

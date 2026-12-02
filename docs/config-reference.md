@@ -175,7 +175,7 @@ providers charge for them.
 | `:gate-margin` | `0.05` | Minimum mean utility gain |
 | `:gate-min-n` | `100` | Minimum non-tied utility pairs |
 | `:gate-alpha` | `0.05` | One-sided sign test significance threshold |
-| `:gate-pack-chars` | `1100` | Pack character cap used in utility comparison |
+| `:gate-pack-chars` | `nil` | Override the utility pack budget; `nil` uses `:pack-chars` |
 | `:utility-max-tasks` | `400` | Max Q&A pairs scored in utility gate |
 | `:tail-rarity-fraction` | `0.10` | Rarest fraction of eligible answers sampled |
 | `:tail-min-n` | `50` | Minimum tail sample size (capped at `400`) |

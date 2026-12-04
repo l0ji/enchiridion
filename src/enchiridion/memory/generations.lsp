@@ -425,17 +425,27 @@ for thread safety."
     (handler-case
         (multiple-value-bind (assertions events truncated)
             (funcall deriver store episode)
-          (list :assertions assertions :events events
-                :tokens *derivation-tokens* :cost *derivation-cost*
-                :truncated (not (null truncated))))
+          (append
+           (if (and truncated (null assertions) (null events))
+               (list :error (concatenate
+                             'string "T2 reply cap reached without a complete assertion; "
+                             "choose a non-reasoning deriver model")
+                     :incomplete t)
+               (list :assertions assertions :events events))
+           (list :tokens *derivation-tokens* :cost *derivation-cost*
+                 :truncated (not (null truncated)))))
       (error (condition)
         (list :error (enchiridion.errors:condition-report-line condition)
               :timed-out (typep condition 'enchiridion.errors:http-deadline-exceeded)
               :tokens *derivation-tokens* :cost *derivation-cost*)))))
 
+(defparameter +t2-deriver-attempts+ 2
+  "How many times one episode's derivation may be tried before it is skipped.
+A retry spends the same again, so admission charges every attempt.")
+
 (defun derive-concurrently (store episodes &key (deriver *assertion-deriver*)
                                                 (concurrency *t2-deriver-concurrency*)
-                                                (attempts 2))
+                                                (attempts +t2-deriver-attempts+))
   "Run DERIVE-ONE across EPISODES with up to CONCURRENCY threads, returning
 results in input order with cumulative :TOKENS and :COST. Failures other than
 deadline expirations requeue until ATTEMPTS is reached. The breaker trips after
@@ -466,6 +476,7 @@ deadline expirations requeue until ATTEMPTS is reached. The breaker trips after
                      ;; retry is picked up even when every other worker is done.
                      (when (and (getf result :error)
                                 (not (getf result :timed-out))
+                                (not (getf result :incomplete))
                                 (< (aref tries i) attempts))
                        (setf queue (append queue (list i))))))))))
       (if (or (<= concurrency 1) (<= n 1))
@@ -585,7 +596,7 @@ another builder holds the lease, or :NO-DERIVER if *ASSERTION-DERIVER* is NIL."
                             for error = (or (null result) (getf result :error))
                             do (cond
                                  (failure)
-                                 ((and error outage)
+                                 ((and error outage (not (getf result :incomplete)))
                                   (setf failure
                                         (or (getf result :error)
                                             "the deriver returned nothing")))

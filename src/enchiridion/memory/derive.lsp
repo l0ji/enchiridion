@@ -3,9 +3,16 @@
 
 (in-package #:enchiridion.memory)
 
-(defparameter +assertion-parser-brief+
-  "You extract factual assertions from one episodic record. Answer with a JSON array only. Each element has subject, relation, object, polarity (1 or 0), span_start, span_end, valid_from and valid_to. The span is a character range in the record that contains the evidence for the assertion. Use null for an unknown valid_from or valid_to. If the record contains no factual assertion, answer []. You may also be given the turn before the record: use it only to understand what the record refers to, for example to name the subject an answer is about. Every span must point into the record, never into the earlier turn."
-  "The parser's only persona. It is a data task, not a conversation.")
+(defparameter +assertion-parser-brief-format+
+  "You extract durable facts from one record. Reply with a JSON array only, at most ~D tuples. Each tuple is [subject,relation,object,span_start,span_end,polarity,valid_from,valid_to]. polarity is 1 or 0; polarity, valid_from and valid_to are optional and may be null. span_start and span_end are a character range in the record that proves the tuple. A turn before the record is context only: it may name the subject, but every span points into the record. Keep facts that stay true, not chatter or one-off commands. If nothing durable, reply [].")
+
+(defun max-assertions-per-record ()
+  "Return the per-record assertion limit from the volume gate's write allowance."
+  (max 1 (or *memory-writes-per-episode* 8)))
+
+(defun assertion-parser-brief (&optional (limit (max-assertions-per-record)))
+  "Return the parser brief asking for at most LIMIT tuples."
+  (format nil +assertion-parser-brief-format+ limit))
 
 (defun json-object-field (object key &optional default)
   "Return KEY from a parsed JSON OBJECT, or DEFAULT.
@@ -24,6 +31,17 @@ branch covers a caller that hands over jzon's own shape."
     ((vectorp value) (coerce value 'list))
     ((listp value) value)
     (t nil)))
+
+(defun json-index (sequence index &optional default)
+  "Return element INDEX of SEQUENCE, or DEFAULT when INDEX is out of range."
+  (if (and (integerp index) (< -1 index (length sequence)))
+      (elt sequence index)
+      default))
+
+(defun json-tuple-p (value)
+  "Return T when VALUE is a parsed JSON array, not an object plist."
+  (or (vectorp value)
+      (and (listp value) (not (keywordp (first value))))))
 
 (defun strip-json-fence (text)
   "Return TEXT with a markdown code fence removed when one is present."
@@ -62,16 +80,23 @@ output instead of signalling."
 
 (defun assertion-from-json (object episode)
   "Return one ASSERTION from OBJECT, or NIL when a required field is missing.
-The span is required and is clamped only by validation later; a row with no
-span is not an assertion."
-  (let ((subject (json-object-field object "subject"))
-        (relation (json-object-field object "relation"))
-        (object-value (json-object-field object "object"))
-        (polarity (json-integer (json-object-field object "polarity" 1)))
-        (span-start (json-integer (json-object-field object "span_start")))
-        (span-end (json-integer (json-object-field object "span_end")))
-        (valid-from (json-integer (json-object-field object "valid_from")))
-        (valid-to (json-integer (json-object-field object "valid_to"))))
+OBJECT is a legacy keyword plist or the compact tuple
+[subject,relation,object,span_start,span_end,polarity,valid_from,valid_to],
+whose last three entries may be absent. The span is required and is validated
+later; a row with no span is not an assertion."
+  (let* ((tuple-p (json-tuple-p object))
+         (field (lambda (name index &optional default)
+                  (if tuple-p
+                      (json-index object index default)
+                      (json-object-field object name default))))
+         (subject (funcall field "subject" 0))
+         (relation (funcall field "relation" 1))
+         (object-value (funcall field "object" 2))
+         (polarity (json-integer (funcall field "polarity" 5 1)))
+         (span-start (json-integer (funcall field "span_start" 3)))
+         (span-end (json-integer (funcall field "span_end" 4)))
+         (valid-from (json-integer (funcall field "valid_from" 6)))
+         (valid-to (json-integer (funcall field "valid_to" 7))))
     (when (and (stringp subject) (plusp (length subject))
                (stringp relation) (plusp (length relation))
                (stringp object-value) (plusp (length object-value))
@@ -94,15 +119,16 @@ span is not an assertion."
        :cue-type "semantic"
        :run-id 0))))
 
-(defun json-object-spans (text)
-  "Return the character spans of the complete objects in TEXT, a JSON array.
-Strings and escapes are skipped, so a brace inside one does not open or close
-an object, and a last object cut off at the reply cap is not included."
+(defun json-element-spans (text)
+  "Return the character spans of the complete elements of TEXT, a JSON array.
+An element is an object or a compact tuple. Strings and escapes are skipped, so
+a bracket inside one does not open or close anything, and a last element cut
+off at the reply cap is not included."
   (let ((start (position #\[ text))
         (depth 0) (in-string nil) (escaped nil)
-        (object-start nil) (spans '()))
+        (element-start nil) (spans '()))
     (when start
-      (loop for index from start below (length text)
+      (loop for index from (1+ start) below (length text)
             for character = (char text index)
             do (cond
                  (escaped (setf escaped nil))
@@ -111,36 +137,44 @@ an object, and a last object cut off at the reply cap is not included."
                  ((char= character #\")
                   (setf in-string (not in-string)))
                  (in-string)
-                 ((char= character #\{)
-                  (when (zerop depth) (setf object-start index))
+                 ((or (char= character #\{) (char= character #\[))
+                  (when (zerop depth) (setf element-start index))
                   (incf depth))
-                 ((char= character #\})
-                  (when (plusp depth)
-                    (decf depth)
-                    (when (and (zerop depth) object-start)
-                      (push (cons object-start (1+ index)) spans)
-                      (setf object-start nil))))
-                 ((and (char= character #\]) (zerop depth))
-                  (return)))))
+                 ((or (char= character #\}) (char= character #\]))
+                  (cond
+                    ((plusp depth)
+                     (decf depth)
+                     (when (zerop depth)
+                       (when element-start
+                         (push (cons element-start (1+ index)) spans)
+                         (setf element-start nil))))
+                    ((char= character #\]) (return)))))))
     (nreverse spans)))
 
 (defun parse-truncated-assertion-json (text)
-  "Return the complete objects of TEXT, an array cut off at the reply cap."
-  (loop for (start . end) in (json-object-spans text)
+  "Return the complete elements of TEXT, an array cut off at the reply cap."
+  (loop for (start . end) in (json-element-spans text)
         for object = (handler-case
                          (enchiridion.llm:parse-json (subseq text start end))
                        (error () nil))
         when object collect object))
 
-(defun assertions-from-model-text (text episode &key truncated-p)
-  "Return the assertions in TEXT that describe EPISODE.
-When TRUNCATED-P and TEXT is not a complete array, the complete objects before
+(defun assertions-from-model-text (text episode &key truncated-p
+                                                  (limit (max-assertions-per-record)))
+  "Return the assertions in TEXT that describe EPISODE, at most LIMIT.
+When TRUNCATED-P and TEXT is not a complete array, the complete elements before
 the cut are parsed rather than losing the whole reply."
   (let ((objects (or (parse-assertion-json text)
-                     (and truncated-p (parse-truncated-assertion-json text)))))
-    (loop for object in objects
-          for assertion = (assertion-from-json object episode)
-          when assertion collect assertion)))
+                     (and truncated-p (parse-truncated-assertion-json text))))
+        (kept '())
+        (count 0))
+    (dolist (object objects (nreverse kept))
+      (when (>= count limit)
+        (return (nreverse kept)))
+      (let ((assertion (assertion-from-json object episode)))
+        (when assertion
+          (push assertion kept)
+          (incf count))))))
 
 (defparameter +derivation-cache-seconds+ 86400
   "How long a derivation reply is reused for the same prompt and model.
@@ -148,13 +182,16 @@ A failed candidate is retried by building a new generation, which would
 otherwise call the model over the same episodes again. Reuse makes a retry
 inside the horizon free; the horizon lets a later retry sample afresh.")
 
+(defparameter +incomplete-derivation-reply+ "T2_INCOMPLETE_REPLY"
+  "Cache marker for a capped reply without a complete assertion.")
+
 (defun derivation-cache-key (backend model messages)
   "Return the cache key for MODEL and MESSAGES on BACKEND: a digest of the whole
-prompt, so a changed brief, body, context, or model is a different key."
+prompt and reply cap, so changed extraction settings use a different key."
   (content-hash
-   (format nil "~A/~A~%~{~A~^~%~}"
+   (format nil "~A/~A/~A~%~{~A~^~%~}"
            (enchiridion.llm:backend-name backend)
-           (or model "")
+           (or model "") *t2-deriver-max-tokens*
            (mapcar #'enchiridion.llm:message-content messages))))
 
 (defun cached-derivation-reply (store key now)
@@ -246,7 +283,7 @@ for under the same prompt and model is reused. Returns
     (let* ((role (episode-role episode))
            (body (episode-body episode))
            (messages (list (enchiridion.llm:system-message
-                            +assertion-parser-brief+)
+                            (assertion-parser-brief))
                            (enchiridion.llm:user-message
                             (format nil "~@[Earlier turn, for context only:~%~A~%~%~]Record. Session ~A, role ~A, channel ~A.~%~A"
                                     (deriver-context-body store episode)
@@ -258,7 +295,9 @@ for under the same prompt and model is reused. Returns
            (now (get-universal-time))
            (cached (cached-derivation-reply store key now)))
       (if cached
-          (values (assertions-from-model-text cached episode) nil nil t)
+          (if (string= cached +incomplete-derivation-reply+)
+              (values nil nil t t)
+              (values (assertions-from-model-text cached episode) nil nil t))
           (let* ((completion (let ((enchiridion.llm:*http-deadline-limit-seconds* deadline-seconds))
                                (enchiridion.llm:complete backend messages :model model)))
                  (reply (enchiridion.llm:completion-text completion))
@@ -286,11 +325,14 @@ for under the same prompt and model is reused. Returns
                 (error (condition)
                   (format *error-output* "~&enchiridion: could not write the T2 usage row: ~A~%"
                           condition))))
-            ;; A cut reply is kept out of the cache so a retry can do better.
-            (unless truncated-p
-              (cache-derivation-reply store key model reply now))
-            (values (assertions-from-model-text reply episode :truncated-p truncated-p)
-                    nil truncated-p nil))))))
+            (let ((assertions (assertions-from-model-text
+                               reply episode :truncated-p truncated-p)))
+              (cond
+                ((and truncated-p (null assertions))
+                 (cache-derivation-reply store key model +incomplete-derivation-reply+ now))
+                ((not truncated-p)
+                 (cache-derivation-reply store key model reply now)))
+              (values assertions nil truncated-p nil)))))))
 
 ;;;; Optional cheap-model reranking (falls back to score order on error).
 

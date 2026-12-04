@@ -286,6 +286,101 @@
             (ok (= 0 (enchiridion.memory:assertion-span-start assertion)))
             (ok (= 13 (enchiridion.memory:assertion-span-end assertion)))))))))
 
+(deftest the-model-deriver-parses-compact-tuples ()
+  (with-store (store directory)
+    (let* ((backend
+             (make-json-backend
+              :text "[[\"alpha\",\"is\",\"beta\",0,13,0,100,null],[\"gamma\",\"is\",\"delta\",0,13]]"))
+           (deriver (enchiridion.memory:make-model-assertion-deriver backend))
+           (episode (write-body store "alpha is beta")))
+      (multiple-value-bind (assertions events) (funcall deriver store episode)
+        (ok (null events))
+        (ok (= 2 (length assertions)))
+        (let ((first (first assertions))
+              (second (second assertions)))
+          (ok (string= "alpha" (enchiridion.memory:assertion-subject first)))
+          (ok (string= "is" (enchiridion.memory:assertion-relation first)))
+          (ok (string= "beta" (enchiridion.memory:assertion-object first)))
+          (ok (= 0 (enchiridion.memory:assertion-polarity first)))
+          (ok (= 100 (enchiridion.memory:assertion-valid-from first)))
+          (testing "an absent tail defaults to positive and unknown dates"
+            (ok (= 1 (enchiridion.memory:assertion-polarity second)))
+            (ok (null (enchiridion.memory:assertion-valid-from second)))))))))
+
+(deftest a-cut-tuple-reply-keeps-every-complete-tuple ()
+  (with-store (store directory)
+    (let* ((backend
+             (make-json-backend
+              :stop-reason "length"
+              :text (concatenate
+                     'string
+                     "[[\"alpha\",\"is\",\"beta\",0,13],"
+                     "[\"gamma\",\"is\",\"delta\",0,13],"
+                     "[\"epsilon\",\"is\",\"zeta\",0")))
+           (deriver (enchiridion.memory:make-model-assertion-deriver backend))
+           (episode (write-body store "alpha is beta")))
+      (multiple-value-bind (assertions events truncated)
+          (funcall deriver store episode)
+        (declare (ignore events))
+        (ok truncated)
+        (ok (= 2 (length assertions)))
+        (ok (string= "delta"
+                     (enchiridion.memory:assertion-object (second assertions))))))))
+
+(deftest an-empty-capped-reply-is-skipped-without-repeated-paid-attempts ()
+  (with-store (store directory)
+    (let* ((backend (make-json-backend :text "" :stop-reason "length"
+                                       :output-tokens 1024))
+           (enchiridion.memory:*assertion-deriver*
+             (enchiridion.memory:make-model-assertion-deriver backend)))
+      (write-body store "alpha is beta")
+      (let ((report (enchiridion.memory:build-candidate store :limit 1)))
+        (ok (= 1 (json-backend-calls backend)))
+        (ok (= 1 (getf report :processed)))
+        (ok (= 1 (getf report :skipped)))
+        (ok (zerop (getf report :remaining)))
+        (ok (= 1024 (getf report :tokens)))
+        (ok (search "without a complete assertion" (getf report :failed)))
+        (enchiridion.memory:build-candidate store :limit 1)
+        (ok (= 1 (json-backend-calls backend)))
+        (let ((enchiridion.memory:*t2-deriver-max-tokens* 2048))
+          (enchiridion.memory:build-candidate store :limit 1))
+        (ok (= 2 (json-backend-calls backend)))
+        (ok (enchiridion.memory.store:query-rows
+             store "SELECT * FROM generation_derivations"))
+        (ok (enchiridion.memory.store:query-rows
+             store "SELECT * FROM episodes WHERE body = 'alpha is beta'"))))))
+
+(deftest an-incomplete-reply-does-not-block-a-mixed-batch ()
+  (with-store (store directory)
+    (let ((enchiridion.memory:*assertion-deriver*
+            (lambda (store episode)
+              (if (string= "alpha is beta" (enchiridion.memory:episode-body episode))
+                  (values nil nil t)
+                  (test-deriver store episode)))))
+      (write-body store "alpha is beta")
+      (write-body store "alpha is gamma")
+      (let ((report (enchiridion.memory:build-candidate store :limit 2)))
+        (ok (= 2 (getf report :processed)))
+        (ok (= 1 (getf report :skipped)))
+        (ok (zerop (getf report :remaining)))
+        (ok (getf report :failed))
+        (ok (= 2 (length (enchiridion.memory.store:query-rows
+                         store "SELECT * FROM generation_derivations"))))))))
+
+(deftest the-deriver-brief-caps-assertions-at-the-writes-setting ()
+  (with-store (store directory)
+    (let* ((enchiridion.memory:*memory-writes-per-episode* 2)
+           (backend
+             (make-json-backend
+              :text "[[\"alpha\",\"is\",\"beta\",0,13],[\"gamma\",\"is\",\"delta\",0,13],[\"epsilon\",\"is\",\"zeta\",0,13]]"))
+           (deriver (enchiridion.memory:make-model-assertion-deriver backend))
+           (episode (write-body store "alpha is beta")))
+      (ok (search "at most 2 tuples" (enchiridion.memory::assertion-parser-brief)))
+      (multiple-value-bind (assertions events) (funcall deriver store episode)
+        (declare (ignore events))
+        (ok (= 2 (length assertions)))))))
+
 (defun assertion-hits (store cue generation)
   "Return the assertion rows a retrieval for CUE ranks, reading GENERATION: the
 claims that stand alone and those shown under their episode, in pack order."

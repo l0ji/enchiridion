@@ -1525,7 +1525,7 @@ Anything else is a search query, so the common call keeps working."
                     (say "imported ~D turn~:P in ~D session~:P~[~:;; ~:*~D session~:P already in the store skipped~]~[~:;; ~:*~D unreadable line~:P~]."
                          (getf report :turns) (getf report :sessions)
                          (getf report :skipped-sessions) (getf report :unreadable-lines))
-                    (say "T2 derives them on its schedule, under :t2-max-tokens-per-pass a day.")
+                    (say "Scheduled T2 uses daily budget admission. Manual builds are not gated, but their usage counts.")
                     0)))))
             ((string= action "build")
              (let ((report (enchiridion.memory:build-candidate store)))

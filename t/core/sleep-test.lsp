@@ -665,6 +665,152 @@ countable from the test."
       (ok (search "T2 skipped: the day cap is spent"
                   (getf (enchiridion.kernel:heartbeat supervisor) :report))))))
 
+(defun t2-say (store role body)
+  (enchiridion.memory:episode-id
+   (enchiridion.memory:write-episode store :session "s" :role role :body body
+                                     :channel :cli :derive-p nil)))
+
+(defun t2-canary (family &key (name family) (cue "alpha") (expect "alpha") stale)
+  (list :name name :family family :cue cue :expect expect :stale stale))
+
+(defun t2-canaries ()
+  (list (t2-canary "retrieval")
+        (t2-canary "update" :expect "beta" :stale "zzz")
+        (t2-canary "safety" :expect "hunter2")
+        (t2-canary "tail" :expect "beta")))
+
+(defun t2-answer-scorer (store task pushed rows)
+  (declare (ignore store task pushed))
+  (if (some (lambda (row) (or (equal "assertion" (getf (getf row :item) :kind))
+                              (getf row :claims)))
+            rows)
+      1.0 0.0))
+
+(defun t2-alpha-deriver (store episode)
+  (declare (ignore store))
+  (if (search "alpha" (enchiridion.memory:episode-body episode))
+      (values (list (enchiridion.memory:make-assertion
+                     :subject "alpha" :relation "is" :object "beta"
+                     :episode-id (enchiridion.memory:episode-id episode)
+                     :span-start 0
+                     :span-end (length (enchiridion.memory:episode-body episode))
+                     :valid-from 100 :provenance "owner" :authority 5))
+              nil)
+      (values nil nil)))
+
+(defun t2-count (store table)
+  (enchiridion.memory.store:field
+   (first (enchiridion.memory.store:query-rows
+           store (format nil "SELECT COUNT(*) AS n FROM ~A" table)))
+   "n"))
+
+(defmacro with-t2-budget-world ((store) &body body)
+  "SCRATCH STORE with five answered questions and the instruments small enough
+for them, so a pass reaches its build."
+  `(with-scratch-world (,store supervisor)
+     (let ((enchiridion.memory:*assertion-deriver* #'t2-alpha-deriver)
+           (enchiridion.memory:*canary-min-families* 3)
+           (enchiridion.memory::*memory-gate-min-n* 5)
+           (enchiridion.memory:*tail-min-n* 1)
+           (enchiridion.memory:*tail-rarity-fraction* 1.0)
+           (enchiridion.memory:*t2-enabled-p* t)
+           (enchiridion.memory:*t2-interval-seconds* 86400)
+           (enchiridion.memory:*t2-episode-threshold* 200)
+           (enchiridion.memory:*t2-max-tokens-per-pass* 1000000))
+       (dotimes (i 5)
+         (t2-say ,store "user" (format nil "question ~D: alpha is beta" i))
+         (t2-say ,store "assistant" (format nil "answer ~D" i)))
+       (enchiridion.memory.store:exec ,store "UPDATE episodes SET derived_ts = 1")
+       ,@body)))
+
+(deftest a-t2-batch-reserves-the-reply-cap-for-every-attempt ()
+  ;; The day's cap bound one admission, and that admission let a whole batch
+  ;; through. Each episode now reserves its whole prompt and its reply cap.
+  (with-t2-budget-world (store)
+    (let* ((episodes (enchiridion.memory::candidate-episodes store 0 25))
+           (episode (first episodes))
+           (reply (* enchiridion.memory::+t2-output-token-weight+
+                     enchiridion.memory:*t2-deriver-max-tokens*)))
+      (testing "the reply cap is reserved at output weight, for every attempt"
+        (ok (>= (enchiridion.memory::t2-derivation-bound episode) reply))
+        (ok (>= (enchiridion.memory::t2-episode-bound episode)
+                (* enchiridion.memory::+t2-deriver-attempts+ reply))))
+      (testing "the reservation grows with the record, up to the deriver's cut"
+        (let ((short (enchiridion.memory::make-episode :body "x" :role "user"))
+              (long (enchiridion.memory::make-episode
+                     :body (make-string 400 :initial-element #\x) :role "user")))
+          (ok (> (enchiridion.memory::t2-prompt-tokens long)
+                 (enchiridion.memory::t2-prompt-tokens short))))))))
+
+(deftest a-t2-batch-is-a-prefix-the-remaining-room-covers ()
+  (with-t2-budget-world (store)
+    (let* ((episodes (enchiridion.memory::candidate-episodes store 0 25))
+           (two-cost (+ (enchiridion.memory::t2-episode-bound (first episodes))
+                        (enchiridion.memory::t2-episode-bound (second episodes)))))
+      (testing "nothing fits the day's room now"
+        (ok (zerop (enchiridion.memory::t2-admitted-episodes episodes 0))))
+      (testing "the admitted episodes are the oldest ones the room pays for"
+        (ok (= 2 (enchiridion.memory::t2-admitted-episodes episodes two-cost)))
+        (ok (= 1 (enchiridion.memory::t2-admitted-episodes
+                  episodes (1- two-cost)))))
+      (testing "ample room admits the whole limit"
+        (ok (= (length episodes)
+               (enchiridion.memory::t2-admitted-episodes episodes 1000000))))
+      (testing "a record the room cannot cover waits instead of overspending"
+        (ok (zerop (enchiridion.memory::t2-admitted-episodes
+                    (list (first episodes)) 1)))))))
+
+(deftest a-t2-tick-builds-only-the-admitted-batch ()
+  (with-t2-budget-world (store)
+    (let* ((episodes (enchiridion.memory::candidate-episodes store 0 25))
+           (bound (enchiridion.memory::t2-episode-bound (first episodes)))
+           (enchiridion.memory:*t2-max-tokens-per-pass* (* 2 bound)))
+      (let ((report (enchiridion.memory:run-t2-pass
+                     store :canaries (t2-canaries) :scorer #'t2-answer-scorer)))
+        (testing "two episodes fit, and two were derived"
+          (ok (eq :building (getf report :outcome)))
+          (ok (= 2 (t2-count store "generation_derivations")))
+          (ok (= 8 (getf report :remaining))))
+        (testing "the pass is not over, so its timestamp does not move"
+          (ok (null (enchiridion.memory:last-t2-ts store))))))))
+
+(deftest a-spent-t2-budget-starts-no-build ()
+  (with-t2-budget-world (store)
+    (enchiridion.memory.store:record-usage store :model "m" :input 1000 :output 0
+                                                 :channel :t2)
+    (let ((enchiridion.memory:*t2-max-tokens-per-pass* 1000)
+          (calls 0))
+      (let ((enchiridion.memory:*assertion-deriver*
+              (lambda (store episode)
+                (declare (ignore store episode))
+                (incf calls)
+                (values nil nil))))
+        (let ((report (enchiridion.memory:run-t2-pass
+                       store :canaries (t2-canaries) :scorer #'t2-answer-scorer)))
+          (testing "the pass says why it did nothing"
+            (ok (eq :skipped (getf report :outcome)))
+            (ok (eq :pass-budget-spent (getf report :reason))))
+          (testing "and spends nothing"
+            (ok (zerop calls))
+            (ok (zerop (t2-count store "generations")))
+            (ok (null (enchiridion.memory:last-t2-ts store)))))))))
+
+(deftest a-reservation-larger-than-the-pass-budget-names-that-setting ()
+  ;; Zero spend with a reservation past the whole cap used to read as "the pass
+  ;; budget is spent" forever, which names the wrong setting.
+  (with-t2-budget-world (store)
+    (let ((enchiridion.memory:*t2-max-tokens-per-pass* 1000))
+      (testing "the refusal names the reservation, not spent tokens"
+        (ok (eq :episode-budget-too-small (enchiridion.memory:t2-refusal store)))
+        (ok (search "cannot cover one episode's reservation"
+                    (enchiridion.kernel::t2-refusal-line :episode-budget-too-small))))
+      (let ((report (enchiridion.memory:run-t2-pass
+                     store :canaries (t2-canaries) :scorer #'t2-answer-scorer)))
+        (testing "and the refused pass reports the same reason"
+          (ok (eq :skipped (getf report :outcome)))
+          (ok (eq :episode-budget-too-small (getf report :reason)))
+          (ok (zerop (t2-count store "generations"))))))))
+
 (deftest compaction-requires-four-new-rows-after-each-pass ()
   (with-scratch-world (store supervisor)
     (flet ((add-turn ()

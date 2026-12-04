@@ -670,6 +670,7 @@ Limits retries per turn window to +COMPACTION-ATTEMPTS-PER-WINDOW+ without advan
     (:disabled "memory is switched off")
     (:frozen-precision "promotion precision is frozen; reset it to lift the freeze")
     (:pass-budget-spent "the pass budget is spent")
+    (:episode-budget-too-small "the pass budget cannot cover one episode's reservation")
     (:no-store "no memory store is open")
     (:no-deriver "no assertion deriver is installed")
     (t (string-downcase (string refusal)))))

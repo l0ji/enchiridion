@@ -828,6 +828,81 @@ before NOW: input plus output at +T2-OUTPUT-TOKEN-WEIGHT+."
     (+ (getf usage :input)
        (* +t2-output-token-weight+ (getf usage :output)))))
 
+;;;; ------------------------------------------------------------------
+;;;; 12. What one tick may spend
+;;;; ------------------------------------------------------------------
+;;
+;; *T2-MAX-TOKENS-PER-PASS* bounds a rolling day, but the check above it ran once
+;; per tick and then let a whole batch through. The reservation below charges
+;; each episode's worst case first, for the scheduled build only: a direct
+;; BUILD-CANDIDATE call passes its own limit.
+
+;; derive.lsp loads after this file; the reservation reads its text at runtime.
+(declaim (ftype (function (&optional t) string) assertion-parser-brief))
+(declaim (ftype (function (string t) string) deriver-record-text))
+(declaim (special +deriver-context-limit+))
+
+(defparameter +octets-per-token+ 4
+  "The UTF-8 octets one input token averages. Prose tokenises near it, code and
+dense scripts use fewer, so it estimates the prompt rather than bounding it.")
+
+(defparameter +t2-message-chars+ 160
+  "Characters one deriver message spends on its header, apart from the brief and
+the record.")
+
+(defun t2-prompt-tokens (episode)
+  "Estimate the input tokens one deriver prompt about EPISODE carries: the brief
+and the cut record in octets, the character-bounded earlier turn and header at
+one token each. Prose tokenises near the octet rate and code below it, so this
+estimates the prompt rather than bounding it."
+  (let ((text (deriver-record-text (episode-body episode) (episode-role episode))))
+    (+ (ceiling (+ (length (enchiridion.compat:encode-utf8 (assertion-parser-brief)))
+                   (length (enchiridion.compat:encode-utf8 text)))
+                +octets-per-token+)
+       +deriver-context-limit+
+       +t2-message-chars+)))
+
+(defun t2-derivation-bound (episode)
+  "Return the cost-weighted tokens one deriver call about EPISODE reserves: the
+prompt estimate plus the reply, capped by *T2-DERIVER-MAX-TOKENS*."
+  (+ (t2-prompt-tokens episode)
+     (* +t2-output-token-weight+ (or *t2-deriver-max-tokens* 0))))
+
+(defun t2-episode-bound (episode)
+  "Return T2-DERIVATION-BOUND for every attempt a retry may cost."
+  (* +t2-deriver-attempts+ (t2-derivation-bound episode)))
+
+(defun t2-budget-room (store &key (now (get-universal-time)))
+  "Return the pass budget's remaining cost-weighted tokens before NOW."
+  (max 0 (- *t2-max-tokens-per-pass* (t2-pass-spend store :now now))))
+
+(defun t2-admitted-episodes (episodes room)
+  "Return how many of EPISODES a build may derive under ROOM, each charged
+T2-EPISODE-BOUND. The admitted episodes are a prefix of the batch order that
+ends at the first one the room cannot cover, so a day cap below one call's
+reservation derives nothing until it has room again."
+  (let ((left room)
+        (admitted 0))
+    (loop for episode in episodes
+          for bound = (t2-episode-bound episode)
+          while (<= bound left)
+          do (decf left bound)
+             (incf admitted))
+    admitted))
+
+(defun t2-reservation-too-large-p (episode)
+  "Return T when one derivation of EPISODE reserves more than the whole pass
+budget, so no tick can admit it while these settings hold."
+  (and episode (> (t2-episode-bound episode) *t2-max-tokens-per-pass*)))
+
+(defun t2-episode-budget-too-small-p (store)
+  "Return T when the next episode the build would derive reserves more than the
+whole pass budget. A candidate waiting for its verdict is gated first, so it
+does not count."
+  (and (null (complete-candidate-generation store))
+       (t2-reservation-too-large-p
+        (first (candidate-episodes store (or (current-building-generation store) 0) 1)))))
+
 (defun t2-refusal (store &key (now (get-universal-time)))
   "Return why no T2 pass may run on this tick, or NIL."
   (cond
@@ -836,6 +911,7 @@ before NOW: input plus output at +T2-OUTPUT-TOKEN-WEIGHT+."
     ;; Held candidates can lift a quarantine freeze, but only the operator lifts a precision freeze
     ((precision-frozen-p store) :frozen-precision)
     ((>= (t2-pass-spend store :now now) *t2-max-tokens-per-pass*) :pass-budget-spent)
+    ((t2-episode-budget-too-small-p store) :episode-budget-too-small)
     (t nil)))
 
 (defun live-unchecked-p (store generation-id)
@@ -864,7 +940,10 @@ RECOVERED says the candidate was built by an earlier pass and never gated."
                                now)
   "Run one tick of a T2 pass and return a status plist. Order: post-check an
 unchecked live generation (rolling back on failure), run preflight and gate
-any stranded candidate before starting a new build, and mark LAST_T2_TS only when a pass ends."
+any stranded candidate before starting a new build, and mark LAST_T2_TS only when a pass ends.
+The build admits what the pass budget's remaining room reserves (section 12) and
+takes nothing once the room is gone; T2-REFUSAL still refuses the whole pass at
+the cap, so a spent budget can hold a complete candidate back until next tick."
   (let* ((live (live-generation-id store))
          (building (current-building-generation store))
          (unchecked (and (null building) (live-unchecked-p store live)))
@@ -895,23 +974,33 @@ any stranded candidate before starting a new build, and mark LAST_T2_TS only whe
               (return-from run-t2-pass
                 (gate-t2-candidate store stranded :canaries canaries :scorer scorer
                                    :now now :tail tail :recovered t))))))
-      (let ((build (build-candidate store :limit limit)))
-        (cond
-          ((eq (getf build :reason) :claimed)
-           (list :outcome :building
-                 :generation-id (getf build :generation-id)
-                 :remaining (getf build :remaining)
-                 :claimed t))
-          ((not (getf build :built))
-           (list :outcome :skipped :reason (getf build :reason)))
-          ((eq (getf build :status) :building)
-           (list :outcome :building
-                 :generation-id (getf build :generation-id)
-                 :remaining (getf build :remaining)
-                 :skipped (getf build :skipped)
-                 :failed (getf build :failed)))
-          (t
-           (multiple-value-bind (sample pending) (tail-sample store)
-             (gate-t2-candidate store (getf build :generation-id)
-                                :canaries canaries :scorer scorer :now now
-                                :tail (prepare-tail sample pending)))))))))
+      (let* ((queued (candidate-episodes store (or building 0) limit))
+             (room (t2-budget-room store :now (or now (get-universal-time))))
+             (admitted (t2-admitted-episodes queued room)))
+        (when (and queued (zerop admitted))
+          (return-from run-t2-pass
+            (list :outcome :skipped
+                  :reason (if (and (plusp room)
+                                   (t2-reservation-too-large-p (first queued)))
+                              :episode-budget-too-small
+                              :pass-budget-spent))))
+        (let ((build (build-candidate store :limit admitted)))
+          (cond
+            ((eq (getf build :reason) :claimed)
+             (list :outcome :building
+                   :generation-id (getf build :generation-id)
+                   :remaining (getf build :remaining)
+                   :claimed t))
+            ((not (getf build :built))
+             (list :outcome :skipped :reason (getf build :reason)))
+            ((eq (getf build :status) :building)
+             (list :outcome :building
+                   :generation-id (getf build :generation-id)
+                   :remaining (getf build :remaining)
+                   :skipped (getf build :skipped)
+                   :failed (getf build :failed)))
+            (t
+             (multiple-value-bind (sample pending) (tail-sample store)
+               (gate-t2-candidate store (getf build :generation-id)
+                                  :canaries canaries :scorer scorer :now now
+                                  :tail (prepare-tail sample pending))))))))))

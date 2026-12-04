@@ -56,6 +56,21 @@
             (ok (plusp (length
                         (enchiridion.llm:provider-base-url provider))))))))))
 
+(deftest t2-extraction-has-a-small-independent-reply-cap ()
+  (let* ((config (enchiridion:default-config))
+         (cap (enchiridion:config-setting
+                config :memory :t2-deriver-max-tokens))
+         (deriver-config (enchiridion:config-with-llm-value config :max-tokens cap)))
+    (ok (= 1024 cap))
+    (ok (= 100000 (enchiridion:config-setting
+                   config :memory :t2-max-tokens-per-pass)))
+    (ok (= 4096 (enchiridion:config-value config :max-tokens)))
+    (dolist (id '(:openai :opencode :anthropic))
+      (let ((provider (enchiridion.llm:resolve-provider
+                       (enchiridion:config-with-llm-value deriver-config :provider id)
+                       :api-key "fixture-key")))
+        (ok (= cap (enchiridion.llm:provider-option provider :max-tokens)))))))
+
 (deftest a-flat-config-is-read ()
   ;; The first adapter only understood this shape, and a one-line test config
   ;; is still easier to write this way.

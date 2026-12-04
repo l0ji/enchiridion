@@ -183,9 +183,9 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:t2-interval-seconds 21600)
     (:t2-episode-threshold 200)
     (:t2-max-episodes-per-tick 25)
-    (:t2-max-tokens-per-pass 2000000)
-    ;; Higher reply cap for T2 deriver calls (reasoning models need headroom).
-    (:t2-deriver-max-tokens 16384)
+    (:t2-max-tokens-per-pass 100000)
+    ;; Extraction uses short replies, not a reasoning budget
+    (:t2-deriver-max-tokens 1024)
     (:t2-deriver-deadline-seconds 15)
     (:t2-deriver-concurrency 4)
     ;; T2 deriver model; NIL falls back to :llm :model-cheap.

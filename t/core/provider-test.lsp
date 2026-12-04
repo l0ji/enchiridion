@@ -466,6 +466,20 @@ answered rather than refused."
           (let ((enchiridion.llm::*http-get-function* (failing-get)))
             (ok (null (enchiridion.llm:provider-models provider :refresh t)))))))))
 
+(deftest a-backend-reply-cap-overrides-the-provider-row ()
+  (with-fixture-catalog
+    (let ((config '(:llm (:provider :openai) (:max-tokens 4096)
+                    (:providers ((:id :openai :max-tokens 32768))))))
+      (flet ((cap (&rest options)
+               (enchiridion.llm::openai-connection-max-tokens
+                (apply #'enchiridion.llm:resolve-backend
+                       :config config :api-key "k" options))))
+        (ok (= 32768 (cap)))
+        (ok (= 1024 (cap :max-tokens 1024)))
+        (ok (= 32768 (cap)))
+        (ok (handler-case (progn (cap :max-tokens 0) nil)
+              (enchiridion.errors:configuration-error () t)))))))
+
 ;;;; The listing.
 
 (deftest list-providers-has-the-shape-the-command-prints ()

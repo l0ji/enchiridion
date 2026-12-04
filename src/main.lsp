@@ -415,19 +415,17 @@ The reader returns (:state STATE :report TEXT) with STATE in :pending, :done,
 (defun install-memory-instruments (config backend key)
   "Install the deriver, the embedder, and the reranker BACKEND can provide.
 
-The T2 parser has a backend of its own, resolved with :T2-DERIVER-MAX-TOKENS as
-the reply cap: a reasoning model spent the turn's 4096 thinking and returned no
-text at all. Dense retrieval has its own endpoint and key, so a store can use an
-embeddings provider other than the chat one."
+The T2 parser has its own backend and reply cap. Dense retrieval has its own
+endpoint and key, so a store can use an embeddings provider other than the chat
+one."
   (let ((deriver-model (or enchiridion.memory:*t2-deriver-model*
                            (enchiridion:model-for :cheap))))
     (setf enchiridion.memory:*assertion-deriver*
           (when backend
             (enchiridion.memory:make-model-assertion-deriver
              (enchiridion.llm:resolve-backend
-              :config (enchiridion:config-with-llm-value
-                       config :max-tokens enchiridion.memory:*t2-deriver-max-tokens*)
-              :api-key key)
+              :config config :api-key key
+              :max-tokens enchiridion.memory:*t2-deriver-max-tokens*)
              :model deriver-model)))
     ;; Bulk derivation pays per output token, and a primary reasoning model
     ;; spends thousands per episode. Say so rather than inherit it silently.

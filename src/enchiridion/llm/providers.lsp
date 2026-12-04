@@ -586,8 +586,12 @@ Refreshes catalog once on miss only when REFRESH is true and :offline is false."
                          (provider-id provider)
                          (provider-option provider :npm))))
 
-(defun resolve-backend (&key (config nil) (api-key nil) (base-url nil))
-  "Build and return the BACKEND for CONFIG, with optional API-KEY and BASE-URL overrides.
+(declaim (ftype (function (&key (:config t) (:api-key t) (:base-url t) (:max-tokens t)) t)
+                resolve-backend))
+
+(defun resolve-backend (&key (config nil) (api-key nil) (base-url nil)
+                            (max-tokens nil max-tokens-p))
+  "Build BACKEND for CONFIG with optional API-KEY, BASE-URL and MAX-TOKENS overrides.
 Refuses a :backend wire that mismatches the auto-detected provider unless :provider or :base-url is explicit."
   (let* ((config (or config '()))
          (backend (enchiridion:config-value config :backend))
@@ -627,6 +631,11 @@ Refuses a :backend wire that mismatches the auto-detected provider unless :provi
                :detail (format nil "Provider ~A has no endpoint: set :base-url in its :providers row, or export the variable its default endpoint needs (~{~A~^, ~})."
                                (provider-id provider)
                                (provider-env provider))))
+      (when max-tokens-p
+        (unless (and (integerp max-tokens) (plusp max-tokens))
+          (error 'enchiridion.errors:configuration-error
+                 :key :max-tokens :detail "The backend reply cap must be a positive integer."))
+        (setf (getf (provider-options provider) :max-tokens) max-tokens))
       (funcall (api-handler-build handler) provider))))
 
 (declaim (ftype (function (t t) list) provider-env-for-id))

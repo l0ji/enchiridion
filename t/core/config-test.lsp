@@ -61,8 +61,8 @@
          (cap (enchiridion:config-setting
                 config :memory :t2-deriver-max-tokens))
          (deriver-config (enchiridion:config-with-llm-value config :max-tokens cap)))
-    (ok (= 1024 cap))
-    (ok (= 100000 (enchiridion:config-setting
+    (ok (= 1280 cap))
+    (ok (= 125000 (enchiridion:config-setting
                    config :memory :t2-max-tokens-per-pass)))
     (ok (= 4096 (enchiridion:config-value config :max-tokens)))
     (dolist (id '(:openai :opencode :anthropic))

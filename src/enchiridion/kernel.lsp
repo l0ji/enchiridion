@@ -707,15 +707,27 @@ prompt and in the stored turn."
       ((< seconds 86400) (format nil "~D hour~:P" (round seconds 3600)))
       (t (format nil "~D day~:P" (round seconds 86400))))))
 
+(defun prompt-timestamp (universal-time)
+  "Format UNIVERSAL-TIME in the system time zone with its UTC offset."
+  (multiple-value-bind (second minute hour day month year weekday daylight-p zone)
+      (decode-universal-time universal-time)
+    (declare (ignore weekday))
+    (let* ((offset (round (* 60 (- (if daylight-p 1 0) zone))))
+           (minutes (abs offset)))
+      (format nil "~4,'0D-~2,'0D-~2,'0DT~2,'0D:~2,'0D:~2,'0D~A~2,'0D:~2,'0D"
+              year month day hour minute second
+              (if (minusp offset) "-" "+")
+              (floor minutes 60) (mod minutes 60)))))
+
 (defun turn-time-line (sent-at now)
   "Return the line that dates one user message against NOW.
 SENT-AT dates the sender's clock; without it the line claims only NOW."
   (if (and (integerp sent-at) (plusp sent-at))
       (format nil "[sent ~A, ~A ago; now ~A]"
-              (enchiridion.log:utc-timestamp sent-at)
+              (prompt-timestamp sent-at)
               (elapsed-phrase (- now sent-at))
-              (enchiridion.log:utc-timestamp now))
-      (format nil "[now ~A]" (enchiridion.log:utc-timestamp now))))
+              (prompt-timestamp now))
+      (format nil "[now ~A]" (prompt-timestamp now))))
 
 (defun history-message (entry)
   "Return one (ROLE BODY TS) history row as the message the model sees.
@@ -728,7 +740,7 @@ an assistant row is replayed exactly as it was said."
         (enchiridion.llm:assistant-message body)
         (enchiridion.llm:user-message
          (if (and (integerp ts) (plusp ts))
-             (format nil "[~A] ~A" (enchiridion.log:utc-timestamp ts) body)
+             (format nil "[~A] ~A" (prompt-timestamp ts) body)
              body)))))
 
 (declaim (ftype (function (agent string t t t keyword t t t t t t t t)

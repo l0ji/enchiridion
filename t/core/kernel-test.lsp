@@ -11,6 +11,32 @@
 
 (in-package #:enchiridion-kernel-test)
 
+(deftest prompt-times-use-the-system-time-zone ()
+  (dolist (time (list (encode-universal-time 0 30 12 15 1 2026 0)
+                      (encode-universal-time 0 30 12 15 7 2026 0)))
+    (multiple-value-bind (second minute hour day month year)
+        (decode-universal-time time)
+      (let* ((offset (- (encode-universal-time second minute hour day month year 0)
+                        time))
+             (minutes (abs (round offset 60)))
+             (expected (format nil
+                               "~4,'0D-~2,'0D-~2,'0DT~2,'0D:~2,'0D:~2,'0D~A~2,'0D:~2,'0D"
+                               year month day hour minute second
+                               (if (minusp offset) "-" "+")
+                               (floor minutes 60) (mod minutes 60))))
+        (ok (equal expected (enchiridion.kernel::prompt-timestamp time)))
+        (ok (equal (format nil "[now ~A]" expected)
+                   (enchiridion.kernel::turn-time-line nil time)))
+        (ok (equal (format nil "[sent ~A, 0 seconds ago; now ~A]" expected expected)
+                   (enchiridion.kernel::turn-time-line time time)))
+        (ok (equal (format nil "[~A] hello" expected)
+                   (enchiridion.llm:message-content
+                    (enchiridion.kernel::history-message (list "user" "hello" time)))))
+        (ok (equal "hello"
+                   (enchiridion.llm:message-content
+                    (enchiridion.kernel::history-message
+                     (list "assistant" "hello" time)))))))))
+
 (defstruct (fake-backend (:constructor make-fake-backend))
   (transcript '() :type list)
   (text "fake reply" :type string))
@@ -107,7 +133,7 @@
            (let ((current (enchiridion.llm:message-content
                            (car (last (fake-backend-transcript backend))))))
              (testing "the current message carries its own send time"
-               (ok (search (enchiridion.log:utc-timestamp sent) current)))
+               (ok (search (enchiridion.kernel::prompt-timestamp sent) current)))
              (testing "the gap to this turn and the current time are named"
                (ok (search "1 hour ago" current))
                (ok (search "; now " current))))
@@ -122,7 +148,7 @@
              (testing "a later turn sees the first message with its original time"
                (ok earlier)
                (ok (search (format nil "[~A] Are you there?"
-                                   (enchiridion.log:utc-timestamp sent))
+                                   (enchiridion.kernel::prompt-timestamp sent))
                            (enchiridion.llm:message-content earlier))))))
       (ignore-errors (enchiridion.memory.store:close-store store))
       (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
@@ -172,7 +198,7 @@
                                      (fake-backend-transcript backend))))
              (testing "the follow-up carries its send time in the prompt"
                (ok follow-up)
-               (ok (search (format nil "[sent ~A," (enchiridion.log:utc-timestamp sent))
+               (ok (search (format nil "[sent ~A," (enchiridion.kernel::prompt-timestamp sent))
                            (enchiridion.llm:message-content follow-up)))
                (ok (search "2 minutes ago" (enchiridion.llm:message-content follow-up))))
              (testing "and the stored turn keeps it"

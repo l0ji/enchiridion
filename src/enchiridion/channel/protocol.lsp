@@ -16,7 +16,8 @@
   (:thread "" :type string)      ; thread id, empty when there is none
   (:author "" :type string)      ; who sent it
   (:text "" :type string)        ; the body
-  (:ts 0 :type fixnum)           ; unix time, zero until NORMALIZE fills it
+  (:ts 0 :type fixnum)           ; unix time; the sender's when known
+  (:ts-known-p nil :type boolean) ; true when :ts came from the sender, not the clock
   (:reply-to "" :type string))   ; the message this one answers
 
 ;;;; Identifiers.
@@ -37,15 +38,18 @@ two channels cannot mint the same id.")
 
 (defun normalize (&rest arguments)
   "Return a MSG built from ARGUMENTS (either a single plist or keyword args).
-Mints an id via NEXT-MESSAGE-ID when absent/empty and fills :ts via
-GET-UNIVERSAL-TIME when absent/zero."
+Mints an id via NEXT-MESSAGE-ID when absent/empty. A positive integer :ts is the
+sender's time and sets TS-KNOWN-P; otherwise the slot is filled from
+GET-UNIVERSAL-TIME and TS-KNOWN-P stays NIL, so a receive time is never
+reported as a send time."
   (let* ((plist (cond
                   ((null arguments) '())
                   ((listp (first arguments)) (first arguments))
                   (t arguments)))
          (channel (or (getf plist :channel) :cli))
          (id (getf plist :id))
-         (ts (getf plist :ts 0)))
+         (ts (getf plist :ts 0))
+         (ts-known-p (and (integerp ts) (plusp ts))))
     (make-msg
      :id (if (and (stringp id) (plusp (length id))) id (next-message-id channel))
      :channel channel
@@ -53,7 +57,8 @@ GET-UNIVERSAL-TIME when absent/zero."
      :thread (or (getf plist :thread) "")
      :author (or (getf plist :author) "")
      :text (or (getf plist :text) "")
-     :ts (if (and (integerp ts) (plusp ts)) ts (get-universal-time))
+     :ts (if ts-known-p ts (get-universal-time))
+     :ts-known-p ts-known-p
      :reply-to (or (getf plist :reply-to) ""))))
 
 ;;;; In-flight follow-ups.

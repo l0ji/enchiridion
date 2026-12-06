@@ -780,6 +780,51 @@ message: the frame tests do that once, at the edge.")
       (ok (plusp (length (enchiridion.channel:msg-id message))))
       (ok (string= "" (enchiridion.channel:msg-text message))))))
 
+(deftest an-iso-timestamp-is-read-with-its-offset ()
+  (let ((parse (symbol-function 'enchiridion.channel.fluxer::parse-iso-timestamp)))
+    (testing "UTC, with and without a fraction"
+      (ok (eql (encode-universal-time 6 16 0 6 12 2026 0)
+               (funcall parse "2026-12-06T00:16:06Z")))
+      (ok (eql (encode-universal-time 6 16 0 6 12 2026 0)
+               (funcall parse "2026-12-06T00:16:06.123456Z"))))
+    (testing "a numeric offset is applied"
+      (ok (eql (encode-universal-time 6 16 0 6 12 2026 0)
+               (funcall parse "2026-12-06T02:16:06+02:00")))
+      (ok (eql (encode-universal-time 6 16 3 6 12 2026 0)
+               (funcall parse "2026-12-06T00:16:06-03:00"))))
+    (testing "an unzoned or malformed value is refused rather than guessed"
+      (ng (funcall parse "2026-12-06T00:16:06"))
+      (ng (funcall parse "2026-12-06T00:16:06.000"))
+      (ng (funcall parse "2026-12-06T00:16:06.Z"))
+      (ng (funcall parse "2026-13-06T00:16:06Z"))
+      (ng (funcall parse "2026-02-30T00:16:06Z"))
+      (ng (funcall parse "2026-04-31T00:16:06Z"))
+      (ng (funcall parse "2025-02-29T00:16:06Z"))
+      (ng (funcall parse "0000-01-01T00:16:06Z")))
+    (testing "a real leap day is accepted"
+      (ok (eql (encode-universal-time 6 16 0 29 2 2024 0)
+               (funcall parse "2024-02-29T00:16:06Z"))))
+    (testing "trailing junk and non-timestamps are refused"
+      (ng (funcall parse "2026-12-06T00:16:06Zjunk"))
+      (ng (funcall parse "not a timestamp"))
+      (ng (funcall parse nil)))))
+
+(deftest a-gateway-message-keeps-its-send-time ()
+  (let ((message (enchiridion.channel.fluxer::message-create->msg
+                  (append +direct-message+
+                          '(:timestamp "2026-03-04T12:00:00.000Z")))))
+    (ok (eql (encode-universal-time 0 0 12 4 3 2026 0)
+             (enchiridion.channel:msg-ts message)))
+    (ok (enchiridion.channel:msg-ts-known-p message)))
+  (testing "a payload with no timestamp gets an arrival time, not a send time"
+    (let ((message (enchiridion.channel.fluxer::message-create->msg +direct-message+)))
+      (ok (plusp (enchiridion.channel:msg-ts message)))
+      (ng (enchiridion.channel:msg-ts-known-p message))))
+  (testing "an unreadable timestamp is not guessed"
+    (let ((message (enchiridion.channel.fluxer::message-create->msg
+                    (append +direct-message+ '(:timestamp "yesterday")))))
+      (ng (enchiridion.channel:msg-ts-known-p message)))))
+
 ;;;; The sequence.
 
 (deftest the-sequence-only-moves-forward ()
@@ -1518,7 +1563,9 @@ message: the frame tests do that once, at the edge.")
                    (dolist (data (list (list* :id "m-other-dm" :channel_id "d-2" +direct-message+)
                                        (list* :id "m-other-user" :author '(:id "u-2") +direct-message+)
                                        (list* :id "m-attachment" :content "" +direct-message+)
-                                       (list* :id "m-folded" :content "a follow-up" +direct-message+)))
+                                       (list* :id "m-folded" :content "a follow-up"
+                                              :timestamp "2026-12-06T00:16:06.000Z"
+                                              +direct-message+)))
                      (enchiridion.channel.fluxer::offer-message channel data))
                    (setf folded (funcall steer :before-final))
                    (enchiridion.channel.fluxer::offer-message
@@ -1531,7 +1578,8 @@ message: the frame tests do that once, at the edge.")
               "{\"id\":\"reply\"}")))
       (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
       (enchiridion.channel.fluxer::handle-inkbound channel +direct-message+))
-    (ok (equal '("a follow-up") folded))
+    (ok (equal (list (cons "a follow-up" (encode-universal-time 6 16 0 6 12 2026 0)))
+               folded))
     (ok (= 1 (length posted)))
     (ok (equal '(:message_id "m-1") (getf (first posted) :message_reference)))
     (let ((reactions (enchiridion.channel.fluxer::fluxer-channel-reaction-pending channel))

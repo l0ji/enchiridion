@@ -90,6 +90,101 @@
     (ng (search enchiridion.kernel::+live-style-note+
                 (enchiridion.llm:message-content (first (fake-backend-transcript backend)))))))
 
+(deftest a-turn-dates-the-message-it-answers-and-the-history-around-it ()
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-time-~D/" (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (store (enchiridion.memory.store:open-store
+                 :path (merge-pathnames "memory.db" directory)))
+         (backend (make-fake-backend))
+         (agent (enchiridion.kernel:make-agent :backend backend :tools-p nil))
+         (sent (- (get-universal-time) 3600)))
+    (unwind-protect
+         (progn
+           (enchiridion.kernel:run-turn agent "Are you there?" :channel :fluxer
+                                        :store store :sent-at sent)
+           (let ((current (enchiridion.llm:message-content
+                           (car (last (fake-backend-transcript backend))))))
+             (testing "the current message carries its own send time"
+               (ok (search (enchiridion.log:utc-timestamp sent) current)))
+             (testing "the gap to this turn and the current time are named"
+               (ok (search "1 hour ago" current))
+               (ok (search "; now " current))))
+           (enchiridion.kernel:run-turn agent "And now?" :channel :fluxer :store store
+                                        :sent-at (- (get-universal-time) 30))
+           (let ((earlier (find-if (lambda (message)
+                                     (and (string= "user"
+                                                   (enchiridion.llm:message-role message))
+                                          (search "Are you there?"
+                                                  (enchiridion.llm:message-content message))))
+                                   (butlast (fake-backend-transcript backend)))))
+             (testing "a later turn sees the first message with its original time"
+               (ok earlier)
+               (ok (search (format nil "[~A] Are you there?"
+                                   (enchiridion.log:utc-timestamp sent))
+                           (enchiridion.llm:message-content earlier))))))
+      (ignore-errors (enchiridion.memory.store:close-store store))
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(deftest a-turn-without-a-send-time-does-not-invent-one ()
+  (let* ((backend (make-fake-backend))
+         (agent (enchiridion.kernel:make-agent :backend backend :tools-p nil)))
+    (enchiridion.kernel:run-turn agent "hello" :channel :fluxer)
+    (ok (equal "hello"
+               (enchiridion.llm:message-content
+                (car (last (fake-backend-transcript backend))))))))
+
+(deftest a-timed-turn-without-a-send-time-still-shows-now ()
+  (let* ((backend (make-fake-backend))
+         (agent (enchiridion.kernel:make-agent :backend backend :tools-p nil)))
+    (enchiridion.kernel:run-turn agent "hello" :channel :fluxer :timed-p t)
+    (let ((current (enchiridion.llm:message-content
+                    (car (last (fake-backend-transcript backend))))))
+      (testing "the turn is dated without claiming the message's send time"
+        (ok (search "[now 20" current))
+        (ng (search "[sent " current))))))
+
+(deftest a-mid-turn-follow-up-keeps-its-sent-time ()
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-followup-time-~D/" (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (store (enchiridion.memory.store:open-store
+                 :path (merge-pathnames "memory.db" directory)))
+         (backend (make-fake-backend))
+         (agent (enchiridion.kernel:make-agent :backend backend :tools-p nil))
+         (sent (- (get-universal-time) 120))
+         (folded-p nil)
+         (steer (lambda (phase)
+                  (when (and (eq phase :before-request) (not folded-p))
+                    (setf folded-p t)
+                    (list (cons "still there?" sent))))))
+    (unwind-protect
+         (progn
+           (enchiridion.kernel:run-turn agent "first" :channel :fluxer :store store
+                                        :steer steer)
+           (let ((follow-up (find-if (lambda (message)
+                                       (and (string= "user"
+                                                     (enchiridion.llm:message-role message))
+                                            (search "still there?"
+                                                    (enchiridion.llm:message-content message))))
+                                     (fake-backend-transcript backend))))
+             (testing "the follow-up carries its send time in the prompt"
+               (ok follow-up)
+               (ok (search (format nil "[sent ~A," (enchiridion.log:utc-timestamp sent))
+                           (enchiridion.llm:message-content follow-up)))
+               (ok (search "2 minutes ago" (enchiridion.llm:message-content follow-up))))
+             (testing "and the stored turn keeps it"
+               (let ((row (find-if (lambda (row)
+                                     (string= "still there?"
+                                              (enchiridion.memory.store:turn-row-body row)))
+                                   (enchiridion.memory.store:recent-turns store :limit 4))))
+                 (ok row)
+                 (ok (eql sent (enchiridion.memory.store:turn-row-ts row)))))))
+      (ignore-errors (enchiridion.memory.store:close-store store))
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
 (deftest fluxer-mood-guidance-follows-configuration-and-tool-budget ()
   (let ((agent (enchiridion.kernel:make-agent :tool-rounds 2))
         (enchiridion:*config* nil))

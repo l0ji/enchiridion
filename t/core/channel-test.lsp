@@ -25,6 +25,7 @@
       (ok (equal "" (enchiridion.channel:msg-author message)))
       (ok (equal "" (enchiridion.channel:msg-text message)))
       (ok (eql 0 (enchiridion.channel:msg-ts message)))
+      (ng (enchiridion.channel:msg-ts-known-p message))
       (ok (equal "" (enchiridion.channel:msg-reply-to message))))))
 
 (deftest normalize-from-a-plist ()
@@ -51,7 +52,9 @@
       (ok (eql 0 (search "cli-" (enchiridion.channel:msg-id message)))))
     (testing "a zero timestamp is filled from the clock"
       (ok (integerp (enchiridion.channel:msg-ts message)))
-      (ok (plusp (enchiridion.channel:msg-ts message)))))
+      (ok (plusp (enchiridion.channel:msg-ts message))))
+    (testing "but a receive time is not reported as a send time"
+      (ng (enchiridion.channel:msg-ts-known-p message))))
   (testing "two messages do not share an id"
     (ng (equal (enchiridion.channel:msg-id (enchiridion.channel:normalize))
                (enchiridion.channel:msg-id (enchiridion.channel:normalize))))))
@@ -60,7 +63,8 @@
   (let ((message (enchiridion.channel:normalize '(:id "m-7" :ts 42 :reply-to "m-6"))))
     (testing "an id and a timestamp survive"
       (ok (equal "m-7" (enchiridion.channel:msg-id message)))
-      (ok (eql 42 (enchiridion.channel:msg-ts message))))
+      (ok (eql 42 (enchiridion.channel:msg-ts message)))
+      (ok (enchiridion.channel:msg-ts-known-p message)))
     (testing "and so does reply-to"
       (ok (equal "m-6" (enchiridion.channel:msg-reply-to message))))))
 

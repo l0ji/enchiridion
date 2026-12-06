@@ -80,7 +80,7 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
   (:use #:cl)
   (:export
    #:*log-level* #:*log-stream* #:*scrubber*
-   #:parse-log-level #:level-enabled-p #:configure-logging
+   #:parse-log-level #:level-enabled-p #:configure-logging #:utc-timestamp
    #:log-event #:log-debug #:log-info #:log-warn #:log-error)
   (:documentation "Shared thread-safe, level-filtered, secret-scrubbed plaintext logging."))
 
@@ -396,8 +396,8 @@ before text reaches models, transcripts, or channels."))
    #:define-channel #:channel-name #:channel-live-p #:channel-state
    #:channel-thread
    #:msg #:make-msg #:msg-id #:msg-channel #:msg-target #:msg-thread #:msg-author
-   #:msg-text #:msg-ts #:msg-reply-to #:normalize #:deliver #:message-digest
-   #:digest-text #:make-followup-selector
+   #:msg-text #:msg-ts #:msg-ts-known-p #:msg-reply-to #:normalize #:deliver
+   #:message-digest #:digest-text #:make-followup-selector
    #:make-turn-reuse #:remember-turn-work #:take-turn-work #:clear-turn-work)
   (:documentation "Channel protocol and normalized message type."))
 

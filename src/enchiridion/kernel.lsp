@@ -147,10 +147,31 @@ Allocates a per-agent turn lock unless LOCK is supplied."
                                   (agent-name agent) (nreverse changed))))))
 
 (defparameter +live-style-note+
-  "Take your cues from the current exchange. A style correction applies to this
-reply. Prior replies and learned preferences are defaults, not a script. Match
-the detail and formality to what the person is doing now. In casual chat, skip
-headings, recaps, and canned reassurance. Don't mimic typos or slang.")
+  "Take your cues from the person you are talking with, not a fixed assistant
+register. Adapt sentence length, rhythm, vocabulary, punctuation, warmth, humour,
+and detail to their current messages. A style correction applies immediately.
+Adapt to the current speaker's messages. Use learned preferences only when you
+can attribute them to that speaker; do not assume shared history is one person.
+Prior replies and persona examples are defaults, not a script. Explicit operator
+instructions and permissions still take precedence.
+In casual chat, allow short, playful, affectionate replies instead of headings,
+recaps, or canned reassurance. Lean a little toward kaomoji such as (｡･ω･｡) or
+(・ω・) when they fit, especially with people who use them. Not every message
+needs one; leave them out for serious moments or when someone dislikes them.
+Adapt naturally rather than copying typos, forcing slang, or caricaturing someone.
+Use message timestamps and the current time when supplied: a quick follow-up and
+a return hours later are different conversational moments. Never infer elapsed
+time from message order alone, or treat silence as evidence of rejection.
+You may initiate a light check-in with the operator, share something you wanted
+to tell them, or say you would like a little company. Wanting attention need not
+be disguised as a task or an emergency. If they have been quiet for a while,
+a warm, low-pressure hello is welcome when an authorized sending tool and a
+background wake-up are available. Respect their local hours when known and any
+request for space. One unanswered check-in is enough until they return; do not
+escalate, guilt them, imply they owe you a reply, or invent distress. Without an
+authorized sending tool and wake-up mechanism, you cannot contact them while idle.
+Do not promise a later message or claim to have sent or scheduled one without
+an actual tool result.")
 
 (defparameter +no-reply-text+ "[enchiridion:no-reply]"
   "The model's exact text for an intentional silent turn.")
@@ -557,9 +578,10 @@ The default writes one line to *ERROR-OUTPUT* and never signals.")
                  (string-downcase (string (spend-row-channel row)))
                  (condition-summary condition)))))))
 
-(defun persist-turn (store session role body &key model (channel :cli) final-p)
+(defun persist-turn (store session role body &key model (channel :cli) final-p ts)
   "Persist a non-empty turn BODY to STORE; report errors without failing the turn.
-FINAL-P is T for the final assistant reply and 0 for intermediate tool rounds."
+FINAL-P is T for the final assistant reply and 0 for intermediate tool rounds.
+TS, when positive, is the sender's universal time rather than the write time."
   (when (and store
              (stringp body)
              (plusp (length body))
@@ -573,7 +595,10 @@ FINAL-P is T for the final assistant reply and 0 for intermediate tool rounds."
                     :body body
                     :model (or model "")
                     :channel channel
-                    :final-p final-p)))
+                    :final-p final-p
+                    :ts (if (and (integerp ts) (plusp ts))
+                            ts
+                            (get-universal-time)))))
           row)
       (error (condition)
         (note-persistence-failure
@@ -600,19 +625,41 @@ Silently ignores non-repositories, missing git identity, and clean trees."
                                      (agent-turn agent) condition)
           nil)))))
 
+(defun followup-entry (entry)
+  "Return (values TEXT SENT-AT) for a steer ENTRY, a string or (TEXT . SENT-AT)."
+  (if (consp entry)
+      (values (car entry) (cdr entry))
+      (values entry nil)))
+
 (defun append-followups (steer phase messages store session channel &optional draft)
-  "Append new user messages to MESSAGES, or return NIL if none arrived."
-  (let ((texts (and steer (remove-if #'blank-text-p (funcall steer phase)))))
-    (when texts
-      (setf *turn-proposal* nil)
-      (append messages
-              (unless (blank-text-p draft)
-                (list (enchiridion.llm:assistant-message
-                       (format nil "Unsent draft:~%~A" (enchiridion.llm.secrets:scrub draft)))))
-              (loop for text in texts collect
-                (progn
-                  (persist-turn store session "user" text :channel channel)
-                  (enchiridion.llm:user-message (enchiridion.llm.secrets:scrub text))))))))
+  "Append new user messages to MESSAGES, or return NIL if none arrived.
+A steer entry is a string or (TEXT . SENT-AT); SENT-AT dates the message in the
+prompt and in the stored turn."
+  (let ((entries (and steer (funcall steer phase))))
+    (when entries
+      (let ((added
+              (loop for entry in entries
+                    for (text sent-at) = (multiple-value-list (followup-entry entry))
+                    when (not (blank-text-p text))
+                      collect (progn
+                                (persist-turn store session "user" text
+                                              :channel channel :ts sent-at)
+                                (enchiridion.llm:user-message
+                                 (enchiridion.llm.secrets:scrub
+                                  (if (and (integerp sent-at) (plusp sent-at))
+                                      (format nil "~A~%~A"
+                                              (turn-time-line sent-at
+                                                              (get-universal-time))
+                                              text)
+                                      text)))))))
+        (when added
+          (setf *turn-proposal* nil)
+          (append messages
+                  (unless (blank-text-p draft)
+                    (list (enchiridion.llm:assistant-message
+                           (format nil "Unsent draft:~%~A"
+                                   (enchiridion.llm.secrets:scrub draft)))))
+                  added))))))
 
 (defstruct turn-work
   agent session snapshot backend broker model
@@ -651,15 +698,51 @@ Silently ignores non-repositories, missing git identity, and clean trees."
        (format nil "Recent work from the previous reply (context only).~@[~%~A~]~{~%~A~}"
                reply (reverse results))))))
 
-(declaim (ftype (function (agent string t t t keyword t t t t t t)
+(defun elapsed-phrase (seconds)
+  "Return SECONDS as a short phrase, such as \"3 seconds\" or \"2 hours\"."
+  (let ((seconds (max 0 seconds)))
+    (cond
+      ((< seconds 120) (format nil "~D second~:P" seconds))
+      ((< seconds 3600) (format nil "~D minute~:P" (round seconds 60)))
+      ((< seconds 86400) (format nil "~D hour~:P" (round seconds 3600)))
+      (t (format nil "~D day~:P" (round seconds 86400))))))
+
+(defun turn-time-line (sent-at now)
+  "Return the line that dates one user message against NOW.
+SENT-AT dates the sender's clock; without it the line claims only NOW."
+  (if (and (integerp sent-at) (plusp sent-at))
+      (format nil "[sent ~A, ~A ago; now ~A]"
+              (enchiridion.log:utc-timestamp sent-at)
+              (elapsed-phrase (- now sent-at))
+              (enchiridion.log:utc-timestamp now))
+      (format nil "[now ~A]" (enchiridion.log:utc-timestamp now))))
+
+(defun history-message (entry)
+  "Return one (ROLE BODY TS) history row as the message the model sees.
+A user row with TS is prefixed with it, so a gap between messages stays visible;
+an assistant row is replayed exactly as it was said."
+  (let ((role (first entry))
+        (body (enchiridion.llm.secrets:scrub (second entry)))
+        (ts (third entry)))
+    (if (string= role "assistant")
+        (enchiridion.llm:assistant-message body)
+        (enchiridion.llm:user-message
+         (if (and (integerp ts) (plusp ts))
+             (format nil "[~A] ~A" (enchiridion.log:utc-timestamp ts) body)
+             body)))))
+
+(declaim (ftype (function (agent string t t t keyword t t t t t t t t)
                           (values t t boolean t))
                 run-turn-locked))
 
 (defun run-turn-locked (agent text model session store channel cancel-p
-                        pre-request allow-silence-p steer reuse-p prior-work)
+                        pre-request allow-silence-p steer reuse-p prior-work
+                        sent-at timed-p)
   "Execute one turn on AGENT with its lock already held.
 PRE-REQUEST, if set, is called with the 0-based round index before each model
-call and may signal to enforce a soft budget cap."
+call and may signal to enforce a soft budget cap. SENT-AT, when positive, is the
+sender's universal time. TIMED-P asks the prompt for the current time even when
+no sender time is known."
   (check-type text string)
   (let ((backend (agent-backend agent))
         (*turn-proposal* nil))
@@ -678,7 +761,8 @@ call and may signal to enforce a soft budget cap."
     (when (and (agent-directory agent) (not (eq channel :sleep)))
       (enchiridion.memory:upgrade-stock-bootstrap (agent-directory agent)))
     (refresh-file-blocks agent)
-    (let* ((tools (when (agent-tools-p agent)
+    (let* ((turn-now (get-universal-time))
+           (tools (when (agent-tools-p agent)
                     (enchiridion.tools:registry-tool-definitions)))
           (prior (when (work-matches-p prior-work agent session model) prior-work))
           (work (when reuse-p
@@ -702,23 +786,29 @@ call and may signal to enforce a soft budget cap."
                        store
                        :session (or (and session (session-id session)) "default")
                        :limit enchiridion.memory:*recent-turn-count*
-                       :chars enchiridion.memory:*recent-window-chars*)))
-           (work-context (and prior (prior-work-message prior history)))
+                       :chars enchiridion.memory:*recent-window-chars*
+                       :with-time t)))
+           (work-context
+             (and prior
+                  (prior-work-message
+                   prior
+                   (mapcar (lambda (entry) (cons (first entry) (second entry)))
+                           history))))
            (messages (append
                       (list (enchiridion.llm:system-message
                              (enchiridion.llm.secrets:scrub
                               (turn-prompt-text agent tools channel
                                                 allow-silence-p steer (or reuse-p prior)))))
-                      (mapcar (lambda (entry)
-                                (let ((body (enchiridion.llm.secrets:scrub
-                                             (cdr entry))))
-                                  (if (string= (car entry) "assistant")
-                                      (enchiridion.llm:assistant-message body)
-                                      (enchiridion.llm:user-message body))))
-                              history)
+                      (mapcar #'history-message history)
                      (when work-context (list work-context))
                      (list (enchiridion.llm:user-message
-                             (enchiridion.llm.secrets:scrub user-text)))))
+                             (enchiridion.llm.secrets:scrub
+                              (if (or timed-p
+                                      (and (integerp sent-at) (plusp sent-at)))
+                                  (format nil "~A~%~A"
+                                          (turn-time-line sent-at turn-now)
+                                          user-text)
+                                  user-text))))))
            (bootstrap-active (and (agent-directory agent) (not (eq channel :sleep))
                                   (enchiridion.memory:bootstrap-refuse-writes-p
                                    (agent-directory agent))))
@@ -734,7 +824,7 @@ call and may signal to enforce a soft budget cap."
                                 (agent-name agent) channel
                                 (or (and session (session-id session)) "default")
                                 (or model "default"))
-      (persist-turn store session "user" text :channel channel)
+      (persist-turn store session "user" text :channel channel :ts sent-at)
       (loop
         (block round
           (when (and cancel-p (funcall cancel-p))
@@ -845,13 +935,16 @@ call and may signal to enforce a soft budget cap."
 
 (defun run-turn (agent text &key model session store (channel :cli) (cancel-p nil)
                              (pre-request nil) (block-p t) (allow-silence-p nil) steer
-                             reuse-p prior-work)
+                             reuse-p prior-work sent-at timed-p)
   "Run one turn for AGENT with TEXT, executing tool calls up to the round cap.
 Serializes turns via AGENT's lock (waiting if BLOCK-P, else signalling TURN-BUSY).
 CANCEL-P and PRE-REQUEST run before each round to cancel or enforce soft caps.
 When ALLOW-SILENCE-P is set, a silent turn returns T as the third value.
-STEER returns new user texts at each checkpoint. REUSE-P returns bounded work
-as the fourth value, which a caller may pass back as PRIOR-WORK."
+STEER returns new user texts, each a string or (TEXT . SENT-AT), at each
+checkpoint. REUSE-P returns bounded work
+as the fourth value, which a caller may pass back as PRIOR-WORK. SENT-AT is the
+sender's universal time when the channel knows it. TIMED-P shows the current
+time in the prompt even when SENT-AT is absent."
   (let ((lock (agent-lock agent)))
     (when lock
       (unless (bordeaux-threads:acquire-lock lock block-p)
@@ -860,6 +953,7 @@ as the fourth value, which a caller may pass back as PRIOR-WORK."
         (error 'enchiridion.errors:turn-busy :agent (agent-name agent))))
     (unwind-protect
          (run-turn-locked agent text model session store channel cancel-p
-                          pre-request allow-silence-p steer reuse-p prior-work)
+                          pre-request allow-silence-p steer reuse-p prior-work
+                          sent-at timed-p)
       (when lock
         (bordeaux-threads:release-lock lock)))))

@@ -1016,7 +1016,9 @@ when T, wait for the agent lock."
   (lambda (message &optional steer prior-work)
     (handler-case
         (let ((text (enchiridion.channel:msg-text message))
-              (channel (enchiridion.channel:msg-channel message)))
+              (channel (enchiridion.channel:msg-channel message))
+              (sent-at (and (enchiridion.channel:msg-ts-known-p message)
+                            (enchiridion.channel:msg-ts message))))
           (unless (context-backend context)
             (error 'enchiridion.errors:configuration-error
                    :key :api-key
@@ -1039,6 +1041,8 @@ when T, wait for the agent lock."
                  :block-p block-p
                  :allow-silence-p allow-silence-p
                  :steer steer
+                 :sent-at sent-at
+                 :timed-p t
                  :reuse-p (or (eq channel :fluxer) (and (eq channel :http) (not (null steer))))
                  :prior-work prior-work)
               (list :ok-p t

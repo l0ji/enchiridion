@@ -122,6 +122,19 @@
       (ok (= 1 (length (enchiridion.memory.store:search-memories store "linker")))))))
 
 
+(deftest the-recent-window-can-carry-each-turns-time ()
+  (with-store (store directory)
+    (enchiridion.memory.store:record-turn store :session "s" :role "user" :body "hello"
+                                          :channel :fluxer :ts 1700000000)
+    (enchiridion.memory.store:record-turn store :session "s" :role "assistant" :body "hi"
+                                          :channel :fluxer :ts 1700000060)
+    (testing "with-time keeps the stored time beside each turn"
+      (ok (equal '(("user" "hello" 1700000000) ("assistant" "hi" 1700000060))
+                 (enchiridion.memory:conversation-window store :session "s" :with-time t))))
+    (testing "the default stays the pair older callers expect"
+      (ok (equal '(("user" . "hello") ("assistant" . "hi"))
+                 (enchiridion.memory:conversation-window store :session "s"))))))
+
 (deftest status-reports-the-log-and-the-live-layer ()
   (with-store (store directory)
     (let ((status (enchiridion.memory:memory-status store)))

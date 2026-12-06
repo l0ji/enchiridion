@@ -241,6 +241,77 @@ and non-keyword lists become vectors (otherwise plists serialize as JSON arrays)
                       (string-trim '(#\Space #\Tab #\Newline #\Return) value))))
     (and trimmed (plusp (length trimmed)) trimmed)))
 
+;;;; Message times.
+;;;;
+;;;; The gateway sends an ISO 8601 timestamp with every message. Parsing it keeps
+;;;; the sender's clock: NORMALIZE's fallback is when the frame arrived, which is
+;;;; later and would hide a gap between messages.
+
+(declaim (ftype (function (string) (or null integer)) iso-offset))
+
+(defun iso-offset (tail)
+  "Return the UTC offset in seconds named by TAIL, or NIL.
+TAIL is what follows the seconds field: an optional fraction, then Z or +HH:MM."
+  (let* ((fraction (and (plusp (length tail)) (char= #\. (char tail 0))))
+         (start (if fraction
+                    (position-if-not #'digit-char-p tail :start 1)
+                    0))
+         (zone (and start (subseq tail start))))
+    (cond
+      ((and fraction (or (null start) (= start 1))) nil)
+      ((or (null zone) (zerop (length zone))) nil)
+      ((or (string= zone "Z") (string= zone "z")) 0)
+      ((and (= 6 (length zone))
+            (member (char zone 0) '(#\+ #\-))
+            (char= #\: (char zone 3))
+            (every #'digit-char-p (subseq zone 1 3))
+            (every #'digit-char-p (subseq zone 4 6)))
+       (let ((hours (parse-integer zone :start 1 :end 3))
+             (minutes (parse-integer zone :start 4 :end 6)))
+         (when (and (<= hours 23) (<= minutes 59))
+           (* (if (char= #\- (char zone 0)) -1 1) (+ (* hours 3600) (* minutes 60))))))
+      (t nil))))
+
+(declaim (ftype (function (t) (or null integer)) parse-iso-timestamp))
+
+(defun parse-iso-timestamp (text)
+  "Return TEXT, an ISO 8601 timestamp, as universal time, or NIL.
+Requires YYYY-MM-DDTHH:MM:SS and a trailing Z or +HH:MM offset. An unreadable
+or unzoned string is NIL rather than a guessed time."
+  (when (and (stringp text) (>= (length text) 19))
+    (let ((year (ignore-errors (parse-integer text :start 0 :end 4)))
+          (month (ignore-errors (parse-integer text :start 5 :end 7)))
+          (day (ignore-errors (parse-integer text :start 8 :end 10)))
+          (hour (ignore-errors (parse-integer text :start 11 :end 13)))
+          (minute (ignore-errors (parse-integer text :start 14 :end 16)))
+          (second (ignore-errors (parse-integer text :start 17 :end 19))))
+      (when (and year month day hour minute second
+                 (char= #\- (char text 4))
+                 (char= #\- (char text 7))
+                 (member (char text 10) '(#\T #\t))
+                 (char= #\: (char text 13))
+                 (char= #\: (char text 16))
+                 (<= 0 second 59)
+                 (<= 0 minute 59)
+                 (<= 0 hour 23)
+                 (<= 1900 year 9999))
+        (let ((offset (iso-offset (subseq text 19))))
+          (when offset
+            (handler-case
+                (let ((encoded (encode-universal-time second minute hour day month year 0)))
+                  (multiple-value-bind (s m h d mon y) (decode-universal-time encoded 0)
+                    (when (equal (list s m h d mon y)
+                                 (list second minute hour day month year))
+                      (- encoded offset))))
+              (error () nil))))))))
+
+(declaim (ftype (function (t) (or null integer)) message-sent-time))
+
+(defun message-sent-time (data)
+  "Return DATA's ISO :TIMESTAMP as universal time, or NIL when absent or unreadable."
+  (let ((raw (and (consp data) (getf data :timestamp))))
+    (and (stringp raw) (parse-iso-timestamp raw))))
+
 (declaim (ftype (function (t) (or null string)) gateway-url))
 
 (defun gateway-url (advertised)
@@ -421,12 +492,16 @@ Deny-by-default: NIL/empty/non-list allowlists and non-string entries match noth
 
 (defun message-fields (data)
   "Convert MESSAGE_CREATE payload DATA to the plist expected by NORMALIZE.
-Uses channel_id as :target and omits timestamp so NORMALIZE supplies a numeric one."
-  (list :channel :fluxer
-        :id (text-field data :id)
-        :author (or (author-id data) "")
-        :target (text-field data :channel_id)
-        :text (text-field data :content)))
+Uses channel_id as :target and passes the gateway's :timestamp as a numeric
+:ts, so the send time survives. NORMALIZE stamps the receive time only when the
+payload carries no readable timestamp."
+  (let ((sent (message-sent-time data)))
+    (append (list :channel :fluxer
+                  :id (text-field data :id)
+                  :author (or (author-id data) "")
+                  :target (text-field data :channel_id)
+                  :text (text-field data :content))
+            (when (and sent (plusp sent)) (list :ts sent)))))
 
 (declaim (ftype (function (t) t) message-create->msg))
 
@@ -1950,9 +2025,16 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
                      lock :timeout (- wait-until now))))))))
 
 (defun make-turn-steer (channel route)
-  "Return the follow-up callback for an authenticated DM route."
+  "Return the follow-up callback for an authenticated DM route.
+A claimed message is its text, paired with the gateway send time when the
+payload carries one, so the kernel can date the follow-up."
   (when route
     (labels ((text (data) (text-field data :content))
+             (entry (data)
+               (let ((sent (message-sent-time data)))
+                 (if (and sent (plusp sent))
+                     (cons (text data) sent)
+                     (text data))))
              (matches (data)
                (and (equal route (inbound-route data))
                     (non-blank-string (text data)))))
@@ -1964,7 +2046,7 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
               (claim-followups channel select route
                                (if (and (eq phase :before-final) (not held-p)) grace 0))
             (when waited (setf held-p t))
-            (mapcar #'text claimed)))))))
+            (mapcar #'entry claimed)))))))
 
 (defun set-active-reactions (channel keys &optional route)
   (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))

@@ -18,13 +18,17 @@ Return the effective parameter plist."
       (setf *memory-parameters* (merge-plist *memory-parameters* overrides))))
   *memory-parameters*)
 
-(declaim (ftype (function (t &key (:session t) (:limit integer) (:chars integer)) list)
+(declaim (ftype (function (t &key (:session t) (:limit integer) (:chars integer)
+                                  (:with-time boolean))
+                           list)
                 conversation-window))
 
 (defun conversation-window (store &key (session "default")
                                         (limit *recent-turn-count*)
-                                        (chars *recent-window-chars*))
-  "Return recent user/assistant turns for SESSION as (ROLE . TEXT) pairs, oldest first.
+                                        (chars *recent-window-chars*)
+                                        (with-time nil))
+  "Return recent user/assistant turns for SESSION, oldest first.
+Each is a (ROLE . TEXT) pair, or a (ROLE TEXT TS) list when WITH-TIME is set.
 Bounded by both LIMIT turns and CHARS total characters; excludes :sleep and memory rows."
   (let ((rows (enchiridion.memory.store:recent-turns
                store :limit (* 4 (max 1 limit)) :not-channel :sleep))
@@ -43,7 +47,10 @@ Bounded by both LIMIT turns and CHARS total characters; excludes :sleep and memo
               (return)
               (progn (incf used (length body))
                      (incf taken)
-                     (push (cons role body) kept))))))
+                     (push (if with-time
+                               (list role body (enchiridion.memory.store:turn-row-ts row))
+                               (cons role body))
+                           kept))))))
     ;; Rows arrive newest first; pushing yields oldest-first order.
     kept))
 

@@ -226,6 +226,7 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:proactive nil)
     (:proactive-channel "fluxer")
     (:proactive-target nil)
+    (:proactive-interval-seconds nil)
     (:quiet-hours (23 8))
     (:utc-offset nil)
     (:max-proactive-per-day nil)

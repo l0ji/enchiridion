@@ -17,6 +17,10 @@
   "Review what has happened since the last pass. Search the transcript if you need to. Update SOUL.md, OPERATOR.md or WORLD.md only where something new was actually learned, and add or patch nothing if nothing changed. Answer in one line with what you did, or with nothing to change."
   "Standing prompt for maintenance passes (instructs no-op when nothing changed).")
 
+(defparameter +sleep-proactive-prompt+
+  "No new conversation has happened since the last pass. Review your memory and current context. If you genuinely have something worth sharing with the operator — a follow-up, an observation, or something you thought of — use message-operator once. Do not send filler, status checks, or forced greetings. Answer in one line with what you did, or with nothing to send."
+  "Standing prompt for idle proactive check-in passes.")
+
 (defparameter +compaction-brief+
   "You compact an agent's session memory. You are given the previous summary and the most recent turns. Answer with the new session block only: plain prose, no headings, at most four hundred characters, about what the agent is doing and what it has learned."
   "System brief for incremental session compaction (replaces personality blocks).")
@@ -128,7 +132,8 @@ Shares LOCK with the operator agent to serialize store and workspace writes."
 (declaim (ftype (function (agent t &key (:task t) (:channel keyword)
                                        (:model t) (:text t)
                                        (:start-total t) (:tick-index t)
-                                       (:start-row t) (:proactive-sender t))
+                                       (:start-row t) (:proactive-sender t)
+                                       (:adaptation-p t))
                           list)
                 run-sleep-pass))
 
@@ -138,11 +143,13 @@ Shares LOCK with the operator agent to serialize store and workspace writes."
                                         (start-total nil start-total-p)
                                         (tick-index nil tick-index-p)
                                         (start-row nil start-row-p)
-                                        (proactive-sender nil))
+                                        (proactive-sender nil)
+                                        (adaptation-p t))
   "Run one sleep pass (single TASK or maintenance turn) in an ephemeral session and return a result plist.
 Checks the soft budget cap before each tool round using START-ROW (or START-TOTAL) and TICK-INDEX.
-TEXT overrides the standing prompt when given. PROACTIVE-SENDER, when supplied, enables message-operator."
-  (let* ((maintenance-p (null task))
+TEXT overrides the standing prompt when given. PROACTIVE-SENDER, when supplied, enables message-operator.
+ADAPTATION-P controls whether maintenance passes run adaptation hooks."
+  (let* ((maintenance-p (and (null task) adaptation-p))
          (start-total (cond (start-total-p start-total)
                             (start-row-p 0)
                             (t (store-total store))))
@@ -679,30 +686,89 @@ and a matching channel exists on SUPERVISOR, else NIL."
                :tool-rounds (agent-tool-rounds agent)
                :lock (agent-lock agent)))
 
+(defparameter +proactive-check-block+ "proactive-check-ts"
+  "Block name storing the universal time of the last sleep pass or proactive check-in.")
+
+(declaim (ftype (function (t) integer) last-proactive-check-ts))
+
+(defun last-proactive-check-ts (store)
+  "Return the universal time of the last sleep pass or proactive check-in in STORE, or 0."
+  (if store
+      (let ((row (first (enchiridion.memory.store:query-rows
+                         store "SELECT ts FROM blocks WHERE name = ?"
+                         (list +proactive-check-block+)))))
+        (or (and row (enchiridion.memory.store:field row "ts")) 0))
+      0))
+
+(declaim (ftype (function (t &optional integer) integer) mark-proactive-check))
+
+(defun mark-proactive-check (store &optional (now (get-universal-time)))
+  "Record NOW as the last sleep pass or proactive check-in timestamp in STORE."
+  (when store
+    (enchiridion.memory.store:exec
+     store
+     "INSERT OR REPLACE INTO blocks (name, body, ts) VALUES (?, '', ?)"
+     (list +proactive-check-block+ now)))
+  now)
+
 (defun newest-non-sleep-turn-id (store)
   "Return the newest non-sleep turn row ID in STORE, or NIL."
   (let ((recent (enchiridion.memory.store:recent-turns store :limit 1
                                                              :not-channel :sleep)))
     (and recent (enchiridion.memory.store:turn-row-id (first recent)))))
 
+(defun newest-non-sleep-turn-ts (store)
+  "Return the universal time of the newest non-sleep turn in STORE, or 0."
+  (let ((recent (enchiridion.memory.store:recent-turns store :limit 1
+                                                             :not-channel :sleep)))
+    (if recent (enchiridion.memory.store:turn-row-ts (first recent)) 0)))
+
+(declaim (ftype (function (enchiridion.supervisor:supervisor t &key (:config t) (:now integer))
+                          boolean)
+                proactive-checkin-due-p))
+
+(defun proactive-checkin-due-p (supervisor store &key config (now (get-universal-time)))
+  "Return T when an idle proactive check-in should run now.
+Checks all code-enforced proactive gates before returning T so quiet hours,
+unanswered messages, daily caps, or missing targets never spend tokens."
+  (let* ((config (or config
+                     (enchiridion.supervisor:supervisor-config supervisor)
+                     (enchiridion:config)))
+         (interval (enchiridion:config-setting config :sleep :proactive-interval-seconds)))
+    (when (and (integerp interval) (plusp interval))
+      (let* ((live-channel (resolve-proactive-channel supervisor config))
+             (target (resolve-proactive-target live-channel store config)))
+        (when (null (proactive-refusal store live-channel target
+                                       :config config :now now))
+          (let ((last-ts (max (last-proactive-check-ts store)
+                              (newest-non-sleep-turn-ts store))))
+            (>= (- now last-ts) interval)))))))
+
 (declaim (ftype (function (enchiridion.supervisor:supervisor t agent t
-                                           &key (:start-row t))
+                                           &key (:start-row t) (:now integer))
                           string)
                 run-sleep-phase))
 
-(defun run-sleep-phase (supervisor store agent directory &key start-row)
-  "Claim and run one queued task, run a maintenance pass if new turns exist, or return \"idle\"."
+(defun run-sleep-phase (supervisor store agent directory &key start-row (now (get-universal-time) now-p))
+  "Claim and run one queued task, run a maintenance pass if new turns exist,
+run an idle proactive check-in if due, or return \"idle\"."
   (let* ((task (dequeue-task store))
          (cursor (enchiridion.supervisor:supervisor-last-sleep-turn supervisor))
          (newest (newest-non-sleep-turn-id store))
-         (proactive-sender (make-proactive-sender supervisor store)))
-    (flet ((pass (&key task text)
+         (proactive-sender (make-proactive-sender
+                            supervisor store
+                            :now-fn (if now-p
+                                        (constantly now)
+                                        #'get-universal-time))))
+    (flet ((pass (&key task text (adaptation-p t))
              (run-sleep-pass (sleep-pass-agent agent directory store)
                              store :task task :text text
                                    :start-row start-row
-                                   :proactive-sender proactive-sender)))
+                                   :proactive-sender proactive-sender
+                                   :adaptation-p adaptation-p)))
       (cond
         (task
+         (mark-proactive-check store now)
          (let ((result (pass :task task)))
            ;; Advance cursor past any proactive assistant turn recorded during this task
            ;; when no prior user turns were waiting for a maintenance pass.
@@ -720,12 +786,23 @@ and a matching channel exists on SUPERVISOR, else NIL."
                        (format nil ": ~A" (getf result :note))
                        ""))))
         ((and newest (> newest cursor))
+         (mark-proactive-check store now)
          (let* ((prompt (adaptation-maintenance-prompt
                          +sleep-maintenance-prompt+ directory store))
                 (result (pass :text prompt))
                 (after (or (newest-non-sleep-turn-id store) newest)))
            (setf (enchiridion.supervisor:supervisor-last-sleep-turn supervisor) after)
            (format nil "maintenance pass~@[ (~A)~]" (getf result :note))))
+        ((and proactive-sender
+              (proactive-checkin-due-p supervisor store :now now))
+         (mark-proactive-check store now)
+         (let ((result (pass :text +sleep-proactive-prompt+ :adaptation-p nil)))
+           ;; Advance cursor past any proactive assistant turn recorded during this pass
+           ;; so it does not trigger a maintenance pass on the next tick.
+           (let ((after (newest-non-sleep-turn-id store)))
+             (when (and after (> after cursor))
+               (setf (enchiridion.supervisor:supervisor-last-sleep-turn supervisor) after)))
+           (format nil "proactive check-in~@[ (~A)~]" (getf result :note))))
         (t "idle")))))
 
 (declaim (ftype (function (enchiridion.supervisor:supervisor t agent &key (:rebase-p t))

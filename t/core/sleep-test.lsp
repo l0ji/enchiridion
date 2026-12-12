@@ -1542,3 +1542,87 @@ for them, so a pass reaches its build."
                                          :validate t
                                          :if-does-not-exist :ignore))))
     (enchiridion.tools:clear-registry)))
+
+(deftest idle-proactive-checkin-wakes-on-timer-and-respects-gates ()
+  (enchiridion.tools:clear-registry)
+  (unwind-protect
+       (progn
+         (enchiridion.tools.builtin:register-proactive-tools)
+         (let* ((directory (scratch-directory))
+                (store (enchiridion.memory.store:open-store
+                        :path (merge-pathnames "memory.db" directory)))
+                (backend (make-proactive-test-backend
+                          :messages-to-send '("thinking about that thread" "follow up")))
+                (agent (enchiridion.kernel:make-agent
+                        :backend backend
+                        :directory (namestring directory)
+                        :budget '(:max-tokens-per-tick 4000 :max-tokens-per-day 400000)
+                        :store store))
+                (session (enchiridion.kernel:make-session :agent agent))
+                (channel (make-instance 'mock-outbound-channel
+                                        :name "fluxer" :live-p t :state :live))
+                ;; 15:00 UTC = 10:00 at UTC-5 (daytime).
+                (daytime (encode-universal-time 0 0 15 15 1 2026 0))
+                ;; 05:00 UTC = 00:00 at UTC-5 (quiet hours 23:00-08:00).
+                (midnight (encode-universal-time 0 0 5 16 1 2026 0))
+                (config '(:sleep (:proactive t) (:proactive-channel "fluxer")
+                          (:proactive-interval-seconds 3600)
+                          (:quiet-hours (23 8)) (:utc-offset -5)
+                          (:max-proactive-per-day nil)))
+                (supervisor (enchiridion.supervisor:make-supervisor
+                             :directory (namestring directory)
+                             :run-directory (namestring (merge-pathnames "run/" directory))
+                             :store store
+                             :agent agent
+                             :session session
+                             :config config
+                             :channels (list channel)
+                             :tick-function #'enchiridion.kernel:heartbeat)))
+           (unwind-protect
+                (progn
+                  (enchiridion.memory.store:record-proactive-target store "fluxer" "dm-99")
+                  ;; Record an older user turn and mark it already processed by sleep.
+                  (let ((turn (enchiridion.memory.store:record-turn
+                               store :session "operator" :role "user"
+                                     :body "hey earlier" :channel :fluxer
+                                     :ts (- daytime 1800))))
+                    (setf (enchiridion.supervisor:supervisor-last-sleep-turn supervisor)
+                          (enchiridion.memory.store:turn-row-id turn)))
+                  (testing "before the interval elapses, stays idle with zero model calls"
+                    (ng (enchiridion.kernel:proactive-checkin-due-p
+                         supervisor store :now daytime))
+                    (ok (string= "idle"
+                                 (enchiridion.kernel::run-sleep-phase
+                                  supervisor store agent (namestring directory)
+                                  :now daytime)))
+                    (ok (zerop (proactive-test-backend-calls backend))))
+                  (testing "during quiet hours, stays idle with zero model calls even after interval"
+                    (ng (enchiridion.kernel:proactive-checkin-due-p
+                         supervisor store :now midnight))
+                    (ok (string= "idle"
+                                 (enchiridion.kernel::run-sleep-phase
+                                  supervisor store agent (namestring directory)
+                                  :now midnight)))
+                    (ok (zerop (proactive-test-backend-calls backend))))
+                  (testing "after interval in daytime, runs proactive check-in and sends DM"
+                    (let* ((later (+ daytime 3600))
+                           (report (enchiridion.kernel::run-sleep-phase
+                                    supervisor store agent (namestring directory)
+                                    :now later)))
+                      (ok (search "proactive check-in" report))
+                      (ok (= 1 (length (mock-channel-sent channel))))
+                      (ok (equal '("dm-99" . "thinking about that thread")
+                                 (first (mock-channel-sent channel))))
+                      (ok (enchiridion.memory.store:proactive-unanswered-p store))
+                      (testing "next tick stays idle and does not spend tokens while unanswered"
+                        (let ((calls-before (proactive-test-backend-calls backend)))
+                          (ok (string= "idle"
+                                       (enchiridion.kernel::run-sleep-phase
+                                        supervisor store agent (namestring directory)
+                                        :now (+ later 7200))))
+                          (ok (= calls-before (proactive-test-backend-calls backend))))))))
+             (ignore-errors (enchiridion.memory.store:close-store store))
+             (uiop:delete-directory-tree directory
+                                         :validate t
+                                         :if-does-not-exist :ignore))))
+    (enchiridion.tools:clear-registry)))

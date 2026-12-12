@@ -97,6 +97,7 @@ field by field.
 | `:sleep` | `:proactive` | `nil` | Allow the sleep agent to send DMs with `message-operator` |
 | `:sleep` | `:proactive-channel` | `"fluxer"` | Outbound channel name for proactive DMs |
 | `:sleep` | `:proactive-target` | `nil` | Explicit DM channel ID; `nil` uses the last inbound DM |
+| `:sleep` | `:proactive-interval-seconds` | `nil` | Idle seconds before waking for a proactive check-in; `nil` disables |
 | `:sleep` | `:quiet-hours` | `(23 8)` | `(start-hour end-hour)` on the operator's clock; `nil` disables |
 | `:sleep` | `:utc-offset` | `nil` | Hours east of UTC (for example `-5` for EST); `nil` uses the local clock |
 | `:sleep` | `:max-proactive-per-day` | `nil` | Optional 24-hour cap on proactive DMs; `nil` disables |

@@ -504,7 +504,7 @@ before text reaches models, transcripts, or channels."))
    #:sleep-agent #:run-sleep-pass
    ;; Proactive messaging during sleep passes.
    #:*proactive-sender* #:quiet-hours-p #:proactive-refusal
-   #:make-proactive-sender
+   #:proactive-checkin-due-p #:make-proactive-sender
    ;; Adaptation bearing and proposals.
    #:adaptation-path #:adaptation-proposal-path #:adaptation-maturity
    #:adaptation-bearing #:adaptation-begin #:adaptation-finish

@@ -758,3 +758,99 @@
       (enchiridion.kernel:record-spend agent completion)
       (ok (= 2 (length (enchiridion.kernel:spend-since agent before)))
           "an index taken before a cut still names the turn's own rows"))))
+
+;; A backend that asks for one tool round before answering, and keeps the last
+;; request it saw so a test can compare the capture with the bytes sent.
+(defstruct (capture-backend (:constructor make-capture-backend))
+  (transcript nil :type list)
+  (calls 0 :type integer))
+
+(defmethod enchiridion.llm:complete ((backend capture-backend) messages
+                                     &key model tools budget)
+  (declare (ignore model tools budget))
+  (incf (capture-backend-calls backend))
+  (setf (capture-backend-transcript backend) messages)
+  (if (= 1 (capture-backend-calls backend))
+      (enchiridion.llm::%make-completion
+       :text "" :model "capture-model" :input-tokens 1 :output-tokens 1
+       :tool-calls (list (enchiridion.llm::%make-tool-call
+                          :id "call-1" :name "no-such-tool" :arguments "{}")))
+      (enchiridion.llm::%make-completion
+       :text "done" :model "capture-model" :input-tokens 1 :output-tokens 1)))
+
+(defmethod enchiridion.llm:model-capabilities ((backend capture-backend))
+  (declare (ignore backend))
+  '(:tools t))
+
+(defmethod enchiridion.llm:backend-name ((backend capture-backend))
+  (declare (ignore backend))
+  "capture")
+
+(deftest the-first-backend-call-captures-only-the-scrubbed-pack ()
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-capture-~D/"
+                              (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (store (enchiridion.memory.store:open-store
+                 :path (merge-pathnames "memory.db" directory)))
+         (backend (make-capture-backend))
+         (agent (enchiridion.kernel:make-agent
+                 :backend backend
+                 :blocks (list (make-test-block "voice"))
+                 :tools-p nil :tool-rounds 0))
+         (session (enchiridion.kernel:make-session :agent agent))
+         (path (enchiridion.memory:retrieval-capture-path directory)))
+    (unwind-protect
+         (let ((enchiridion.memory:*retrieval-capture-p* t)
+               (enchiridion.memory::*retrieval-capture-file* path)
+               (enchiridion.memory:*retrieval-capture-entries* 5))
+           (enchiridion.kernel:run-turn
+            agent "the release checklist is in the blue annex"
+            :session session :store store)
+           (setf (capture-backend-calls backend) 0)
+           (enchiridion.kernel:run-turn
+            agent "where is the release checklist"
+            :session session :store store)
+           (ok (enchiridion.memory:flush-retrieval-captures))
+           (let* ((messages (capture-backend-transcript backend))
+                  (current
+                    (enchiridion.llm:message-content
+                     (find-if (lambda (message)
+                                (and (string= "user"
+                                              (enchiridion.llm:message-role message))
+                                     (search "Retrieved records"
+                                             (enchiridion.llm:message-content
+                                              message))))
+                              messages)))
+                  (row (first (enchiridion.memory.store:query-rows
+                               store "SELECT id, ts FROM retrievals
+                                       ORDER BY id DESC LIMIT 1")))
+                  (id (enchiridion.memory.store:field row "id"))
+                  (ts (enchiridion.memory.store:field row "ts"))
+                  (db (enchiridion.memory:retrieval-capture-database
+                       (enchiridion.memory.store:store-path store)))
+                  (record (enchiridion.memory:read-retrieval-capture
+                           path id db ts)))
+             (testing "two backend calls in the turn, one capture"
+               (ok current)
+               (ok (= 2 (capture-backend-calls backend)))
+               (ok record)
+               (ok (string= db (gethash "db" record)))
+               (ok (= ts (gethash "ts" record)))
+               (ok (= 1 (length (uiop:read-file-lines
+                                path :external-format :utf-8)))))
+             (testing "the capture is the exact block the request carried"
+               (let ((block (gethash "text" record)))
+                 (ok (plusp (length block)))
+                 (ok (>= (length current) (length block)))
+                 (ok (string= block (subseq current 0 (length block))))
+                 (ok (search "Retrieved records" block))
+                 (ok (search "blue annex" block))))
+             (testing "it is not the system prompt or the operator's text"
+               (let ((block (gethash "text" record)))
+                 (ng (search "voice" block))
+                 (ng (search "where is the release checklist" block))))))
+      (enchiridion.memory.store:close-store store)
+      (uiop:delete-directory-tree directory
+                                  :validate t :if-does-not-exist :ignore))))

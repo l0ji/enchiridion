@@ -235,7 +235,8 @@ itself is what proves the trigger ran."
                                            :cache-read 900 :cache-write 100
                                            :channel :cli :ts 100)
     (enchiridion.memory.store:record-usage store :session "s" :model "kimi-k3"
-                                           :input 10 :output 5 :ts 200)
+                                           :input 10 :output 5 :cache-read 0
+                                           :cache-read-reported-p t :ts 200)
     (let ((rows (enchiridion.memory.store:usage-rows store)))
       (ok (= 2 (length rows)))
       (ok (string= "space-bunny" (getf (first rows) :model)))
@@ -243,8 +244,13 @@ itself is what proves the trigger ran."
       (ok (= 300 (getf (first rows) :output)))
       (ok (= 900 (getf (first rows) :cache_read)))
       (ok (= 100 (getf (first rows) :cache_write)))
-      (testing "a row with no cache numbers is a zero and not a null"
-        (ok (= 0 (getf (second rows) :cache_read))))
+      (testing "a reported zero is distinguishable from an unreported counter"
+        (ok (= 0 (getf (first rows) :cache_read_reported)))
+        (ok (= 0 (getf (second rows) :cache_read)))
+        (ok (= 1 (getf (second rows) :cache_read_reported)))
+        (let ((summary (enchiridion.memory.store:usage-summary store :group-by :channel)))
+          (ok (= 1 (getf (first summary) :cache-read-reports)))
+          (ok (= 0 (getf (first summary) :cache-write-reports)))))
       (testing "the window keeps the newer row only"
         (ok (= 1 (length (enchiridion.memory.store:usage-since store 150))))))))
 

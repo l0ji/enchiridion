@@ -17,7 +17,7 @@
   '("init" "ask" "check" "skills" "tools" "blocks" "persona" "operator" "world"
     "memory" "sessions" "journey" "undo" "usage" "budget" "tasks"
     "secrets"
-    "providers" "version" "help" "bootstrap" "doctor" "health" "reload"
+    "providers" "version" "help" "bootstrap" "doctor" "health" "pause" "resume" "reload"
     "channels" "heartbeat" "chat" "serve")
   "The commands in table order.")
 
@@ -78,6 +78,21 @@ here the way the operator would see it."
             result)))
 
 ;;;; The table.
+
+(deftest a-paused-terminal-drains-accepted-lines-and-rejects-new-lines
+  (let* ((channel (enchiridion.channel.cli:make-cli-channel))
+         (state (enchiridion.channel.cli::cli-channel-repl-state channel)))
+    (ok (eq :queued (enchiridion.channel.cli::admit-interactive-line state "accepted")))
+    (ok (nth-value 1 (enchiridion.channel:channel-pause channel)))
+    (ng (enchiridion.channel:channel-drained-p channel))
+    (ok (eq :rejected (enchiridion.channel.cli::admit-interactive-line state "paused")))
+    (ok (equal '("accepted") (enchiridion.channel.cli::repl-state-queued state)))
+    (ok (equal "accepted" (car (enchiridion.channel.cli::take-repl-work state))))
+    (ng (enchiridion.channel:channel-drained-p channel))
+    (enchiridion.channel.cli::finish-repl-work state)
+    (ok (enchiridion.channel:channel-drained-p channel))
+    (ok (nth-value 1 (enchiridion.channel:channel-resume channel)))
+    (ok (eq :queued (enchiridion.channel.cli::admit-interactive-line state "resumed")))))
 
 (deftest a-session-search-prints-its-turns ()
   ;; A session search returns turn rows, and printing one as a plist failed.
@@ -1095,6 +1110,95 @@ here the way the operator would see it."
                              :key-present-p nil :source :shipped))))))
     (ok (search "OPENCODE_API_KEY key (shipped)" text))
     (ok (search "OPENAI_API_KEY no key (shipped)" text))))
+
+(deftest memory-trace-reads-recorded-metadata-without-a-live-store
+  (with-scratch-directory (dir)
+    (let* ((path (enchiridion.memory.store:default-store-path dir))
+           (enchiridion.channel.cli:*command-context*
+             (enchiridion.channel.cli:make-command-context :directory dir)))
+      (testing "an absent store stays absent"
+        (multiple-value-bind (text code) (captured-run "memory" '("trace"))
+          (ok (= 1 code))
+          (ok (search "No memory store" text))
+          (ng (probe-file path))))
+      (let ((store (enchiridion.memory.store:open-store :path path)))
+        (unwind-protect
+             (enchiridion.memory::record-retrieval
+              store :cue "private cue" :pack-refs "episode-9 assertion-2"
+              :generation-id 7)
+          (enchiridion.memory.store:close-store store)))
+      (testing "the list omits cues and the detail shows recorded references"
+        (multiple-value-bind (text code) (captured-run "memory" '("trace"))
+          (ok (zerop code))
+          (ok (search "generation 7" text))
+          (ng (search "private cue" text))
+          (ng (search "episode-9" text)))
+        (multiple-value-bind (text code) (captured-run "memory" '("trace" "1"))
+          (ok (zerop code))
+          (ok (search "episode-9 assertion-2" text))
+          (ng (search "private cue" text))))
+      (testing "missing and invalid IDs have distinct statuses"
+        (ok (= 1 (nth-value 1 (captured-run "memory" '("trace" "99")))))
+        (ok (= 2 (nth-value 1 (captured-run "memory" '("trace" "1x")))))))))
+
+(deftest memory-trace-shows-a-captured-block-only-with-show-pack ()
+  (with-scratch-directory (dir)
+    (let* ((path (enchiridion.memory.store:default-store-path dir))
+           (capture-path (enchiridion.memory:retrieval-capture-path dir))
+           (enchiridion.channel.cli:*command-context*
+             (enchiridion.channel.cli:make-command-context :directory dir))
+           (id nil)
+           (db nil))
+      (let ((store (enchiridion.memory.store:open-store :path path)))
+        (unwind-protect
+             (setf id (enchiridion.memory::record-retrieval
+                       store :cue "private cue" :pack-refs "episode-1"
+                       :generation-id 3 :ts 1700000000))
+          (enchiridion.memory.store:close-store store)))
+      (setf db (enchiridion.memory:retrieval-capture-database path))
+      (let ((enchiridion.memory:*retrieval-capture-p* t)
+            (enchiridion.memory::*retrieval-capture-file* capture-path))
+        (ok (enchiridion.memory:capture-retrieval-block
+             "Retrieved records
+[ref episode-1] the exact block"
+             :retrieval-id id :session "s" :channel :cli
+             :db db :now 1700000001))
+        (ok (enchiridion.memory:capture-retrieval-block
+             "Retrieved records
+[ref episode-1] the exact block"
+             :retrieval-id id :session "s" :channel :cli
+             :db "/nonesuch/memory.db" :now 1700000000))
+        (ok (enchiridion.memory:flush-retrieval-captures)))
+      (testing "the trace command does not print private text by default"
+        (multiple-value-bind (text code)
+            (captured-run "memory" (list "trace" (format nil "~D" id)))
+          (ok (zerop code))
+          (ok (search "episode-1" text))
+          (ng (search "Captured block" text))
+          (ng (search "the exact block" text))))
+      (testing "show-pack refuses a record with another time or database"
+        (multiple-value-bind (text code)
+            (captured-run "memory" (list "trace" (format nil "~D" id)
+                                        "--show-pack"))
+          (ok (zerop code))
+          (ok (search "No captured block matches" text))
+          (ng (search "the exact block" text))))
+      (let ((enchiridion.memory:*retrieval-capture-p* t)
+            (enchiridion.memory::*retrieval-capture-file* capture-path))
+        (ok (enchiridion.memory:capture-retrieval-block
+             "Retrieved records
+[ref episode-1] the exact block"
+             :retrieval-id id :session "s" :channel :cli
+             :db db :now 1700000000))
+        (ok (enchiridion.memory:flush-retrieval-captures)))
+      (testing "show-pack prints the record matching id, database, and time"
+        (multiple-value-bind (text code)
+            (captured-run "memory" (list "trace" (format nil "~D" id)
+                                        "--show-pack"))
+          (ok (zerop code))
+          (ok (search "Captured block:" text))
+          (ok (search "the exact block" text))
+          (ng (search "private cue" text)))))))
 
 (deftest the-memory-commands-show-and-steer-t2 ()
   (with-scratch-directory (directory)

@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Enchiridion operator console</title>
+<style>
+  :root { color-scheme: light dark; font: 15px/1.5 var(--albedo-sans, system-ui); }
+  body { margin: 0; color: var(--albedo-text, CanvasText); background: var(--albedo-bg, Canvas); }
+  main { max-width: 56rem; margin: auto; padding: clamp(1rem, 5vw, 3rem); }
+  h1 { font-size: clamp(1.65rem, 5vw, 2.4rem); margin: 0; letter-spacing: -.04em; }
+  h2 { margin: 0; overflow-wrap: anywhere; font-size: 1.1rem; }
+  p { margin: .35rem 0 1rem; color: var(--albedo-muted, GrayText); }
+  code { font-family: var(--albedo-mono, monospace); }
+  label { display: inline-block; padding: .55rem .85rem; border: 1px solid var(--albedo-border, GrayText);
+          border-radius: .5rem; background: var(--albedo-surface, Canvas); cursor: pointer; }
+  label:focus-within, button:focus-visible { outline: 2px solid var(--albedo-accent, Highlight); outline-offset: 3px; }
+  input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  button { font: inherit; border: 0; color: inherit; background: transparent; cursor: pointer; padding: .5rem; }
+  #note { margin: 1rem 0; }
+  #cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 23rem), 1fr)); gap: 1rem; }
+  article { padding: 1rem; border: 1px solid var(--albedo-border, GrayText); border-radius: .7rem;
+            background: var(--albedo-surface, Canvas); }
+  .badge { display: inline-block; margin: .5rem 0 .25rem; padding: .1rem .55rem; border-radius: 1rem;
+           border: 1px solid currentColor; font-size: .84rem; }
+  .running { color: var(--albedo-added, #378346); }
+  .paused { color: var(--albedo-accent, Highlight); }
+  .stale, .unreadable { color: var(--albedo-danger, #b54a39); }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: .25rem .9rem; margin: .4rem 0 0; }
+  dt { color: var(--albedo-muted, GrayText); }
+  dd { margin: 0; overflow-wrap: anywhere; }
+</style>
+<main>
+  <h1>Enchiridion operator console</h1>
+  <p>Open <code>run/enchiridion.status</code> snapshots from one or more instances.
+     Files stay in this tab. The console cannot send control requests.</p>
+  <label>Open status files<input id="files" type="file" multiple></label>
+  <button id="clear" type="button" hidden>Clear</button>
+  <p id="note" role="status">No snapshots loaded.</p>
+  <section id="cards" aria-label="Supervisor snapshots"></section>
+</main>
+<script>
+  const files = document.querySelector('#files');
+  const clear = document.querySelector('#clear');
+  const note = document.querySelector('#note');
+  const cards = document.querySelector('#cards');
+  let snapshots = [];
+  let selection = 0;
+
+  function stateOf(status, age) {
+    if (!status || typeof status.running !== 'boolean' || !Number.isSafeInteger(status.updated)) return 'unreadable';
+    if (!status.running) return 'stopped';
+    if (age < 0 || age > 10) return 'stale';
+    if (status.paused === true) return status.drained === true ? 'paused, drained' : 'paused, draining';
+    return 'running';
+  }
+
+  function field(list, label, value) {
+    const dt = document.createElement('dt');
+    const dd = document.createElement('dd');
+    dt.textContent = label;
+    dd.textContent = value;
+    list.append(dt, dd);
+  }
+
+  function render() {
+    const now = Math.floor(Date.now() / 1000) + 2208988800;
+    const items = snapshots.map(({name, status}) => {
+      const article = document.createElement('article');
+      const title = document.createElement('h2');
+      title.textContent = name;
+      const badge = document.createElement('span');
+      const age = status && now - status.updated;
+      const state = stateOf(status, age);
+      badge.className = `badge ${state.split(',')[0]}`;
+      badge.textContent = state;
+      article.append(title, badge);
+      if (state === 'unreadable') return article;
+      const list = document.createElement('dl');
+      if (Number.isSafeInteger(status.pid)) field(list, 'PID', status.pid);
+      if (Number.isSafeInteger(status.generation)) field(list, 'Generation', status.generation);
+      field(list, 'Snapshot age', age < 0 ? 'Clock ahead' : `${age}s`);
+      if (Array.isArray(status.channels)) {
+        for (const row of status.channels.slice(0, 24)) {
+          if (row && row.enabled === true && typeof row.name === 'string' && typeof row.state === 'string') {
+            field(list, row.name.slice(0, 80), row.state.slice(0, 80));
+          }
+        }
+      }
+      article.append(list);
+      return article;
+    });
+    cards.replaceChildren(...items);
+    clear.hidden = snapshots.length === 0;
+  }
+
+  files.addEventListener('change', async () => {
+    const current = ++selection;
+    const chosen = Array.from(files.files).slice(0, 16);
+    if (!chosen.length) return;
+    note.textContent = 'Reading snapshots…';
+    const loaded = await Promise.all(chosen.map(async file => {
+      let status = null;
+      try { if (file.size <= 65536) status = JSON.parse(await file.text()); }
+      catch (_) { /* Keep an unreadable card. */ }
+      return {name: file.name, status};
+    }));
+    if (current !== selection) return;
+    snapshots = loaded;
+    note.textContent = `${loaded.length} snapshot${loaded.length === 1 ? '' : 's'} loaded. Reopen files to refresh.`;
+    files.value = '';
+    render();
+  });
+  clear.addEventListener('click', () => {
+    selection++;
+    snapshots = [];
+    note.textContent = 'No snapshots loaded.';
+    render();
+  });
+  setInterval(() => { if (snapshots.length) render(); }, 1000);
+</script>
+</html>

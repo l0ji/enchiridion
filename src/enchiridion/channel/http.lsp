@@ -131,16 +131,18 @@ CODE, when set, is the stable machine-readable reason a follow-up was refused."
   (last-work nil :type t)
   (followup-lock nil :type t)
   (in-flight 0 :type integer)
-  (in-flight-lock nil :type t))
+  (in-flight-lock nil :type t)
+  (paused-p nil :type boolean))
 
 (declaim (ftype (function (&key (:turn t) (:health t) (:usage t) (:token t)
                                 (:bind string) (:port integer) (:body-limit integer)
-                                (:followups-p boolean))
+                                (:followups-p boolean) (:paused-p boolean))
                           http-service)
                 make-http-service))
 
 (defun make-http-service (&key turn health usage token (bind "127.0.0.1") (port 8787)
-                               (body-limit +http-body-limit+) (followups-p nil))
+                               (body-limit +http-body-limit+) (followups-p nil)
+                               (paused-p nil))
   "Construct an HTTP-SERVICE without binding a port. Trims BIND and TOKEN;
 empty BIND defaults to 127.0.0.1 and empty TOKEN becomes NIL. With FOLLOWUPS-P,
 TURN accepts a second argument, the checkpoint callback, and a third when a
@@ -149,6 +151,7 @@ reply_to supplies prior work."
   (check-type port (integer 0 65535))
   (check-type body-limit (integer 1 *))
   (check-type followups-p boolean)
+  (check-type paused-p boolean)
   (let ((bind (string-trim '(#\Space #\Tab) bind))
         (token (and (stringp token)
                     (string-trim '(#\Space #\Tab #\Newline #\Return) token))))
@@ -158,17 +161,41 @@ reply_to supplies prior work."
                         :port port
                         :body-limit body-limit
                         :followups-p followups-p
+                        :paused-p paused-p
                         :followup-lock (bordeaux-threads:make-lock
                                         "enchiridion http followups")
                         :in-flight-lock (bordeaux-threads:make-lock
                                          "enchiridion http in flight"))))
 
-(declaim (ftype (function (http-service) null) enter-turn))
+(declaim (ftype (function (http-service) boolean) enter-turn))
 
 (defun enter-turn (service)
-  "Count one turn as running. Return NIL."
+  "Count one turn as running and return T, or return NIL when SERVICE is paused.
+The pause test and the count share IN-FLIGHT-LOCK. A separate test would leave a
+window where a request passes it and the pause lands before the turn counted
+itself, so a turn could start after PAUSE had already answered."
   (bordeaux-threads:with-lock-held ((http-service-in-flight-lock service))
-    (incf (http-service-in-flight service)))
+    (unless (http-service-paused-p service)
+      (incf (http-service-in-flight service))
+      t)))
+
+(declaim (ftype (function (http-service boolean) boolean) set-http-paused))
+
+(defun set-http-paused (service paused-p)
+  "Record PAUSED-P under the in-flight lock and return it. Takes the same lock as
+ENTER-TURN, which is what makes the cut and an admission mutually exclusive."
+  (check-type paused-p boolean)
+  (bordeaux-threads:with-lock-held ((http-service-in-flight-lock service))
+    (setf (http-service-paused-p service) paused-p))
+  paused-p)
+
+(declaim (ftype (function (http-service) null) refuse-paused))
+
+(defun refuse-paused (service)
+  "Refuse a turn on a paused SERVICE with a retryable 503, or return NIL."
+  (when (http-service-paused-p service)
+    (http-fail 503 "The agent is paused, so this turn did not run."
+               :code "paused" :retry-after "1"))
   nil)
 
 (declaim (ftype (function (http-service) null) leave-turn))
@@ -637,8 +664,10 @@ requests and marking abandoned bodies on RAW."
                "model" (getf row :model)
                "input" (getf row :input)
                "output" (getf row :output)
-               "cache-read" (getf row :cache-read)
-               "cache-write" (getf row :cache-write)
+               "cache-read" (or (getf row :cache-read) (getf row :cache_read))
+               "cache-write" (or (getf row :cache-write) (getf row :cache_write))
+               "cache-read-reported" (eql 1 (getf row :cache_read_reported))
+               "cache-write-reported" (eql 1 (getf row :cache_write_reported))
                "channel" (getf row :channel)
                "ts" (getf row :ts)))
 
@@ -684,6 +713,11 @@ callback (200 when ready, 503 otherwise)."
                                 "channels" (map 'vector #'channel-object
                                                 (getf report :channels))
                                 "heartbeat" (json-value (getf report :heartbeat))
+                                ;; Absent means not paused; null rather than false so
+                                ;; a reader can tell "no pause" from a malformed row.
+                                "paused" (if (getf report :paused)
+                                             (json-value (getf report :paused))
+                                             +json-null+)
                                 "assertion_deriver" (not (null (getf report :assertion-deriver)))
                                 "persistence" (json-value (getf report :persistence))
                                 "providers" (json-value (getf report :providers))
@@ -740,8 +774,14 @@ callback (200 when ready, 503 otherwise)."
 (defun run-turn (service turn message &optional steer work)
   "Run TURN on MESSAGE while tracked as in-flight; logs and converts signalled
 errors into a failed-turn plist. STEER is the checkpoint callback and WORK is
-prior work a reply_to selected, each only when present."
-  (enter-turn service)
+prior work a reply_to selected, each only when present. A paused service refuses
+the turn with 503 before the callback is called."
+  (unless (enter-turn service)
+    (refuse-paused service)
+    ;; ENTER-TURN only refuses when paused, so REFUSE-PAUSED signals. This is the
+    ;; floor in case a future admission rule refuses for another reason.
+    (http-fail 503 "This webhook did not admit the turn." :code "refused"
+               :retry-after "1"))
   (unwind-protect
        (handler-case
            (cond
@@ -775,6 +815,9 @@ prior work a reply_to selected, each only when present."
   "Run one synchronous turn, registering TURN-KEY for follow-ups when set and
 passing work remembered under REPLY-TO when it is still fresh."
   (let ((turn (http-service-turn service)))
+    ;; Before REGISTER-HTTP-TURN, so a refused turn never mints a capability that
+    ;; a follow-up could then address.
+    (refuse-paused service)
     (when (null turn)
       (http-fail 502 "no agent is attached to this webhook."))
     (let* ((message (enchiridion.channel:normalize
@@ -1015,6 +1058,21 @@ by setting hunchentoot's unexported *FINISH-PROCESSING-SOCKET*."
   (bordeaux-threads:with-lock-held ((http-service-in-flight-lock service))
     (http-service-in-flight service)))
 
+(declaim (ftype (function (t &key (:self-p boolean)) integer)
+                accepting-request-count))
+
+(defun accepting-request-count (acceptor &key (self-p (hunchentoot:within-request-p)))
+  "Return how many requests ACCEPTOR is still serving, not counting the caller's own.
+HUNCHENTOOT:ACCEPTOR-REQUESTS-IN-PROGRESS spans one PROCESS-REQUEST call, and
+PROCESS-REQUEST is where START-OUTPUT writes the response body, so this count
+covers the reply write and not only the model call. SELF-P is true inside a
+request: the drain must not count the request that is reading the answer, or a
+monitor polling /health would always find its own request in flight."
+  (if acceptor
+      (max 0 (- (or (hunchentoot:acceptor-requests-in-progress acceptor) 0)
+                (if self-p 1 0)))
+      0))
+
 (declaim (ftype (function (t real) boolean) stop-acceptor-within))
 
 (defun stop-acceptor-within (acceptor deadline)
@@ -1137,6 +1195,30 @@ avoid duplicate backtraces."
 (defmethod enchiridion.channel:channel-status ((channel http-channel))
   "Return CHANNEL's state."
   (enchiridion.channel:channel-state channel))
+
+(defmethod enchiridion.channel:channel-pause ((channel http-channel))
+  "Refuse new turns and keep the listener up, so /health and /usage still answer.
+The state stays :LIVE because the acceptor is still bound; the admission cut lives
+in the service, which is where a turn asks."
+  (setf (enchiridion.channel:channel-paused-p channel) t)
+  (let ((service (http-channel-service channel)))
+    (when service (set-http-paused service t)))
+  (values "" t))
+
+(defmethod enchiridion.channel:channel-resume ((channel http-channel))
+  "Admit turns again. Idempotent, so a retried resume is harmless."
+  (setf (enchiridion.channel:channel-paused-p channel) nil)
+  (let ((service (http-channel-service channel)))
+    (when service (set-http-paused service nil)))
+  (values "" t))
+
+(defmethod enchiridion.channel:channel-drained-p ((channel http-channel))
+  "Return T when no turn runs and no request is still being answered.
+The request count is what covers the reply write; the turn count covers the model
+call, which ends before the response is built."
+  (let ((service (http-channel-service channel)))
+    (and (or (null service) (zerop (turns-running service)))
+         (zerop (accepting-request-count (http-channel-acceptor channel))))))
 
 ;;;; Entry points.
 

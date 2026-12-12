@@ -48,7 +48,8 @@
    #:script-arguments #:exit-with #:backtrace-string
    #:encode-utf8 #:decode-utf8 #:decode-utf8-lenient #:run-program-capture
    #:temp-directory
-   #:set-file-mode #:file-mode #:symlink-target
+   #:set-file-mode #:file-mode #:file-kind #:file-owner
+   #:open-append-stream #:make-directory #:symlink-target
    #:with-interrupt-handler #:signal-interactive-interrupt
    #:install-shutdown-signals #:shutdown-interrupt-p #:signal-shutdown-interrupt)
   (:documentation "Implementation-specific portability layer; everything above is standard CL."))
@@ -98,6 +99,7 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
    #:completion-model #:completion-stop-reason #:completion-reasoning-text
    #:completion-input-tokens #:completion-output-tokens
    #:completion-cache-read-tokens #:completion-cache-write-tokens
+   #:completion-cache-read-reported-p #:completion-cache-write-reported-p
    #:completion-total-tokens #:copy-completion
    #:take-completion-tool-message
    ;; API handler registry and provider/model records.
@@ -290,6 +292,11 @@ before text reaches models, transcripts, or channels."))
    ;; Integration entry points.
    #:retrieve-for-turn #:retrieve-rows-for-turn #:record-retrieval
    #:record-retrieval-outcome #:maintenance
+   ;; Opt-in exact retrieval capture.
+   #:*retrieval-capture-p* #:*retrieval-capture-entries*
+   #:capture-retrieval-block #:flush-retrieval-captures
+   #:retrieval-capture-database #:retrieval-capture-path
+   #:read-retrieval-capture
    #:build-candidate #:promote-generation #:adopt-generation #:rollback-generation #:requeue-generation #:generation-row
    #:start-candidate #:generation-status #:generation-assertion-count
    #:live-assertion-count #:current-generation #:ensure-generation-state
@@ -324,6 +331,10 @@ before text reaches models, transcripts, or channels."))
    #:enqueue-task #:dequeue-task #:complete-task #:fail-task #:recover-tasks
    #:count-tasks #:list-tasks #:remove-task
    #:task-row #:task-row-id #:task-row-body #:task-row-status #:task-row-ts
+   ;; Proactive DM targets and send log.
+   #:record-proactive-target #:proactive-target
+   #:record-proactive-send #:proactive-unanswered-p
+   #:mark-proactive-answered #:proactive-send-count-since
    ;; SQLite primitives for derived memory modules.
    #:exec #:query-rows #:field #:last-row-id #:scrubbed #:fts-query
    #:with-store-lock #:with-store-transaction #:store-connection)
@@ -363,6 +374,7 @@ before text reaches models, transcripts, or channels."))
    #:register-builtin-tools #:file-index #:file-index-forms #:shell-run
    #:search-run #:block-ops #:memory-run #:meta-run #:presence-run
    #:register-presence-tools #:+status-moods+ #:status-mood
+   #:proactive-run #:register-proactive-tools
    #:web-fetch #:cap-result #:spill-path)
   (:documentation "Built-in tools with result capping and oversized-output spilling."))
 
@@ -393,8 +405,9 @@ before text reaches models, transcripts, or channels."))
   (:use #:cl)
   (:export
    #:channel #:channel-start #:channel-stop #:channel-send #:channel-status
+   #:channel-pause #:channel-resume #:channel-drained-p
    #:define-channel #:channel-name #:channel-live-p #:channel-state
-   #:channel-thread
+   #:channel-paused-p #:channel-thread
    #:msg #:make-msg #:msg-id #:msg-channel #:msg-target #:msg-thread #:msg-author
    #:msg-text #:msg-ts #:msg-ts-known-p #:msg-reply-to #:normalize #:deliver
    #:message-digest #:digest-text #:make-followup-selector
@@ -438,6 +451,7 @@ before text reaches models, transcripts, or channels."))
 (defpackage #:enchiridion.channel.fluxer
   (:use #:cl)
   (:export #:start-fluxer #:stop-fluxer #:fluxer-running-p #:allowed-p
+           #:fluxer-channel #:fluxer-last-dm-target
            #:make-fluxer-channel #:propose-custom-status #:custom-status)
   (:documentation "Fluxer DM channel; allowlist-gated direct messages only."))
 
@@ -462,12 +476,17 @@ before text reaches models, transcripts, or channels."))
    #:supervisor-tick-ok-p #:supervisor-tick-requested-p #:supervisor-tick-running-p
    #:supervisor-last-compacted-turn #:supervisor-last-sleep-turn
    #:supervisor-reload #:find-channel
+   ;; Pause, drain, and resume.
+   #:supervisor-paused-p #:supervisor-paused-at #:supervisor-pause
+   #:supervisor-resume #:supervisor-drained-p #:supervisor-busy-channels
+   #:supervisor-quiesce-row
    ;; File-based control/status IPC under run/.
    #:control-file #:status-file #:read-status #:status-fresh-p #:request-control
    #:+control-wait-seconds+ #:queue-control
    #:status-generation #:status-channels #:status-bootstrap #:status-pid
    #:status-updated #:status-report #:status-handled #:status-report-ok-p
-   #:status-writes #:status-heartbeat)
+   #:status-writes #:status-heartbeat #:status-paused #:status-drained
+   #:status-quiesce)
   (:documentation "Supervisor process owning channels, heartbeats, and run/ control/status files."))
 
 (defpackage #:enchiridion.kernel
@@ -483,6 +502,9 @@ before text reaches models, transcripts, or channels."))
    #:session #:make-session #:session-id #:session-turns #:end-session
    #:heartbeat #:task-queue #:enqueue-task #:dequeue-task #:task-queue-length
    #:sleep-agent #:run-sleep-pass
+   ;; Proactive messaging during sleep passes.
+   #:*proactive-sender* #:quiet-hours-p #:proactive-refusal
+   #:make-proactive-sender
    ;; Adaptation bearing and proposals.
    #:adaptation-path #:adaptation-proposal-path #:adaptation-maturity
    #:adaptation-bearing #:adaptation-begin #:adaptation-finish

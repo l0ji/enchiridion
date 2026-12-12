@@ -887,6 +887,12 @@ process's permissions."
 (deftest a-slow-control-request-keeps-the-supervisor-live ()
   ;; A reload can take minutes, and the status file used to age out while it
   ;; ran, so every shell command reported a running supervisor as dead.
+  ;;
+  ;; UPDATED is whole seconds, so sampling an age against a 1.2 second window
+  ;; compares clock ticks and fails on phase, not on behaviour: a write at
+  ;; X.99 read at X+2.01 computes as two seconds old. What the writer has to do
+  ;; is keep writing, which the distinct values show without depending on when
+  ;; the sample landed.
   (with-scratch-supervisor
       (supervisor
        :reload-function (lambda (supervisor)
@@ -894,11 +900,8 @@ process's permissions."
                           (sleep 2.5)
                           (list :ok-p t :generation 4 :report "slow generation 4")))
     (let* ((run (enchiridion.supervisor:supervisor-run-directory supervisor))
-           ;; The window here is one second wide, so a two and a half second
-           ;; handler is stale without a writer behind it.
            (enchiridion.supervisor::+status-refresh-seconds+ 0.1)
-           (enchiridion.supervisor::+status-fresh-seconds+ 1.2)
-           (stale 0)
+           (updates '())
            (poll nil))
       (enchiridion.supervisor:queue-control "reload" :run run)
       (enchiridion.supervisor:supervisor-write-status supervisor)
@@ -906,11 +909,17 @@ process's permissions."
                   (lambda ()
                     (enchiridion.supervisor:supervisor-poll-control supervisor))))
       (loop while (bordeaux-threads:thread-alive-p poll)
-            do (unless (enchiridion.supervisor:status-fresh-p
-                        (enchiridion.supervisor:read-status run))
-                 (incf stale))
+            do (let ((updated (enchiridion.supervisor:status-updated
+                               (enchiridion.supervisor:read-status run))))
+                 (when (and updated (not (eql updated (first updates))))
+                   (push updated updates)))
                (sleep 0.02))
-      (ok (zerop stale) "the status file never went stale while the reload ran")
+      ;; Three distinct seconds is the floor a live writer cannot miss in a two
+      ;; and a half second sleep, and a writer that stopped cannot reach it. The
+      ;; gap between values is not asserted: a loaded host can stall any thread
+      ;; for a second, and that says nothing about whether the writer is alive.
+      (ok (>= (length (nreverse updates)) 3)
+          "the status file was rewritten while the reload slept")
       (let ((status (enchiridion.supervisor:read-status run)))
         (ok (enchiridion.supervisor:status-report-ok-p status))
         (ok (search "reload done, generation 4"
@@ -1202,3 +1211,334 @@ process's permissions."
       (ng (gethash "running" (enchiridion.supervisor:read-status
                               (enchiridion.supervisor:supervisor-run-directory
                                supervisor)))))))
+
+;;;; Pause, drain, and resume.
+
+;; A channel that can be busy, or refuse the cut, without a socket or a thread.
+;; The base class method would do for the happy path, but the interesting cases
+;; are the ones where a channel keeps working, and those need state.
+
+(defclass counting-channel (enchiridion.channel:channel)
+  ((busy-p :accessor counting-channel-busy-p :initarg :busy-p
+           :initform nil :type boolean)
+   (refuse-pause-p :accessor counting-channel-refuse-pause-p :initarg :refuse-pause-p
+                   :initform nil :type boolean)
+   (resume-refusals :accessor counting-channel-resume-refusals
+                    :initarg :resume-refusals :initform 0 :type integer)
+   (started-paused-p :accessor counting-channel-started-paused-p
+                     :initarg :started-paused-p :initform nil :type boolean)
+   (pause-entered :accessor counting-channel-pause-entered
+                  :initarg :pause-entered :initform nil :type t)
+   (pause-release :accessor counting-channel-pause-release
+                  :initarg :pause-release :initform nil :type t))
+  (:documentation "A channel whose pause can be observed, refused, or long."))
+
+(defmethod enchiridion.channel:channel-start ((channel counting-channel) &key config)
+  (declare (ignore config))
+  (setf (counting-channel-started-paused-p channel)
+        (enchiridion.channel:channel-paused-p channel)
+        (enchiridion.channel:channel-live-p channel) t
+        (enchiridion.channel:channel-state channel) :live)
+  nil)
+
+(defmethod enchiridion.channel:channel-stop ((channel counting-channel))
+  (setf (enchiridion.channel:channel-live-p channel) nil
+        (enchiridion.channel:channel-state channel) :stopped)
+  nil)
+
+(defmethod enchiridion.channel:channel-send ((channel counting-channel) target text
+                                             &key reply-to)
+  (declare (ignore channel target reply-to))
+  text)
+
+(defmethod enchiridion.channel:channel-status ((channel counting-channel))
+  (enchiridion.channel:channel-state channel))
+
+(defmethod enchiridion.channel:channel-pause ((channel counting-channel))
+  ;; A test can hold the cut open, which is the window a pause is easiest to
+  ;; read wrongly: the supervisor flag is set, the channel is not cut yet.
+  (when (counting-channel-pause-entered channel)
+    (bordeaux-threads:signal-semaphore (counting-channel-pause-entered channel)))
+  (when (counting-channel-pause-release channel)
+    (bordeaux-threads:wait-on-semaphore (counting-channel-pause-release channel)))
+  (unless (counting-channel-refuse-pause-p channel)
+    (setf (enchiridion.channel:channel-paused-p channel) t))
+  (values "" (not (counting-channel-refuse-pause-p channel))))
+
+(defmethod enchiridion.channel:channel-resume ((channel counting-channel))
+  (let ((refusals (counting-channel-resume-refusals channel)))
+    (when (plusp refusals)
+      (decf (counting-channel-resume-refusals channel))
+      (return-from enchiridion.channel:channel-resume
+        (values "the channel is still winding down." nil)))
+    (setf (enchiridion.channel:channel-paused-p channel) nil)
+    (values "" t)))
+
+(defmethod enchiridion.channel:channel-drained-p ((channel counting-channel))
+  (not (counting-channel-busy-p channel)))
+
+(defun busy-channel (&key (name "counting") (refuse-pause-p nil) (busy-p nil))
+  "Return a counting channel whose pause is observable."
+  (make-instance 'counting-channel :name name
+                 :refuse-pause-p refuse-pause-p
+                 :busy-p busy-p))
+
+(defun poll-control (supervisor line)
+  "Queue LINE, take it with one poll, and return the answered status table."
+  (enchiridion.supervisor:queue-control
+   line :run (enchiridion.supervisor:supervisor-run-directory supervisor))
+  (enchiridion.supervisor:supervisor-poll-control supervisor)
+  (enchiridion.supervisor:read-status
+   (enchiridion.supervisor:supervisor-run-directory supervisor)))
+
+(deftest a-paused-supervisor-runs-no-ticks ()
+  ;; The pause is the only switch that stops unattended work without also
+  ;; disarming the schedule: turning the heartbeat off would lose the operator's
+  ;; setting, and leaving it on would spend tokens behind the pause.
+  (with-scratch-supervisor
+      (supervisor :tick-function (lambda (supervisor)
+                                   (declare (ignore supervisor))
+                                   (list :ok-p t :report "ticked")))
+    (let ((status (poll-control supervisor "pause")))
+      (ok (enchiridion.supervisor:supervisor-paused-p supervisor))
+      (ok (enchiridion.supervisor:status-paused status))
+      (testing "a request that was waiting is not due while the pause holds"
+        (setf (enchiridion.supervisor:supervisor-tick-requested-p supervisor) t)
+        (ok (null (enchiridion.supervisor:supervisor-heartbeat-due-p supervisor)))
+        (ok (zerop (enchiridion.supervisor:supervisor-ticks supervisor))))
+      (testing "and it is due again after resume"
+        (poll-control supervisor "resume")
+        (ok (enchiridion.supervisor:supervisor-heartbeat-due-p supervisor))))))
+
+(deftest pause-answers-while-a-tick-it-cannot-stop-is-running ()
+  ;; A tick can hold SQLite for a minute. Waiting for it in the control handler
+  ;; would time out the operator's command, and destroying the thread would skip
+  ;; the unwind-protect that clears the running flag.
+  (let ((running (bordeaux-threads:make-semaphore :count 0))
+        (release (bordeaux-threads:make-semaphore :count 0))
+        (ticker nil))
+    (with-scratch-supervisor
+        (supervisor :tick-function (lambda (supervisor)
+                                     (declare (ignore supervisor))
+                                     (bordeaux-threads:signal-semaphore running)
+                                     (bordeaux-threads:wait-on-semaphore release)
+                                     (list :ok-p t :report "ticked")))
+      (setf ticker (bordeaux-threads:make-thread
+                    (lambda () (enchiridion.supervisor:supervisor-tick supervisor))
+                    :name "enchiridion test tick"))
+      (bordeaux-threads:wait-on-semaphore running)
+      (unwind-protect
+           (let* ((started (get-internal-real-time))
+                  (status (poll-control supervisor "pause"))
+                  (waited (/ (- (get-internal-real-time) started)
+                             internal-time-units-per-second)))
+             (testing "the answer does not wait for the tick"
+               (ok (< waited 2.0)))
+             (testing "and says what is still running"
+               (ok (search "tick" (enchiridion.supervisor:status-report status)))
+               (ok (not (enchiridion.supervisor:status-drained status)))
+               (ok (null (enchiridion.supervisor:supervisor-drained-p supervisor))))
+             (testing "the drain ends when the tick does"
+               (bordeaux-threads:signal-semaphore release)
+               (bordeaux-threads:join-thread ticker)
+               (setf ticker nil)
+               (ok (enchiridion.supervisor:supervisor-drained-p supervisor))))
+        (bordeaux-threads:signal-semaphore release)
+        (when ticker (bordeaux-threads:join-thread ticker))))))
+
+(deftest a-channel-that-refuses-the-cut-keeps-the-drain-false ()
+  ;; A channel still admitting work makes "drained" a lie, and a reload issued
+  ;; on that lie swaps the tool registry underneath a live turn.
+  (with-scratch-supervisor
+      (supervisor :channels (list (busy-channel :refuse-pause-p t :busy-p t))
+                  :reload-function (lambda (supervisor)
+                                     (declare (ignore supervisor))
+                                     (list :ok-p t :generation 4 :report "loaded")))
+    (let ((status (poll-control supervisor "pause")))
+      (testing "the refusal is reported, not swallowed"
+        (ok (search "counting refused" (enchiridion.supervisor:status-report status)))
+        (ok (null (enchiridion.supervisor:status-report-ok-p status))))
+      (testing "and the supervisor is not drained"
+        (ok (not (enchiridion.supervisor:status-drained status)))
+        (ok (member "counting" (enchiridion.supervisor:supervisor-busy-channels supervisor)
+                    :test #'string=)))
+      (testing "so a reload is refused with a reason"
+        (let ((reload (poll-control supervisor "reload")))
+          (ok (search "reload refused" (enchiridion.supervisor:status-report reload)))
+          (ok (= 3 (enchiridion.supervisor:status-generation reload))))))))
+
+(deftest a-resume-failure-is-retryable ()
+  ;; A channel that could not lift the cut on the first try must be offered it
+  ;; again; otherwise a channel stays paused with no command left to fix it.
+  (let ((channel (busy-channel)))
+    (with-scratch-supervisor (supervisor :channels (list channel))
+      (poll-control supervisor "pause")
+      (setf (counting-channel-resume-refusals channel) 1)
+      (let ((first (poll-control supervisor "resume")))
+        (ok (search "resume failed" (enchiridion.supervisor:status-report first)))
+        (ok (null (enchiridion.supervisor:status-report-ok-p first)))
+        (testing "and the same command succeeds on the next try"
+          (let ((second (poll-control supervisor "resume")))
+            (ok (enchiridion.supervisor:status-report-ok-p second))
+            (ok (search "resumed" (enchiridion.supervisor:status-report second)))
+            (ok (null (enchiridion.channel:channel-paused-p channel)))))))))
+
+(deftest pause-and-resume-are-idempotent ()
+  (with-scratch-supervisor (supervisor)
+    (let ((first (poll-control supervisor "pause"))
+          (again (poll-control supervisor "pause")))
+      (ok (enchiridion.supervisor:status-report-ok-p first))
+      (ok (enchiridion.supervisor:status-report-ok-p again))
+      (ok (search "already paused" (enchiridion.supervisor:status-report again))))
+    (ok (enchiridion.supervisor:status-report-ok-p (poll-control supervisor "resume")))
+    (let ((again (poll-control supervisor "resume")))
+      (ok (enchiridion.supervisor:status-report-ok-p again))
+      (ok (search "not paused" (enchiridion.supervisor:status-report again))))
+    (testing "and the verbs refuse arguments rather than guess"
+      (ok (null (enchiridion.supervisor:status-report-ok-p
+                 (poll-control supervisor "pause now")))))))
+
+(deftest a-channel-started-during-a-pause-is-cut-before-it-runs ()
+  ;; START-CHANNEL applies the pause before the thread exists, so a replacement
+  ;; or a first start cannot admit one request in the window before the cut.
+  (let ((channel (busy-channel)))
+    (with-scratch-supervisor (supervisor)
+      (poll-control supervisor "pause")
+      (enchiridion.supervisor::start-channel supervisor channel)
+      ;; The thread exists before CHANNEL-START runs, so wait for the live flag
+      ;; the start method sets, which is the same form that records what it saw.
+      (loop repeat 200
+            until (enchiridion.channel:channel-live-p channel)
+            do (sleep 0.01))
+      (ok (counting-channel-started-paused-p channel)
+          "the channel saw the pause before its start method ran"))))
+
+(deftest a-late-resume-cannot-undo-a-stop ()
+  ;; SIGTERM unwinds into SUPERVISOR-STOP while a control request may still be
+  ;; in flight. A resume that landed after the flag cleared would restart a
+  ;; connection during shutdown.
+  (let ((channel (busy-channel)))
+    (with-scratch-supervisor (supervisor :channels (list channel))
+      (poll-control supervisor "pause")
+      (enchiridion.supervisor:supervisor-stop supervisor)
+      (ok (null (enchiridion.supervisor:supervisor-paused-p supervisor)))
+      (let ((status (enchiridion.supervisor:read-status
+                     (enchiridion.supervisor:supervisor-run-directory supervisor))))
+        (ok (not (enchiridion.supervisor:status-paused status))))
+      (testing "a resume after the stop refuses instead of starting anything"
+        (multiple-value-bind (report ok-p)
+            (enchiridion.supervisor:supervisor-resume supervisor)
+          (ok (null ok-p))
+          (ok (search "not running" report))
+          (ok (eq :stopped (enchiridion.channel:channel-state channel))))))))
+
+(deftest the-quiesce-row-names-what-is-busy ()
+  (let ((channel (busy-channel :busy-p t)))
+    (with-scratch-supervisor (supervisor :channels (list channel))
+      (let ((status (poll-control supervisor "pause"))
+            (row nil))
+        (setf row (enchiridion.supervisor:status-quiesce status))
+        (ok (hash-table-p row))
+        (ok (equal "paused" (gethash "state" row)))
+        (ok (plusp (gethash "since" row)))
+        (ok (search "counting" (gethash "report" row)))
+        (ok (member "counting" (coerce (gethash "channels" row) 'list)
+                    :test #'string=))
+        (testing "the drain ends when the channel does"
+          (setf (counting-channel-busy-p channel) nil)
+          (enchiridion.supervisor:supervisor-write-status supervisor)
+          (ok (enchiridion.supervisor:status-drained
+               (enchiridion.supervisor:read-status
+                (enchiridion.supervisor:supervisor-run-directory supervisor)))))))))
+
+(deftest a-pause-stops-a-tick-that-has-not-started ()
+  ;; The tick marks itself running under the same lock the pause takes. Without
+  ;; it, a tick could pass the due check and start behind a pause that had just
+  ;; reported nothing was running.
+  (with-scratch-supervisor
+      (supervisor :tick-function (lambda (supervisor)
+                                   (declare (ignore supervisor))
+                                   (list :ok-p t :report "ticked")))
+    (poll-control supervisor "pause")
+    (setf (enchiridion.supervisor:supervisor-tick-requested-p supervisor) t)
+    (let ((result (enchiridion.supervisor:supervisor-tick supervisor)))
+      (ok (null (getf result :ok-p)) "the tick did not run")
+      (ok (search "paused" (getf result :report)))
+      (ok (zerop (enchiridion.supervisor:supervisor-ticks supervisor)))
+      (ok (null (enchiridion.supervisor:supervisor-tick-running-p supervisor)))
+      (testing "and the request is still waiting, not spent"
+        (ok (enchiridion.supervisor:supervisor-tick-requested-p supervisor))))))
+
+(deftest a-pause-is-not-drained-until-every-channel-is-cut ()
+  ;; A drain read while the fan-out is still walking would see the channels
+  ;; already cut and call the rest idle, and a reload issued on that answer
+  ;; would swap the registry under the channel that has not been cut yet.
+  (let* ((entered (bordeaux-threads:make-semaphore :count 0))
+         (release (bordeaux-threads:make-semaphore :count 0))
+         (channel (make-instance 'counting-channel :name "counting"
+                                 :pause-entered entered
+                                 :pause-release release))
+         (pauser nil)
+         (result nil))
+    (with-scratch-supervisor (supervisor :channels (list channel))
+      (setf pauser (bordeaux-threads:make-thread
+                    (lambda ()
+                      (setf result
+                            (multiple-value-list
+                             (enchiridion.supervisor:supervisor-pause supervisor))))
+                    :name "enchiridion test pause"))
+      (unwind-protect
+           (progn
+             (bordeaux-threads:wait-on-semaphore entered)
+             (testing "the pause is in force but the channel is not cut yet"
+               (ok (enchiridion.supervisor:supervisor-paused-p supervisor))
+               (ok (null (enchiridion.supervisor:supervisor-drained-p supervisor))))
+             (enchiridion.supervisor:supervisor-write-status supervisor)
+             (ok (not (enchiridion.supervisor:status-drained
+                       (enchiridion.supervisor:read-status
+                        (enchiridion.supervisor:supervisor-run-directory supervisor))))
+                 "and the status file agrees")
+             (bordeaux-threads:signal-semaphore release)
+             (bordeaux-threads:join-thread pauser)
+             (setf pauser nil)
+             (testing "the drain is true once every cut is in place"
+               (ok (enchiridion.supervisor:supervisor-drained-p supervisor))
+               (ok (enchiridion.channel:channel-paused-p channel))
+               (ok (null (getf result :ok-p)))))
+        (bordeaux-threads:signal-semaphore release)
+        (when pauser (bordeaux-threads:join-thread pauser))))))
+
+(deftest a-reload-waits-for-a-tick-but-not-for-a-parked-one ()
+  ;; A queued tick can start the moment a reload lets go, so the reload waits for
+  ;; it. While paused it cannot start at all, so the same request is no reason to
+  ;; refuse: otherwise a paused operator could never reload.
+  (with-scratch-supervisor
+      (supervisor :reload-function (lambda (supervisor)
+                                     (declare (ignore supervisor))
+                                     (list :ok-p t :generation 4 :report "loaded")))
+    (setf (enchiridion.supervisor:supervisor-tick-requested-p supervisor) t)
+    (let ((refused (poll-control supervisor "reload")))
+      (ok (search "reload refused" (enchiridion.supervisor:status-report refused)))
+      (ok (= 3 (enchiridion.supervisor:status-generation refused))))
+    (testing "the pause parks the tick, so the next reload goes through"
+      (poll-control supervisor "pause")
+      (let ((status (poll-control supervisor "reload")))
+        (ok (enchiridion.supervisor:status-report-ok-p status))
+        (ok (= 4 (enchiridion.supervisor:status-generation status)))))))
+
+(deftest a-reload-waits-for-a-channel-that-is-still-finishing ()
+  (let ((channel (busy-channel :busy-p t)))
+    (with-scratch-supervisor
+        (supervisor :channels (list channel)
+                    :reload-function (lambda (supervisor)
+                                       (declare (ignore supervisor))
+                                       (list :ok-p t :generation 4 :report "loaded")))
+      (poll-control supervisor "pause")
+      (let ((status (poll-control supervisor "reload")))
+        (ok (search "still finishing" (enchiridion.supervisor:status-report status)))
+        (ok (= 3 (enchiridion.supervisor:status-generation status))))
+      (testing "and the drain lets it through"
+        (setf (counting-channel-busy-p channel) nil)
+        (let ((status (poll-control supervisor "reload")))
+          (ok (enchiridion.supervisor:status-report-ok-p status))
+          (ok (= 4 (enchiridion.supervisor:status-generation status))))))))

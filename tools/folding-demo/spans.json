@@ -1,0 +1,35 @@
+{
+  "spans": [
+    {
+      "id": "s1",
+      "sources": [
+        "r1",
+        "r2"
+      ],
+      "summary": "Deploy key rotated to sk-demo-9f2."
+    },
+    {
+      "id": "s2",
+      "sources": [
+        "r3",
+        "r4"
+      ],
+      "summary": "Stage cluster upgraded; retention unchanged."
+    },
+    {
+      "id": "s3",
+      "sources": [
+        "r5",
+        "r6"
+      ],
+      "summary": "Alert threshold moved to p99-450ms in grafana-eu."
+    },
+    {
+      "id": "s4",
+      "sources": [
+        "r7"
+      ],
+      "summary": "Backup bucket pinned."
+    }
+  ]
+}

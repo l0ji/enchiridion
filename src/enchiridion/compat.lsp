@@ -525,6 +525,80 @@ ENVIRONMENT is a list of \"NAME=VALUE\" strings, or NIL to inherit."
   (declare (ignore path))
   nil)
 
+(declaim (ftype (function (t) (or null keyword)) file-kind))
+
+#+sbcl
+(defun file-kind (path)
+  "Return :FILE, :DIRECTORY, :SYMLINK, or :OTHER for PATH via lstat, or NIL."
+  (let ((info (ignore-errors (sb-posix:lstat (pathname path)))))
+    (when info
+      (case (logand (sb-posix:stat-mode info) #o170000)
+        (#o100000 :file)
+        (#o040000 :directory)
+        (#o120000 :symlink)
+        (t :other)))))
+
+#-sbcl
+(defun file-kind (path)
+  "Return :DIRECTORY or :FILE from the filesystem; symlinks are not detected."
+  (cond ((uiop:directory-exists-p path) :directory)
+        ((probe-file path) :file)
+        (t nil)))
+
+(declaim (ftype (function (t) (or null integer)) file-owner))
+
+#+sbcl
+(defun file-owner (path)
+  "Return the owner uid of PATH via lstat, or NIL."
+  (let ((info (ignore-errors (sb-posix:lstat (pathname path)))))
+    (when info (sb-posix:stat-uid info))))
+
+#-sbcl
+(defun file-owner (path)
+  "Return NIL: no owner reader is available in this implementation."
+  (declare (ignore path))
+  nil)
+
+(declaim (ftype (function (t &key (:mode (or null integer)) (:nofollow boolean))
+                           stream)
+                open-append-stream))
+
+#+sbcl
+(defun open-append-stream (path &key mode (nofollow t))
+  "Open PATH for character output in append mode and return the stream.
+MODE non-NIL creates PATH with those permission bits and fails when it already
+exists; MODE NIL requires PATH to exist. NOFOLLOW refuses a final symlink."
+  (let ((flags (logior sb-posix:o-wronly sb-posix:o-append
+                       (if mode sb-posix:o-creat 0)
+                       (if mode sb-posix:o-excl 0)
+                       (if nofollow sb-posix:o-nofollow 0))))
+    (sb-sys:make-fd-stream (sb-posix:open (pathname path) flags (or mode 0))
+                           :output t :external-format :utf-8
+                           :buffering :full)))
+
+#-sbcl
+(defun open-append-stream (path &key mode (nofollow t))
+  "Open PATH for character output in append mode; MODE is not enforced."
+  (declare (ignore nofollow))
+  (open path :direction :output :if-exists :append
+             :if-does-not-exist (if mode :create :error)
+             :external-format :utf-8))
+
+(declaim (ftype (function (t &key (:mode integer)) t) make-directory))
+
+#+sbcl
+(defun make-directory (path &key (mode #o700))
+  "Create PATH as a directory with MODE, reduced by the process umask. Return T."
+  (sb-posix:mkdir (pathname path) mode)
+  t)
+
+#-sbcl
+(defun make-directory (path &key (mode #o700))
+  "Create PATH as a directory; MODE is not enforced on this implementation."
+  (declare (ignore mode))
+  (ensure-directories-exist (uiop:ensure-directory-pathname path))
+  t)
+
 (declaim (ftype (function (t) (or null string)) symlink-target))
 
 #+sbcl

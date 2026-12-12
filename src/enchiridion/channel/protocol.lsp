@@ -161,6 +161,8 @@ marked with an ellipsis when it was cut."
            :documentation "True while the channel is accepting traffic.")
    (state :accessor channel-state :initarg :state :initform :stopped :type keyword
           :documentation "Where the channel is: :stopped, :starting, :live, :unavailable, or :failed.")
+   (paused-p :accessor channel-paused-p :initarg :paused-p :initform nil :type boolean
+             :documentation "True while the supervisor's pause is in force; STATE is left alone, so a paused channel can still report the transport it holds.")
    (start-error :accessor channel-start-error :initform nil :type (or null string)
                 :documentation "Scrubbed condition text from the last failed start, or NIL.")
    (thread :accessor channel-thread :initarg :thread :initform nil :type t
@@ -196,6 +198,18 @@ NAME's package), accepting the four base CHANNEL slots."
 (defgeneric channel-status (channel)
   (:documentation "Return CHANNEL's current state keyword."))
 
+(defgeneric channel-pause (channel)
+  (:documentation "Stop CHANNEL admitting new work and return (values report ok-p).
+Work already in flight keeps running; nothing is torn down. A channel with no cut of
+its own accepts the pause, keeps serving, and reports nothing."))
+
+(defgeneric channel-resume (channel)
+  (:documentation "Let CHANNEL admit work again and return (values report ok-p)."))
+
+(defgeneric channel-drained-p (channel)
+  (:documentation "Return T when CHANNEL has no admitted work left to finish.
+Must not block: the supervisor calls it while writing the status file."))
+
 (declaim (ftype (function (channel symbol) null) unimplemented-channel-operation))
 
 (defun unimplemented-channel-operation (channel operation)
@@ -221,6 +235,24 @@ NAME's package), accepting the four base CHANNEL slots."
 (defmethod channel-status ((channel channel))
   "Refuse to report the state of a channel that has no CHANNEL-STATUS method."
   (unimplemented-channel-operation channel 'channel-status))
+
+(defmethod channel-pause ((channel channel))
+  "Accept the pause without cutting anything, and report nothing.
+A channel that can refuse new work implements this; one that cannot would have to
+invent a cut, and a channel that keeps serving silently is worse than one that says
+so in its own method."
+  (setf (channel-paused-p channel) t)
+  (values "" t))
+
+(defmethod channel-resume ((channel channel))
+  "Clear the shared pause flag and report nothing."
+  (setf (channel-paused-p channel) nil)
+  (values "" t))
+
+(defmethod channel-drained-p ((channel channel))
+  "Return T: a channel with no bookkeeping admits nothing to wait for."
+  (declare (ignore channel))
+  t)
 
 ;;;; Sending a reply.
 

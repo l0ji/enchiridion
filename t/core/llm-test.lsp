@@ -226,6 +226,94 @@ previous values are always put back."
     (ok (string= "hi" (enchiridion.llm:completion-text completion)))
     (ok (= 0 (enchiridion.llm:completion-input-tokens completion)))))
 
+;;;; Whether a cache counter was reported at all.
+;;;;
+;;;; Zero is the honest count when nothing arrives, but it cannot say whether
+;;;; the provider measured a miss or never measured. The reported flags answer
+;;;; that without changing any of the numeric accessors spend math reads.
+
+(deftest an-omitted-cache-counter-is-not-a-zero-report ()
+  ;; A provider that never sends the field is not saying the cache missed.
+  (let ((completion (enchiridion.llm:parse-completion
+                     (enchiridion.llm:parse-json *text-reply*))))
+    (ok (= 0 (enchiridion.llm:completion-cache-read-tokens completion)))
+    (ok (not (enchiridion.llm:completion-cache-read-reported-p completion)))
+    (ok (not (enchiridion.llm:completion-cache-write-reported-p completion))))
+  (testing "an empty details object reports nothing"
+    (let ((completion (enchiridion.llm:parse-completion
+                       (enchiridion.llm:parse-json
+                        "{\"model\":\"m\",\"choices\":[{\"index\":0,\
+\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\
+\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3,\
+\"prompt_tokens_details\":{}}}"))))
+      (ok (= 0 (enchiridion.llm:completion-cache-read-tokens completion)))
+      (ok (not (enchiridion.llm:completion-cache-read-reported-p completion)))))
+  (testing "a null details field reports nothing either"
+    (let ((completion (enchiridion.llm:parse-completion
+                       (enchiridion.llm:parse-json
+                        "{\"model\":\"m\",\"choices\":[{\"index\":0,\
+\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\
+\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3,\
+\"prompt_tokens_details\":null}}"))))
+      (ok (not (enchiridion.llm:completion-cache-read-reported-p completion))))))
+
+(deftest an-explicit-zero-cache-counter-is-a-zero-report ()
+  (let ((completion (enchiridion.llm:parse-completion
+                     (enchiridion.llm:parse-json
+                      "{\"model\":\"m\",\"choices\":[{\"index\":0,\
+\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\
+\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3,\
+\"prompt_tokens_details\":{\"cached_tokens\":0}}}"))))
+    (ok (= 0 (enchiridion.llm:completion-cache-read-tokens completion)))
+    (ok (enchiridion.llm:completion-cache-read-reported-p completion))
+    (testing "a counter this reply omits is still unknown"
+      (ok (not (enchiridion.llm:completion-cache-write-reported-p completion))))
+    (testing "and a copy keeps both the count and the report"
+      (let ((copied (enchiridion.llm:copy-completion completion)))
+        (ok (enchiridion.llm:completion-cache-read-reported-p copied))
+        (ok (not (enchiridion.llm:completion-cache-write-reported-p copied)))))))
+
+(deftest a-flat-cache-field-reports-like-a-nested-one ()
+  (let ((deepseek (enchiridion.llm:make-dialect-for :deepseek)))
+    (testing "a flat field with an explicit zero is a report"
+      (let ((completion (enchiridion.llm:parse-completion
+                         (enchiridion.llm:parse-json
+                          "{\"model\":\"m\",\"choices\":[{\"index\":0,\
+\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\
+\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":1,\
+\"prompt_cache_hit_tokens\":0}}")
+                         :dialect deepseek)))
+        (ok (= 0 (enchiridion.llm:completion-cache-read-tokens completion)))
+        (ok (enchiridion.llm:completion-cache-read-reported-p completion))))
+    (testing "and a reply without the flat field reports nothing"
+      (let ((completion (enchiridion.llm:parse-completion
+                         (enchiridion.llm:parse-json *text-reply*)
+                         :dialect deepseek)))
+        (ok (not (enchiridion.llm:completion-cache-read-reported-p completion)))))))
+
+(deftest the-transport-keeps-an-omitted-cache-counter-unknown ()
+  (flet ((complete-with (reply)
+           (let ((enchiridion.llm::*http-post-function*
+                   (lambda (request)
+                     (declare (ignore request))
+                     reply)))
+             (enchiridion.llm:complete
+              (enchiridion.llm:openai-backend :api-key "k" :model "m")
+              (list (enchiridion.llm:user-message "hi"))))))
+    (testing "a provider that sends no cache fields reports none"
+      (let ((completion (complete-with *text-reply*)))
+        (ok (= 0 (enchiridion.llm:completion-cache-read-tokens completion)))
+        (ok (not (enchiridion.llm:completion-cache-read-reported-p completion)))))
+    (testing "and one that sends zero reports zero"
+      (let ((completion
+              (complete-with
+               "{\"model\":\"m\",\"choices\":[{\"index\":0,\
+\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\
+\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3,\
+\"prompt_tokens_details\":{\"cached_tokens\":0}}}")))
+        (ok (= 0 (enchiridion.llm:completion-cache-read-tokens completion)))
+        (ok (enchiridion.llm:completion-cache-read-reported-p completion))))))
+
 ;;;; The backend.
 
 (deftest an-openai-backend-satisfies-every-operation-the-kernel-calls ()

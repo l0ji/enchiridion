@@ -85,3 +85,13 @@ identity issues), returning DEFAULT if absent or not a hash table."
 (defun json-count (value)
   "Return VALUE if it is a non-negative integer, otherwise 0."
   (if (and (integerp value) (not (minusp value))) value 0))
+
+(declaim (ftype (function (t) (values (integer 0 *) boolean)) json-token-count))
+
+(defun json-token-count (value)
+  "Return VALUE as a token count and whether the reply reported it.
+An explicit 0 reports a count; an absent field, null, or a value that is not
+a non-negative integer reports nothing."
+  (if (and (integerp value) (not (minusp value)))
+      (values value t)
+      (values 0 nil)))

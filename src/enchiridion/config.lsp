@@ -141,6 +141,7 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:http (:enabled nil) (:bind "127.0.0.1") (:port 8787) (:token nil)
            (:token-env "ENCHIRIDION_HTTP_TOKEN") (:max-body-bytes 65536))
     (:fluxer (:enabled nil) (:allowed-users nil) (:token-env "FLUXER_BOT_TOKEN")
+             (:room-probe nil) (:room-gate nil) (:room-debounce-seconds nil)
              (:typing-wait-seconds 8)
              (:custom-status t) (:custom-status-user nil)
              (:custom-status-ttl-seconds 300)
@@ -166,6 +167,8 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     ;; Episodic log and pull retrieval are on; push/promotion are off by default.
     (:enabled t)
     (:retrieve t)
+     (:capture nil)
+     (:capture-entries 200)
     (:push nil)
     (:record-sleep t)
     (:pack-chars 4450)
@@ -220,6 +223,12 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     :sleep
     (:enabled t)
     (:interval-seconds 900)
+    (:proactive nil)
+    (:proactive-channel "fluxer")
+    (:proactive-target nil)
+    (:quiet-hours (23 8))
+    (:utc-offset nil)
+    (:max-proactive-per-day nil)
 
     :logging
     (:level nil)))

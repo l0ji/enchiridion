@@ -144,6 +144,24 @@
   "Return the heartbeat status hash table from STATUS, or NIL."
   (and (hash-table-p status) (gethash "heartbeat" status)))
 
+(declaim (ftype (function (t) t) status-paused))
+
+(defun status-paused (status)
+  "Return T when STATUS says the supervisor holds a pause."
+  (and (hash-table-p status) (gethash "paused" status)))
+
+(declaim (ftype (function (t) t) status-drained))
+
+(defun status-drained (status)
+  "Return T when STATUS says nothing the pause cut is still in flight."
+  (and (hash-table-p status) (gethash "drained" status)))
+
+(declaim (ftype (function (t) t) status-quiesce))
+
+(defun status-quiesce (status)
+  "Return the quiesce detail row from STATUS, or NIL."
+  (and (hash-table-p status) (gethash "quiesce" status)))
+
 (declaim (ftype (function (t &key (:seconds integer)) boolean) status-fresh-p))
 
 (defun status-fresh-p (status &key (seconds +status-fresh-seconds+))
@@ -329,6 +347,16 @@ Timed-out requests remain queued and are not cancelled."
   (disabled-channels '() :type list)
   (channel-factory nil :type (or null function))
   (running-p nil :type boolean)
+  (paused-p nil :type boolean)
+  (paused-at 0 :type integer)
+  (pause-report "" :type string)
+  (pause-failures '() :type list)
+  ;; ADMISSION-LOCK orders the pause against the two things that admit work: a
+  ;; channel's cut and the heartbeat's tick. ADMISSION-CHANGING-P is true while a
+  ;; pause or resume is still walking the channels, so a drain read in that window
+  ;; cannot claim the cuts are complete.
+  (admission-lock (bordeaux-threads:make-lock "enchiridion admission") :type t)
+  (admission-changing-p nil :type boolean)
   (heartbeat-p nil :type boolean)
   (heartbeat-interval 900 :type integer)
   (heartbeat-thread nil :type t)
@@ -494,6 +522,11 @@ Non-positive or non-integer HEARTBEAT-INTERVAL falls back to 900 seconds."
           (enchiridion.llm.secrets:scrub (supervisor-report supervisor)))
     (setf (gethash "report-ok" table) (supervisor-report-ok-p supervisor))
     (setf (gethash "handled" table) (supervisor-handled supervisor))
+    ;; The two booleans are what the CLI and the health route read; QUIESCE is
+    ;; the detail a person reads when the drain is longer than they expected.
+    (setf (gethash "paused" table) (supervisor-paused-p supervisor))
+    (setf (gethash "drained" table) (supervisor-drained-p supervisor))
+    (setf (gethash "quiesce" table) (supervisor-quiesce-row supervisor))
     (setf (gethash "heartbeat" table)
           (let ((beat (make-hash-table :test #'equal)))
             ;; Enabled only when both requested and a tick hook is attached.
@@ -562,7 +595,13 @@ Non-positive or non-integer HEARTBEAT-INTERVAL falls back to 900 seconds."
 (declaim (ftype (function (supervisor t) t) start-channel))
 
 (defun start-channel (supervisor channel)
-  "Run CHANNEL on its own thread and return it."
+  "Run CHANNEL on its own thread and return it.
+The pause is applied before the thread exists, so a channel started while the
+supervisor is paused cannot admit one request in the interval before the cut."
+  (when (supervisor-paused-p supervisor)
+    ;; A channel whose pause signals is started anyway; the operator sees it in the
+    ;; quiesce row as a channel that is still busy.
+    (ignore-errors (enchiridion.channel:channel-pause channel)))
   (setf (enchiridion.channel:channel-state channel) :starting
         (enchiridion.channel::channel-start-error channel) nil)
   (setf (enchiridion.channel:channel-thread channel)
@@ -640,7 +679,13 @@ Initializes LAST-TICK to now so the first scheduled tick waits one interval."
 (defun supervisor-stop (supervisor)
   "Stop heartbeat and channels within +SHUTDOWN-BUDGET-SECONDS+, write final status, and return SUPERVISOR."
   (enchiridion.log:log-info :supervisor "stopping")
-  (setf (supervisor-running-p supervisor) nil)
+  ;; Clearing the pause first means a channel whose start loop is waiting it out
+  ;; sees the stop, and a control request in flight cannot resume into shutdown.
+  (setf (supervisor-running-p supervisor) nil
+        (supervisor-paused-p supervisor) nil
+        (supervisor-paused-at supervisor) 0
+        (supervisor-pause-failures supervisor) nil
+        (supervisor-admission-changing-p supervisor) nil)
   (let ((deadline (+ (get-internal-real-time)
                      (* +shutdown-budget-seconds+ internal-time-units-per-second))))
     (let ((beat (supervisor-heartbeat-thread supervisor)))
@@ -690,20 +735,39 @@ Initializes LAST-TICK to now so the first scheduled tick waits one interval."
 (declaim (ftype (function (supervisor) boolean) supervisor-heartbeat-due-p))
 
 (defun supervisor-heartbeat-due-p (supervisor)
-  "Return T when a tick is explicitly requested or HEARTBEAT-INTERVAL has elapsed since LAST-TICK."
-  (or (supervisor-tick-requested-p supervisor)
-      (and (supervisor-heartbeat-p supervisor)
-           (>= (- (get-universal-time) (supervisor-last-tick supervisor))
-               (supervisor-heartbeat-interval supervisor)))))
+  "Return T when a tick is explicitly requested or HEARTBEAT-INTERVAL has elapsed since LAST-TICK.
+A paused supervisor is never due: nothing unattended may start until RESUME, and a
+request left over from before the pause waits in TICK-REQUESTED-P until then."
+  (and (not (supervisor-paused-p supervisor))
+       (or (supervisor-tick-requested-p supervisor)
+           (and (supervisor-heartbeat-p supervisor)
+                (>= (- (get-universal-time) (supervisor-last-tick supervisor))
+                    (supervisor-heartbeat-interval supervisor))))))
 
 (declaim (ftype (function (supervisor) t) supervisor-tick))
 
+(declaim (ftype (function (supervisor) boolean) admit-tick))
+
+(defun admit-tick (supervisor)
+  "Mark a tick as running and return T, or return NIL when a pause holds the supervisor.
+The pause flag is read and the running flag written under ADMISSION-LOCK, which
+SUPERVISOR-PAUSE also takes. Without it a tick could pass the due check, a pause
+could report that nothing was running, and the tick would then start behind it."
+  (bordeaux-threads:with-lock-held ((supervisor-admission-lock supervisor))
+    (unless (or (supervisor-paused-p supervisor)
+                (supervisor-admission-changing-p supervisor))
+      (setf (supervisor-tick-requested-p supervisor) nil
+            (supervisor-tick-running-p supervisor) t
+            (supervisor-tick-started supervisor) (get-universal-time))
+      t)))
+
 (defun supervisor-tick (supervisor)
-  "Run one tick via the hook, record status, and return its result plist. Never signals."
+  "Run one tick via the hook, record status, and return its result plist. Never signals.
+A paused supervisor runs nothing: the request stays queued for the resume."
+  (unless (admit-tick supervisor)
+    (return-from supervisor-tick
+      (list :ok-p nil :report "the agent is paused, so no tick ran")))
   (let ((started (get-internal-real-time)))
-    (setf (supervisor-tick-requested-p supervisor) nil
-          (supervisor-tick-running-p supervisor) t
-          (supervisor-tick-started supervisor) (get-universal-time))
     (unwind-protect
          (let* ((hook (supervisor-tick-function supervisor))
                 (result (if hook
@@ -739,6 +803,188 @@ Initializes LAST-TICK to now so the first scheduled tick waits one interval."
              (supervisor-tick supervisor))
            (sleep interval))
   supervisor)
+
+;;;; Quiesce.
+;;;;
+;;;; Pause cuts admission and resume restores it. Drain is not a step: it is the
+;;;; predicate SUPERVISOR-DRAINED-P, evaluated whenever someone asks, so no thread
+;;;; waits and nothing has to be joined. The channels keep whatever they already
+;;;; admitted, which is why a pause answers at once and the operator watches the
+;;;; status file for the drain to end.
+
+(declaim (ftype (function (supervisor) list) supervisor-busy-channels))
+
+(defun supervisor-busy-channels (supervisor)
+  "Return the names of channels that can still admit or finish work.
+A channel that refused the pause belongs here: it kept admitting work, so a drain
+over it would be a lie. A channel whose predicate signals counts as busy too; the
+drain gate is no place to read an unreadable answer as nothing left to wait for."
+  (let ((refused (supervisor-pause-failures supervisor)))
+    (append refused
+            (loop for channel in (supervisor-channels supervisor)
+                  for name = (enchiridion.channel:channel-name channel)
+                  unless (or (member name refused :test #'string=)
+                             (handler-case (enchiridion.channel:channel-drained-p channel)
+                               (error () nil)))
+                    collect name))))
+
+(declaim (ftype (function (supervisor) boolean) supervisor-drained-p))
+
+(defun supervisor-drained-p (supervisor)
+  "Return T when no channel has work left and no tick is running.
+A tick holds the agent lock and may spend minutes in SQLite or a model call, so a
+pause that reported drained during one would let an operator reload underneath it.
+A pause still walking the channels is not drained either: the channels it has not
+reached yet are still admitting work."
+  (and (not (supervisor-admission-changing-p supervisor))
+       (not (supervisor-tick-running-p supervisor))
+       (null (supervisor-busy-channels supervisor))))
+
+(declaim (ftype (function (supervisor) hash-table) supervisor-quiesce-row))
+
+(defun supervisor-quiesce-row (supervisor)
+  "Return the status table's quiesce row: the pause, its age, and what is busy."
+  (let ((row (make-hash-table :test #'equal))
+        (busy (supervisor-busy-channels supervisor)))
+    (setf (gethash "state" row) (if (supervisor-paused-p supervisor) "paused" "none"))
+    (setf (gethash "since" row) (supervisor-paused-at supervisor))
+    (setf (gethash "report" row)
+          (enchiridion.llm.secrets:scrub (supervisor-pause-report supervisor)))
+    ;; A vector so an empty list encodes as JSON [] rather than false.
+    (setf (gethash "channels" row) (coerce busy 'vector))
+    row))
+
+(declaim (ftype (function (t function) (values t boolean)) apply-to-channel))
+
+(defun apply-to-channel (channel action)
+  "Offer ACTION (CHANNEL-PAUSE or CHANNEL-RESUME) to CHANNEL; return (values report ok-p).
+A channel that signals reports its condition instead, so one broken channel cannot
+stop the pause the operator asked for."
+  (handler-case (funcall action channel)
+    (error (condition)
+      (values (enchiridion.llm.secrets:scrub (princ-to-string condition)) nil))))
+
+(declaim (ftype (function (supervisor function) (values list list)) offer-pause))
+
+(defun offer-pause (supervisor action)
+  "Offer ACTION to every channel; return (values failure-lines refused-names)."
+  (let ((failures '()) (names '()))
+    (dolist (channel (supervisor-channels supervisor))
+      (let ((name (enchiridion.channel:channel-name channel)))
+        (multiple-value-bind (report ok-p) (apply-to-channel channel action)
+          (unless ok-p
+            (push name names)
+            (push (format nil "~A refused: ~A" name
+                          (if (and (stringp report) (plusp (length report)))
+                              report
+                              "no reason given"))
+                  failures)))))
+    (values (nreverse failures) (nreverse names))))
+
+(declaim (ftype (function (supervisor function) list) finish-admission-transition))
+
+(defun finish-admission-transition (supervisor action)
+  "Publish any channel failures before clearing the admission transition."
+  (unwind-protect
+       (multiple-value-bind (failures refused) (offer-pause supervisor action)
+         (setf (supervisor-pause-failures supervisor) refused)
+         failures)
+    (bordeaux-threads:with-lock-held ((supervisor-admission-lock supervisor))
+      (setf (supervisor-admission-changing-p supervisor) nil))))
+
+(declaim (ftype (function (supervisor) (values string boolean)) supervisor-pause))
+
+(defun supervisor-pause (supervisor)
+  "Cut admission on every channel and stop scheduling ticks.
+Returns (values report ok-p). Channels keep the work they already admitted, so the
+answer says what is still draining and the status file ends the wait. A channel that
+refuses the cut is remembered in PAUSE-FAILURES, which keeps the drain false until a
+later RESUME succeeds, because that channel can still admit work."
+  (cond
+    ((not (supervisor-running-p supervisor))
+     (values "the supervisor is not running." nil))
+    ((supervisor-paused-p supervisor)
+     (values "already paused." t))
+    (t
+     (bordeaux-threads:with-lock-held ((supervisor-admission-lock supervisor))
+       ;; The transitional flag is written first, so a reader that sees the pause
+       ;; also sees that the cuts are still being applied.
+       (setf (supervisor-admission-changing-p supervisor) t
+             (supervisor-paused-p supervisor) t
+             (supervisor-paused-at supervisor) (get-universal-time)))
+     (let ((failures (finish-admission-transition supervisor #'enchiridion.channel:channel-pause)))
+       (let* ((busy (supervisor-busy-channels supervisor))
+              (tick (supervisor-tick-running-p supervisor))
+              (report (cond
+                        (failures (format nil "paused, but ~{~A~^; ~}" failures))
+                        ((and busy tick)
+                         (format nil "paused; ~{~A~^, ~} and a tick are still running."
+                                 busy))
+                        (busy (format nil "paused; still draining ~{~A~^, ~}." busy))
+                        (tick "paused; a tick is still running.")
+                        (t "paused; nothing was running."))))
+         (setf (supervisor-pause-report supervisor) report)
+         (values report (null failures)))))))
+
+(declaim (ftype (function (supervisor) (values string boolean)) supervisor-resume))
+
+(defun supervisor-resume (supervisor)
+  "Let every channel admit work again. Returns (values report ok-p).
+The call is idempotent and retryable: it offers CHANNEL-RESUME to every channel each
+time, so a channel that failed to resume is resumed by the next attempt instead of
+staying cut with nothing left to call."
+  (cond
+    ((not (supervisor-running-p supervisor))
+     (values "the supervisor is not running." nil))
+    (t
+     (let* ((was-paused (supervisor-paused-p supervisor))
+            ;; A failed resume clears the flag but leaves a channel cut, so the
+            ;; next attempt must still be able to say it lifted something.
+            (was-cut (or was-paused
+                         (supervisor-pause-failures supervisor)
+                         (not (null (some (lambda (channel)
+                                            (enchiridion.channel:channel-paused-p channel))
+                                          (supervisor-channels supervisor)))))))
+       (bordeaux-threads:with-lock-held ((supervisor-admission-lock supervisor))
+         (setf (supervisor-admission-changing-p supervisor) t
+               (supervisor-paused-p supervisor) nil
+               (supervisor-paused-at supervisor) 0))
+       (let ((failures (finish-admission-transition supervisor #'enchiridion.channel:channel-resume)))
+         (setf (supervisor-pause-report supervisor)
+               (if failures (format nil "resume failed: ~{~A~^; ~}" failures) ""))
+         (cond
+           (failures (values (format nil "resume failed: ~{~A~^; ~}" failures) nil))
+           (was-cut
+            (values (format nil "resumed.~@[ A queued tick will run now.~]"
+                            ;; Only promise the tick when a hook can still take it.
+                            (and (supervisor-tick-requested-p supervisor)
+                                 (supervisor-tick-function supervisor)
+                                 t))
+                    t))
+           (t (values "not paused." t))))))))
+
+(declaim (ftype (function (supervisor) (or null string)) reload-refusal))
+
+(defun reload-refusal (supervisor)
+  "Return why a reload must not start now, or NIL.
+A running tick holds the agent lock and may call a broker tool while the generation
+swaps. A queued tick is the same race one step earlier, but only while it can start:
+a paused supervisor keeps its queued tick parked, so it may reload with one waiting.
+A paused supervisor that has not drained still has turns holding the old registry,
+and so does one whose channels refused the cut."
+  (cond
+    ((supervisor-tick-running-p supervisor)
+     "a background tick is running; retry when it finishes.")
+    ((and (supervisor-tick-requested-p supervisor)
+          (not (supervisor-paused-p supervisor)))
+     "a background tick is queued; retry when it finishes.")
+    ((and (supervisor-paused-p supervisor)
+          (not (supervisor-drained-p supervisor)))
+     (let ((busy (supervisor-busy-channels supervisor)))
+       (if busy
+           (format nil "~{~A~^, ~} still finishing." busy)
+           "the running tick is still finishing.")))
+    (t nil)))
 
 ;;;; The control file.
 
@@ -950,6 +1196,8 @@ is not blocked; results appear in the status file."
        (values "heartbeat off." t))
       ((string= action "run")
        (cond
+         ((supervisor-paused-p supervisor)
+          (values "the agent is paused, so no tick will run; resume first." nil))
          ((null (supervisor-tick-function supervisor))
           (values "no sleep agent is attached to this process." nil))
          (t
@@ -999,13 +1247,24 @@ is not blocked; results appear in the status file."
          (verb (string-downcase (or (first parts) ""))))
     (cond
       ((string= verb "reload")
-       (let ((result (supervisor-reload supervisor)))
-         (if (getf result :ok-p)
-             (values (format nil "reload done, generation ~D."
-                             (getf result :generation))
-                     t)
-             (values (format nil "reload refused: ~A" (getf result :report))
-                     nil))))
+       (let ((refusal (reload-refusal supervisor)))
+         (if refusal
+             (values (format nil "reload refused: ~A" refusal) nil)
+             (let ((result (supervisor-reload supervisor)))
+               (if (getf result :ok-p)
+                   (values (format nil "reload done, generation ~D."
+                                   (getf result :generation))
+                           t)
+                   (values (format nil "reload refused: ~A" (getf result :report))
+                           nil))))))
+      ((string= verb "pause")
+       (if (rest parts)
+           (values "pause takes no arguments." nil)
+           (supervisor-pause supervisor)))
+      ((string= verb "resume")
+       (if (rest parts)
+           (values "resume takes no arguments." nil)
+           (supervisor-resume supervisor)))
       ((string= verb "channels")
        (handle-channels supervisor (rest parts)))
       ((string= verb "heartbeat")

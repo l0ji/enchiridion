@@ -1450,6 +1450,157 @@ message: the frame tests do that once, at the edge.")
       (enchiridion.channel.fluxer::stop-reaction-worker channel))
     (ok (null (enchiridion.channel.fluxer::fluxer-channel-reaction-worker channel)))))
 
+(deftest the-room-probe-confirms-delivery-without-queuing-a-turn
+  (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel
+                  :config '(:room-probe ("g-1" "c-1"))))
+        (disabled (enchiridion.channel.fluxer:make-fluxer-channel)))
+    (setf (enchiridion.channel.fluxer::fluxer-channel-self-id channel) "u-self"
+          (enchiridion.channel.fluxer::fluxer-channel-self-id disabled) "u-self")
+    (labels ((offer (receiver guild target author &optional bot)
+               (enchiridion.channel.fluxer::offer-message
+                receiver (list :guild_id guild :channel_id target :id "m-1"
+                               :author (list :id author :bot bot) :content "room text"))))
+      (offer disabled "g-1" "c-1" "u-1")
+      (offer channel "g-2" "c-1" "u-1")
+      (offer channel "g-1" "c-2" "u-1")
+      (offer channel "g-1" "c-1" "u-bot" t)
+      (offer channel "g-1" "c-1" "u-self")
+      (ng (enchiridion.channel.fluxer::fluxer-channel-room-probe-seen-p disabled))
+      (ng (enchiridion.channel.fluxer::fluxer-channel-room-probe-seen-p channel))
+      (offer channel "g-1" "c-1" "u-1")
+      (ok (enchiridion.channel.fluxer::fluxer-channel-room-probe-seen-p channel))
+      (ok (null (enchiridion.channel.fluxer::claim-inkbound channel)))
+      (ok (zerop (hash-table-count
+                  (enchiridion.channel.fluxer::fluxer-channel-reaction-pending channel)))))))
+
+(deftest the-room-gate-wakes-only-on-an-authorized-platform-mention
+  (let* ((calls nil)
+         (channel (enchiridion.channel.fluxer:make-fluxer-channel
+                   :config '(:room-gate ("g-1" "c-1") :allowed-users ("u-1"))
+                   :room-turn (lambda (messages) (push messages calls) "@everyone hi")))
+         (request nil))
+    (setf (enchiridion.channel.fluxer::fluxer-channel-self-id channel) "u-self"
+          (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
+    (labels ((offer (id text now &key (author "u-1") (room "c-1") mention)
+               (enchiridion.channel.fluxer::offer-room-message
+                channel (list :guild_id "g-1" :channel_id room :id id
+                              :author (list :id author) :content text
+                              :mentions (and mention (list (list :id "u-self"))))
+                :now now))
+             (claim () (enchiridion.channel.fluxer::claim-inkbound channel)))
+      (offer "m-1" "literal <@u-self>" 1)
+      (offer "m-1" "duplicate" 2 :mention t)
+      (offer "m-2" "another room" 3 :room "c-2" :mention t)
+      (offer "m-3" "not allowlisted" 4 :author "u-2" :mention t)
+      (ok (null (claim)))
+      (ok (null calls))
+      (offer "m-4" "real mention" 5 :mention t)
+      (let ((batch (claim))
+            (enchiridion.llm::*http-request-function*
+              (lambda (url &rest options)
+                (setf request (cons url (getf options :content)))
+                "{\"id\":\"reply-1\"}")))
+        (ok (enchiridion.channel.fluxer::room-batch-p batch))
+        (enchiridion.channel.fluxer::handle-room-batch channel batch))
+      (ok (equal '(("literal <@u-self>" "real mention")) calls))
+      (ok (search "/channels/c-1/messages" (car request)))
+      (let* ((json (com.inuoe.jzon:parse (cdr request)))
+             (mentions (gethash "allowed_mentions" json)))
+        (ok (equalp #() (gethash "parse" mentions)))
+        (ok (equal "m-4" (gethash "message_id" (gethash "message_reference" json)))))
+      (offer "m-5" "too soon" 19 :mention t)
+      (ok (null (claim)))
+      (offer "m-6" "after cooldown" 20 :mention t)
+      (ok (enchiridion.channel.fluxer::room-batch-p (claim)))
+      (ok (zerop (hash-table-count
+                  (enchiridion.channel.fluxer::fluxer-channel-reaction-pending channel)))))))
+
+(deftest room-debounce-is-bounded-even-with-continuous-traffic
+  (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel
+                  :config '(:room-gate ("g-1" "c-1") :allowed-users ("u-1")
+                            :room-debounce-seconds 12)
+                  :room-turn (constantly nil))))
+    (setf (enchiridion.channel.fluxer::fluxer-channel-self-id channel) "u-self")
+    (labels ((offer (at &optional mention)
+               (enchiridion.channel.fluxer::offer-room-message
+                channel (list :guild_id "g-1" :channel_id "c-1"
+                              :id (format nil "m-~D" at) :author '(:id "u-1")
+                              :content (format nil "message ~D" at)
+                              :mentions (and mention '((:id "u-self"))))
+                :now at))
+             (claim (at)
+               (enchiridion.channel.fluxer::claim-inkbound channel :clock (constantly at))))
+      (loop for at from 10 to 65 by 5 do (offer at))
+      (ok (null (claim 69)))
+      (let ((batch (claim 70)))
+        (ok (equal '("message 30" "message 35" "message 40" "message 45"
+                     "message 50" "message 55" "message 60" "message 65")
+                   (enchiridion.channel.fluxer::room-batch-messages batch)))
+        (ok (equal "m-65" (enchiridion.channel.fluxer::room-batch-anchor batch))))
+      (offer 71 t)
+      (ok (null (claim 84)))
+      (ok (enchiridion.channel.fluxer::room-batch-p (claim 85)))
+      (offer 101)
+      (offer 102 t)
+      (ok (enchiridion.channel.fluxer::room-batch-p (claim 102))))))
+
+(deftest a-room-debounce-arms-a-timed-worker-wait
+  (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel
+                  :config '(:room-gate ("g-1" "c-1") :allowed-users ("u-1")
+                            :room-debounce-seconds 5)
+                  :room-turn (constantly nil)))
+        (now 10)
+        (timeouts nil))
+    (setf (enchiridion.channel.fluxer::fluxer-channel-self-id channel) "u-self")
+    (enchiridion.channel.fluxer::offer-room-message
+     channel '(:guild_id "g-1" :channel_id "c-1" :id "m-1" :content "room text"
+               :author (:id "u-1")) :now now)
+    (let ((batch (enchiridion.channel.fluxer::claim-inkbound
+                  channel :wait-p t :clock (lambda () now)
+                  :wait (lambda (condition lock &key timeout)
+                          (declare (ignore condition lock))
+                          (push timeout timeouts)
+                          (incf now timeout)))))
+      (ok (equal '(5) timeouts))
+      (ok (equal '("room text") (enchiridion.channel.fluxer::room-batch-messages batch))))))
+
+(deftest a-paused-fluxer-worker-drains-through-reply-delivery
+  (let* ((sending (bordeaux-threads:make-semaphore))
+         (release (bordeaux-threads:make-semaphore))
+         (channel (enchiridion.channel.fluxer:make-fluxer-channel
+                   :config '(:allowed-users ("u-1"))
+                   :turn (lambda (message)
+                           (declare (ignore message))
+                           (list :ok-p t :reply "answer")))))
+    (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
+    (enchiridion.channel.fluxer::offer-message channel +direct-message+)
+    (setf (enchiridion.channel.fluxer::fluxer-channel-worker channel)
+          (bordeaux-threads:make-thread
+           (lambda ()
+             (let ((enchiridion.llm::*http-request-function*
+                     (lambda (url &rest options)
+                       (declare (ignore url options))
+                       (bordeaux-threads:signal-semaphore sending)
+                       (bordeaux-threads:wait-on-semaphore release :timeout 2)
+                       "{\"id\":\"reply\"}")))
+               (enchiridion.channel.fluxer::run-worker channel)))))
+    (unwind-protect
+         (progn
+           (ok (bordeaux-threads:wait-on-semaphore sending :timeout 2))
+           (enchiridion.channel:channel-pause channel)
+           (ng (enchiridion.channel:channel-drained-p channel))
+           (enchiridion.channel.fluxer::offer-message
+            channel (list* :id "late" +direct-message+))
+           (ok (null (enchiridion.channel.fluxer::fluxer-channel-pending channel)))
+           (bordeaux-threads:signal-semaphore release)
+           (ok (loop repeat 100
+                     when (enchiridion.channel:channel-drained-p channel) return t
+                     do (sleep 0.01)))
+           (enchiridion.channel:channel-resume channel)
+           (ng (enchiridion.channel:channel-paused-p channel)))
+      (bordeaux-threads:signal-semaphore release)
+      (enchiridion.channel.fluxer::stop-worker channel))))
+
 (deftest an-accepted-message-is-marked-before-it-can-run ()
   (let* ((channel (enchiridion.channel.fluxer:make-fluxer-channel
                    :config '(:allowed-users ("u-1"))

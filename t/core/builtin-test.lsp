@@ -177,6 +177,14 @@
                   (list :action "fetch" :url "ftp://example.com"))
                  'enchiridion.errors:schema-error))))
 
+(deftest proactive-tool-validates-and-refuses-direct-dispatch ()
+  (ok (signals (enchiridion.tools.builtin:proactive-run '())
+               'enchiridion.errors:schema-error))
+  (ok (signals (enchiridion.tools.builtin:proactive-run (list :text "  "))
+               'enchiridion.errors:schema-error))
+  (ok (signals (enchiridion.tools.builtin:proactive-run (list :text "hello"))
+               'enchiridion.errors:tool-error)))
+
 (deftest every-builtin-registers ()
   (enchiridion.tools:clear-registry)
   (unwind-protect
@@ -184,7 +192,7 @@
          (enchiridion.tools.builtin:register-builtin-tools)
          (dolist (name '("index" "read-file" "write-file" "edit-file" "glob"
                          "shell" "search" "blockops" "memory" "meta" "presence"
-                         "web"))
+                         "message-operator" "web"))
            (ok (enchiridion.tools:find-tool name))))
     (enchiridion.tools:clear-registry)))
 

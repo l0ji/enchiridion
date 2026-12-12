@@ -1542,3 +1542,156 @@ overrunning read, which wakes it."
         (ok (eq acceptor (enchiridion.channel.http:http-channel-acceptor channel)))
         (enchiridion.channel.http::stop-http-acceptor channel :seconds 5)
         (ok (null (enchiridion.channel.http:http-channel-acceptor channel)))))))
+
+;;;; Pause and the drain boundary.
+
+;; The pause keeps the listener up and refuses turns inside the service. These
+;; tests use the request path directly, so a refusal is the same code the
+;; network route runs, and the drain boundary is read from the same two counters
+;; a stopping channel waits on.
+
+(deftest a-paused-service-refuses-a-turn-with-a-retry-hint ()
+  (let ((called nil))
+    (let* ((service (service-with
+                     :turn (lambda (message)
+                             (declare (ignore message))
+                             (setf called t)
+                             (list :ok-p t :reply "answered" :usage nil))))
+           (channel (channel-over service :acceptor (make-instance 'quiet-acceptor))))
+      (enchiridion.channel:channel-pause channel)
+      (let ((condition (http-error-of
+                        (lambda ()
+                          (enchiridion.channel.http:handle-http-request
+                           service (post-request "{\"text\":\"hello\"}"))))))
+        (ok condition "the turn is refused, not run")
+        (ok (eql 503 (enchiridion.channel.http:http-error-status condition)))
+        (ok (equal "paused" (enchiridion.channel.http::http-error-code condition)))
+        (ok (equal "1" (enchiridion.channel.http::http-error-retry-after condition)))
+        (ok (null called) "the turn callback never ran"))
+      (testing "and resume lets the same body through"
+        (enchiridion.channel:channel-resume channel)
+        (multiple-value-bind (status body)
+            (enchiridion.channel.http:handle-http-request
+             service (post-request "{\"text\":\"hello\"}"))
+          (ok (eql 200 status))
+          (ok (equal "answered" (gethash "reply" (json-of body)))))))))
+
+(deftest a-paused-service-leaves-no-turn-key ()
+  ;; A refused turn must not mint a capability: a follow-up addressed to a turn
+  ;; that never ran would queue text nobody will ever read.
+  (let* ((service (service-with :turn (lambda (message)
+                                        (declare (ignore message))
+                                        (list :ok-p t :reply "hi" :usage nil))
+                               :followups-p t))
+         (channel (channel-over service :acceptor (make-instance 'quiet-acceptor)))
+         (key (followup-key)))
+    (enchiridion.channel:channel-pause channel)
+    (ok (http-error-of
+         (lambda ()
+           (enchiridion.channel.http:handle-http-request
+            service (post-request (format nil "{\"text\":\"one\",\"turn_key\":\"~A\"}" key))))))
+    (let ((condition (http-error-of
+                      (lambda ()
+                        (enchiridion.channel.http:handle-http-request
+                         service (post-request (format nil "{\"text\":\"two\",\"follow_up_to\":\"~A\"}" key)))))))
+      (ok condition)
+      (ok (equal "unknown_turn" (enchiridion.channel.http::http-error-code condition))))))
+
+(deftest a-paused-service-finishes-the-turn-it-admitted ()
+  (let* ((release (bordeaux-threads:make-semaphore :count 0))
+         (started (bordeaux-threads:make-semaphore :count 0))
+         (service (service-with
+                   :turn (lambda (message)
+                           (declare (ignore message))
+                           (bordeaux-threads:signal-semaphore started)
+                           (bordeaux-threads:wait-on-semaphore release)
+                           (list :ok-p t :reply "done" :usage nil))))
+         (channel (channel-over service :acceptor (make-instance 'quiet-acceptor)))
+         (worker nil))
+    (setf worker (bordeaux-threads:make-thread
+                  (lambda ()
+                    (enchiridion.channel.http:handle-http-request
+                     service (post-request "{\"text\":\"long\"}")))
+                  :name "enchiridion http test turn"))
+    (bordeaux-threads:wait-on-semaphore started)
+    (unwind-protect
+         (progn
+           (enchiridion.channel:channel-pause channel)
+           (testing "the turn that was admitted keeps running"
+             (ok (= 1 (enchiridion.channel.http::turns-running service)))
+             (ok (null (enchiridion.channel:channel-drained-p channel))))
+           (testing "and a second turn is refused while it does"
+             (ok (http-error-of
+                  (lambda ()
+                    (enchiridion.channel.http:handle-http-request
+                     service (post-request "{\"text\":\"second\"}"))))))
+           (bordeaux-threads:signal-semaphore release)
+           (bordeaux-threads:join-thread worker)
+           (setf worker nil)
+           (testing "the pause drains when the last turn ends"
+             (ok (enchiridion.channel:channel-drained-p channel))))
+      (bordeaux-threads:signal-semaphore release)
+      (when worker (bordeaux-threads:join-thread worker)))))
+
+(deftest the-drain-spans-the-reply-write ()
+  ;; HUNCHENTOOT writes the body in PROCESS-REQUEST, after the handler returns,
+  ;; and ACCEPTOR-REQUESTS-IN-PROGRESS spans exactly that call. The turn counter
+  ;; alone would call a channel drained while its reply is still going out.
+  (let* ((service (service-with))
+         (acceptor (make-instance 'quiet-acceptor))
+         (channel (channel-over service :acceptor acceptor)))
+    (enchiridion.channel.http::enter-turn service)
+    (setf (hunchentoot:acceptor-requests-in-progress acceptor) 1)
+    (enchiridion.channel.http::leave-turn service)
+    (testing "the model call is over but the request is not"
+      (ok (null (enchiridion.channel:channel-drained-p channel))))
+    (testing "the last byte ends the drain"
+      (setf (hunchentoot:acceptor-requests-in-progress acceptor) 0)
+      (ok (enchiridion.channel:channel-drained-p channel)))))
+
+(deftest the-drain-does-not-count-the-request-that-reads-it ()
+  ;; A monitor polling /health over HTTP is itself a request in progress, so a
+  ;; drain that counted it would answer drained:false forever to the one caller
+  ;; that is waiting for drained:true.
+  (let ((acceptor (make-instance 'quiet-acceptor)))
+    (setf (hunchentoot:acceptor-requests-in-progress acceptor) 2)
+    (ok (= 2 (enchiridion.channel.http::accepting-request-count acceptor :self-p nil)))
+    (ok (= 1 (enchiridion.channel.http::accepting-request-count acceptor :self-p t)))
+    (setf (hunchentoot:acceptor-requests-in-progress acceptor) 0)
+    (ok (zerop (enchiridion.channel.http::accepting-request-count acceptor :self-p t)))
+    (testing "and a channel with no acceptor at all is drained"
+      (ok (zerop (enchiridion.channel.http::accepting-request-count nil))))))
+
+(deftest health-keeps-answering-during-a-pause ()
+  (let ((service (service-with
+                  :health (lambda ()
+                            (list :ok-p nil :ready nil :uptime 30
+                                  :reasons #("the agent is paused")
+                                  :channels (vector (list :name "http"
+                                                          :state "live"
+                                                          :enabled t))
+                                  :paused (list :state "paused" :since 12
+                                                :drained nil))))))
+    (multiple-value-bind (status body)
+        (enchiridion.channel.http:handle-http-request service (get-request "/health"))
+      (ok (eql 503 status) "a paused process is not ready")
+      (let ((data (json-of body)))
+        (ok (null (gethash "ok" data)))
+        (ok (search "paused" (format nil "~A" (gethash "reasons" data))))
+        (let ((paused (gethash "paused" data)))
+          (ok (hash-table-p paused) "the paused row survives the body encoder")
+          (ok (equal "paused" (gethash "state" paused)))
+          (ok (eql 12 (gethash "since" paused)))))))
+  (testing "and a running process says there is no pause at all"
+    (let ((service (service-with :health (lambda ()
+                                           (list :ok-p t :ready t :uptime 1
+                                                 :channels #())))))
+      (multiple-value-bind (status body)
+          (enchiridion.channel.http:handle-http-request service (get-request "/health"))
+        (ok (eql 200 status))
+        ;; The parse folds null and false together, so the wire text is the only
+        ;; place the distinction survives, and the distinction is the point.
+        (let ((at (search "\"paused\":" body)))
+          (ok at "the key is present even when there is no pause")
+          (ok (search "null" body :start2 at)
+              "and its value is null, not false"))))))

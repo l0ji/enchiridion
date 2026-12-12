@@ -257,6 +257,16 @@ body fields) and reasoning replay when REPLAY-P is true."
                  :arguments (normalize-tool-arguments
                              (getf (getf call :function) :arguments)))))
 
+(declaim (ftype (function (t t t t) list) openai-usage-field))
+
+(defun openai-usage-field (usage dialect key default)
+  "Return (COUNT REPORTED-P) for DIALECT's KEY field in USAGE.
+REPORTED-P is true only when the field carried a non-negative integer, so an
+omitted counter and an explicit zero stay distinguishable."
+  (multiple-value-list
+   (json-token-count
+    (openai-field-value usage (dialect-field dialect key default)))))
+
 (defun parse-completion (data &key dialect replay-p)
   "Parse a chat completions JSON plist DATA into a COMPLETION.
 Signals BACKEND-ERROR when choices are missing or when a thinking tool call
@@ -270,6 +280,12 @@ cannot be replayed. Keeps reasoning-text separate from reply text."
     (let* ((choice (first choices))
            (reply (getf choice :message))
            (usage (getf data :usage))
+           (cache-read (openai-usage-field
+                        usage dialect :cache-read-tokens-field
+                        "prompt_tokens_details.cached_tokens"))
+           (cache-write (openai-usage-field
+                         usage dialect :cache-write-tokens-field
+                         "cache_creation_input_tokens"))
            (reasoning-field (dialect-field dialect :reasoning-field nil))
            (reasoning (and reasoning-field
                            (or (openai-field-value reply reasoning-field)
@@ -300,16 +316,10 @@ cannot be replayed. Keeps reasoning-text separate from reply text."
                         usage
                         (dialect-field dialect :output-tokens-field
                                        "completion_tokens")))
-       :cache-read-tokens (json-count
-                           (openai-field-value
-                            usage
-                            (dialect-field dialect :cache-read-tokens-field
-                                           "prompt_tokens_details.cached_tokens")))
-       :cache-write-tokens (json-count
-                            (openai-field-value
-                             usage
-                             (dialect-field dialect :cache-write-tokens-field
-                                            "cache_creation_input_tokens")))))))
+       :cache-read-tokens (first cache-read)
+       :cache-read-reported-p (second cache-read)
+       :cache-write-tokens (first cache-write)
+       :cache-write-reported-p (second cache-write)))))
 
 ;;;; The transport.
 

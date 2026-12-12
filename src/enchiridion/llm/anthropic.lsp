@@ -332,24 +332,24 @@ calls. Folds cache read/write tokens into input-tokens to match OpenAI accountin
              :backend "anthropic"
              :detail "Thinking tool calls require signed thinking-block replay, which this message protocol does not support. Disable thinking or choose a nonthinking model."))
     (let ((usage (json-value data "usage")))
-      (%make-completion
-       :text (anthropic-content-text content)
-       :reasoning-text (anthropic-reasoning-text content)
-       :tool-calls (anthropic-parse-tool-calls content)
-       :model (json-string (json-value data "model"))
-       :stop-reason (anthropic-stop-reason
-                     (json-value data "stop_reason"))
-       :input-tokens (+ (json-count (json-value usage "input_tokens"))
-                        (json-count
-                         (json-value usage "cache_read_input_tokens"))
-                        (json-count
-                         (json-value usage "cache_creation_input_tokens")))
-       :output-tokens (json-count (json-value usage "output_tokens"))
-       :cache-read-tokens (json-count
-                           (json-value usage "cache_read_input_tokens"))
-       :cache-write-tokens (json-count
-                            (json-value usage
-                                        "cache_creation_input_tokens"))))))
+      (multiple-value-bind (cache-read cache-read-reported-p)
+          (json-token-count (json-value usage "cache_read_input_tokens"))
+        (multiple-value-bind (cache-write cache-write-reported-p)
+            (json-token-count (json-value usage "cache_creation_input_tokens"))
+          (%make-completion
+           :text (anthropic-content-text content)
+           :reasoning-text (anthropic-reasoning-text content)
+           :tool-calls (anthropic-parse-tool-calls content)
+           :model (json-string (json-value data "model"))
+           :stop-reason (anthropic-stop-reason
+                         (json-value data "stop_reason"))
+           :input-tokens (+ (json-count (json-value usage "input_tokens"))
+                            cache-read cache-write)
+           :output-tokens (json-count (json-value usage "output_tokens"))
+           :cache-read-tokens cache-read
+           :cache-read-reported-p cache-read-reported-p
+           :cache-write-tokens cache-write
+           :cache-write-reported-p cache-write-reported-p))))))
 
 ;;;; The transport.
 

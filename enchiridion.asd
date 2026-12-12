@@ -117,6 +117,7 @@
            (:file "memory")
            (:file "meta")
            (:file "presence")
+           (:file "proactive")
            (:file "web")
            (:file "register")))))
        (:module "plugin"

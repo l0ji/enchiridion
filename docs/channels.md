@@ -123,9 +123,8 @@ to 6 seconds.)*
 
 ## Fluxer
 
-The Fluxer channel answers **1-on-1 direct messages only** from users on
-`:allowed-users`. Everything else (guild messages, bots, unlisted users) is
-dropped.
+By default Fluxer answers **1-on-1 direct messages only** from users on
+`:allowed-users`. Bots and unlisted users do not trigger turns.
 
 ### Setup
 
@@ -139,6 +138,30 @@ dropped.
    ```
 
 3. Start `enchiridion serve --channel fluxer` and send the bot a direct message.
+
+To check room delivery without enabling room turns, add `(:room-probe ("guild-id"
+"channel-id"))` to `:fluxer` with that room's numeric IDs as strings. Give the
+bot permission to view the room, restart the channel, then post as a human.
+The first matching message logs `room probe received a human message`. The
+probe keeps no message text and sends no reply or reaction.
+
+For a mention-only pilot, set `(:room-gate ("guild-id" "channel-id"))` for
+one room. Use a disposable bot first. Only `:allowed-users` can contribute to
+the batch or wake the bot. A direct user mention in Fluxer's message metadata
+wakes it; text that looks like a mention does not. The room keeps up to eight
+short messages in memory, accepts at most one wake every 15 seconds, and stops
+after 32 model attempts per channel instance. By default, ambient messages wait
+for a mention. Set `(:room-debounce-seconds 5)` to wake after a quiet period
+without a mention. The delay accepts 1 to 30 seconds; sustained chatter cannot
+extend the debounce past 60 seconds. Actual replies still wait for the worker.
+
+Room batches go to the configured cheap model with a fixed room prompt. The
+responder gets no tools, agent files, DM context, or transcript store. Only its
+numeric token usage goes into the usage ledger. It sends no reactions and
+disables mentions on replies. Room inference shares the channel worker and has
+a 30-second deadline. A pause drops ambient text that has not triggered a wake;
+already queued room batches drain. A restart drops pending room text. Allowed
+DMs still use the normal agent.
 
 ### Behavior
 

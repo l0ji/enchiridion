@@ -138,7 +138,7 @@
               --set ENCHIRIDION_SOURCE "$out/lib" \
               --set ENCHIRIDION_SBCL "${sbcl}/bin/sbcl" \
               --set ENCHIRIDION_GIT "${pkgs.gitMinimal}/bin/git" \
-              --prefix PATH : "${pkgs.gitMinimal}/bin" \
+              --prefix PATH : "${pkgs.gitMinimal}/bin:${pkgs.sqlite}/bin" \
               --add-flags '--script' \
               --add-flags "\"$out/lib/src/main.lsp\""
 
@@ -187,7 +187,8 @@
             export ASDF_OUTPUT_TRANSLATIONS="(:output-translations ((\"$SOURCE_DIR/t/\" :**/ :*.*.*) \"$GATE_DIR/t/\") (t nil) :ignore-inherited-configuration)"
 
             run_sbcl() {
-              ${sbcl}/bin/sbcl --non-interactive --no-userinit --no-sysinit \
+              ${sbcl}/bin/sbcl ${lib.optionalString run-tests "--dynamic-space-size 3000"} \
+                --non-interactive --no-userinit --no-sysinit \
                 --eval '(require :asdf)' \
                 --eval "${shellQuoted (muffled "$1")}"
             }

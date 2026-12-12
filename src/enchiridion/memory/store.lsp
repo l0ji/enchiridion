@@ -100,6 +100,8 @@ creating or opening the database."
        output INTEGER NOT NULL DEFAULT 0,
        cache_read INTEGER NOT NULL DEFAULT 0,
        cache_write INTEGER NOT NULL DEFAULT 0,
+       cache_read_reported INTEGER NOT NULL DEFAULT 0,
+       cache_write_reported INTEGER NOT NULL DEFAULT 0,
        channel TEXT NOT NULL DEFAULT 'cli',
        ts INTEGER NOT NULL)"
     "CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts)"
@@ -123,14 +125,32 @@ creating or opening the database."
        after_text TEXT NOT NULL DEFAULT '',
        ts INTEGER NOT NULL,
        reverted_p INTEGER NOT NULL DEFAULT 0)"
-    "CREATE INDEX IF NOT EXISTS adaptations_ts ON adaptations(ts)")
+    "CREATE INDEX IF NOT EXISTS adaptations_ts ON adaptations(ts)"
+
+    ;; Last known outbound DM target per channel for proactive messages.
+    "CREATE TABLE IF NOT EXISTS proactive_targets (
+       channel TEXT PRIMARY KEY,
+       target TEXT NOT NULL,
+       author TEXT NOT NULL DEFAULT '',
+       ts INTEGER NOT NULL)"
+
+    ;; Proactive outbound message log (tracks unanswered gate and optional daily cap).
+    "CREATE TABLE IF NOT EXISTS proactive_sends (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       channel TEXT NOT NULL,
+       target TEXT NOT NULL,
+       body TEXT NOT NULL,
+       message_id TEXT NOT NULL DEFAULT '',
+       ts INTEGER NOT NULL,
+       answered_p INTEGER NOT NULL DEFAULT 0)"
+    "CREATE INDEX IF NOT EXISTS proactive_sends_ts ON proactive_sends(ts)")
    ;; Episodic DDL loads before this file (see enchiridion.asd).
    enchiridion.memory:+episodic-schema+)
   "Idempotent CREATE statements (base + episodic DDL) executed one per call.")
 
 (defparameter +store-tables+
   (append
-   '("blocks" "usage" "tasks" "adaptations")
+   '("blocks" "usage" "tasks" "adaptations" "proactive_targets" "proactive_sends")
    enchiridion.memory:*episodic-tables*)
   "What DROP-STORE removes, child table before parent table. The episodic
 memory list is child-first because its foreign keys are on.")
@@ -299,9 +319,8 @@ Rejects control characters and queries with no alphanumeric terms."
 
 ;;;; Opening and closing.
 
-(defparameter +schema-version+ 12
-  "Current schema version stored in PRAGMA user_version (v12: T2 derivation cache
-and cost-weighted generation totals).
+(defparameter +schema-version+ 13
+  "Current schema version stored in PRAGMA user_version (v13: cache usage reporting).
 Bumped whenever an existing table, column, or FTS tokenizer changes so OPEN-STORE
 runs the idempotent schema/column/index migration path.")
 
@@ -312,7 +331,9 @@ runs the idempotent schema/column/index migration path.")
     ("generations" "cost_used" "INTEGER NOT NULL DEFAULT 0")
     ("generations" "claim_owner" "TEXT NOT NULL DEFAULT ''")
     ("generations" "claim_ts" "INTEGER")
-    ("episodes" "final_p" "INTEGER"))
+    ("episodes" "final_p" "INTEGER")
+    ("usage" "cache_read_reported" "INTEGER NOT NULL DEFAULT 0")
+    ("usage" "cache_write_reported" "INTEGER NOT NULL DEFAULT 0"))
   "Columns added to an existing table after it shipped: table, column, type.
 CREATE TABLE IF NOT EXISTS never adds one to a table that exists, so
 ADD-MISSING-COLUMNS does.")
@@ -744,6 +765,7 @@ Scanned and limited, because the harness writes this one."
 ;;;; The usage ledger.
 
 (defun record-usage (store &key session model input output cache-read cache-write
+                             cache-read-reported-p cache-write-reported-p
                              (channel :cli) (ts (get-universal-time)))
   "Scrub metadata and insert one provider token-usage row, returning its row id."
   (let ((session (scrubbed (or session "")))
@@ -763,14 +785,17 @@ Scanned and limited, because the harness writes this one."
     (with-store-lock (store)
       (exec store
             "INSERT INTO usage
-               (session, model, input, output, cache_read, cache_write, channel, ts)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                (session, model, input, output, cache_read, cache_write,
+                 cache_read_reported, cache_write_reported, channel, ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             (list session model input output cache-read cache-write
+                  (if cache-read-reported-p 1 0) (if cache-write-reported-p 1 0)
                   (string-downcase (string channel)) ts))
       (last-row-id store))))
 
 (defparameter +usage-columns+
-  "id, session, model, input, output, cache_read, cache_write, channel, ts"
+  "id, session, model, input, output, cache_read, cache_write,
+   cache_read_reported, cache_write_reported, channel, ts"
   "Column list shared by USAGE-ROWS and USAGE-SINCE.")
 
 (defun usage-select (store where parameters limit)
@@ -828,6 +853,8 @@ GROUP-BY is dispatched via ECASE against fixed SQL expressions."
                                     SUM(output) AS output,
                                     SUM(cache_read) AS cache_read,
                                     SUM(cache_write) AS cache_write,
+                                    SUM(cache_read_reported) AS cache_read_reports,
+                                    SUM(cache_write_reported) AS cache_write_reports,
                                     COUNT(*) AS calls
                                FROM usage ~A
                               GROUP BY grouped
@@ -836,7 +863,9 @@ GROUP-BY is dispatched via ECASE against fixed SQL expressions."
                         column where order)
                 (if since (list since limit) (list limit)))))
     (mapcar (lambda (row)
-              (append (list key (or (field row "grouped") ""))
+              (append (list key (or (field row "grouped") "")
+                            :cache-read-reports (field row "cache_read_reports")
+                            :cache-write-reports (field row "cache_write_reports"))
                       (usage-totals row)))
             rows)))
 
@@ -882,36 +911,24 @@ optionally filtered to CHANNEL or CHANNELS."
 ;;;; Turns, newest first.
 
 (declaim (ftype (function (store &key (:limit integer) (:not-channel t)
-                                    (:body-chars t))
+                                    (:body-chars t) (:session (or null string)))
                           list)
                 recent-turns))
 
-(defun recent-turns (store &key (limit 4) not-channel body-chars)
-  "Return up to LIMIT transcript turns newest first, optionally excluding NOT-CHANNEL
-and truncating bodies in SQL to BODY-CHARS."
+(defun recent-turns (store &key (limit 4) not-channel body-chars session)
+  "Return up to LIMIT transcript turns newest first, optionally scoped to SESSION."
   (check-type limit (integer 1 *))
-  (let ((rows (if not-channel
-                  (query-rows store
-                              (format nil "SELECT id, session, role, ~A AS body,
-                                                  model, channel, ts
-                                             FROM episodes
-                                            WHERE role <> 'memory' AND channel <> ?
-                                            ORDER BY id DESC LIMIT ?"
-                                      (if body-chars
-                                          (format nil "substr(body, 1, ~D)" body-chars)
-                                          "body"))
-                              (list (string-downcase (string not-channel)) limit))
-                  (query-rows store
-                              (format nil "SELECT id, session, role, ~A AS body,
-                                                  model, channel, ts
-                                             FROM episodes
-                                            WHERE role <> 'memory'
-                                            ORDER BY id DESC LIMIT ?"
-                                      (if body-chars
-                                          (format nil "substr(body, 1, ~D)" body-chars)
-                                          "body"))
+  (mapcar #'turn-row-from
+          (query-rows store
+                      (format nil "SELECT id, session, role, ~A AS body, model, channel, ts
+                                     FROM episodes WHERE role <> 'memory'~A~A
+                                     ORDER BY id DESC LIMIT ?"
+                              (if body-chars (format nil "substr(body, 1, ~D)" body-chars) "body")
+                              (if session " AND session = ?" "")
+                              (if not-channel " AND channel <> ?" ""))
+                      (append (when session (list (scrubbed session)))
+                              (when not-channel (list (string-downcase (string not-channel))))
                               (list limit)))))
-    (mapcar #'turn-row-from rows)))
 
 ;;;; Disk and log statistics (read-only; tolerates missing tables).
 
@@ -1074,3 +1091,99 @@ and return the count updated."
   "Delete task ID and return T when a row was removed."
   (check-type id integer)
   (plusp (exec store "DELETE FROM tasks WHERE id = ?" (list id))))
+
+;;;; Proactive DM targets and send log.
+
+(declaim (ftype (function (store string string &key (:author string) (:ts integer))
+                          string)
+                record-proactive-target))
+
+(defun record-proactive-target (store channel target
+                                &key (author "") (ts (get-universal-time)))
+  "Remember TARGET as the operator DM channel for CHANNEL and return TARGET."
+  (check-type channel string)
+  (check-type target string)
+  (exec store
+        "INSERT OR REPLACE INTO proactive_targets (channel, target, author, ts)
+         VALUES (?, ?, ?, ?)"
+        (list (string-downcase channel) target author ts))
+  target)
+
+(declaim (ftype (function (store string) (or null string)) proactive-target))
+
+(defun proactive-target (store channel)
+  "Return the last recorded DM target for CHANNEL, or NIL."
+  (check-type channel string)
+  (let ((row (first (query-rows
+                     store
+                     "SELECT target FROM proactive_targets WHERE channel = ?"
+                     (list (string-downcase channel))))))
+    (and row (field row "target"))))
+
+(declaim (ftype (function (store string string string
+                                 &key (:message-id string) (:ts integer))
+                          integer)
+                record-proactive-send))
+
+(defun record-proactive-send (store channel target body
+                              &key (message-id "") (ts (get-universal-time)))
+  "Record an unanswered proactive message sent on CHANNEL to TARGET and return its row id."
+  (check-type channel string)
+  (check-type target string)
+  (check-type body string)
+  (with-store-transaction (store)
+    (exec store
+          "INSERT INTO proactive_sends (channel, target, body, message_id, ts, answered_p)
+           VALUES (?, ?, ?, ?, ?, 0)"
+          (list (string-downcase channel) target (scrubbed body) message-id ts))
+    (last-row-id store)))
+
+(declaim (ftype (function (store &key (:channel (or null string))) boolean)
+                proactive-unanswered-p))
+
+(defun proactive-unanswered-p (store &key channel)
+  "Return T when STORE holds an unanswered proactive message (optionally for CHANNEL)."
+  (let ((row (if channel
+                 (first (query-rows
+                         store
+                         "SELECT COUNT(*) AS n FROM proactive_sends
+                            WHERE answered_p = 0 AND channel = ?"
+                         (list (string-downcase channel))))
+                 (first (query-rows
+                         store
+                         "SELECT COUNT(*) AS n FROM proactive_sends
+                            WHERE answered_p = 0")))))
+    (plusp (or (field row "n") 0))))
+
+(declaim (ftype (function (store &key (:channel (or null string))) integer)
+                mark-proactive-answered))
+
+(defun mark-proactive-answered (store &key channel)
+  "Mark pending proactive messages as answered and return the count updated."
+  (if channel
+      (exec store
+            "UPDATE proactive_sends SET answered_p = 1
+              WHERE answered_p = 0 AND channel = ?"
+            (list (string-downcase channel)))
+      (exec store
+            "UPDATE proactive_sends SET answered_p = 1
+              WHERE answered_p = 0")))
+
+(declaim (ftype (function (store integer &key (:channel (or null string))) integer)
+                proactive-send-count-since))
+
+(defun proactive-send-count-since (store since &key channel)
+  "Return how many proactive messages were sent at or after SINCE (optionally for CHANNEL)."
+  (check-type since integer)
+  (let ((row (if channel
+                 (first (query-rows
+                         store
+                         "SELECT COUNT(*) AS n FROM proactive_sends
+                            WHERE ts >= ? AND channel = ?"
+                         (list since (string-downcase channel))))
+                 (first (query-rows
+                         store
+                         "SELECT COUNT(*) AS n FROM proactive_sends
+                            WHERE ts >= ?"
+                         (list since))))))
+    (or (field row "n") 0)))

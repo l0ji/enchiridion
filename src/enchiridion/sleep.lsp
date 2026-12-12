@@ -128,7 +128,7 @@ Shares LOCK with the operator agent to serialize store and workspace writes."
 (declaim (ftype (function (agent t &key (:task t) (:channel keyword)
                                        (:model t) (:text t)
                                        (:start-total t) (:tick-index t)
-                                       (:start-row t))
+                                       (:start-row t) (:proactive-sender t))
                           list)
                 run-sleep-pass))
 
@@ -137,10 +137,11 @@ Shares LOCK with the operator agent to serialize store and workspace writes."
                                         text
                                         (start-total nil start-total-p)
                                         (tick-index nil tick-index-p)
-                                        (start-row nil start-row-p))
+                                        (start-row nil start-row-p)
+                                        (proactive-sender nil))
   "Run one sleep pass (single TASK or maintenance turn) in an ephemeral session and return a result plist.
 Checks the soft budget cap before each tool round using START-ROW (or START-TOTAL) and TICK-INDEX.
-TEXT overrides the standing prompt when given."
+TEXT overrides the standing prompt when given. PROACTIVE-SENDER, when supplied, enables message-operator."
   (let* ((maintenance-p (null task))
          (start-total (cond (start-total-p start-total)
                             (start-row-p 0)
@@ -162,12 +163,13 @@ TEXT overrides the standing prompt when given."
                               task (and task (enchiridion.memory.store:task-row-id task)))
     (unwind-protect
          (handler-case
-             (let ((completion (run-turn agent prompt
-                                         :model model
-                                         :session session
-                                         :store store
-                                         :channel channel
-                                         :pre-request pre-request)))
+             (let* ((*proactive-sender* proactive-sender)
+                    (completion (run-turn agent prompt
+                                          :model model
+                                          :session session
+                                          :store store
+                                          :channel channel
+                                          :pre-request pre-request)))
                (when task
                  (enchiridion.memory.store:complete-task store (enchiridion.memory.store:task-row-id task))
                  (enchiridion.log:log-info :sleep "task ~D completed"
@@ -543,6 +545,126 @@ RESERVE pre-checks expected pass cost against the tick cap; DAY-ONLY checks only
      "bootstrap has not handed over, so the identity files are still the operator's")
     (t nil)))
 
+;;;; Proactive messaging (code-enforced quiet hours, unanswered gate, and optional daily cap).
+
+(declaim (ftype (function (t &key (:now integer) (:utc-offset t)) boolean)
+                quiet-hours-p))
+
+(defun quiet-hours-p (quiet-hours &key (now (get-universal-time)) utc-offset)
+  "Return T when NOW falls inside QUIET-HOURS (START-HOUR END-HOUR) on the operator's clock.
+UTC-OFFSET is hours east of UTC (e.g. -5 for EST, -4 for EDT); NIL uses the local clock."
+  (when (and (consp quiet-hours)
+             (= (length quiet-hours) 2)
+             (integerp (first quiet-hours))
+             (integerp (second quiet-hours))
+             (<= 0 (first quiet-hours) 23)
+             (<= 0 (second quiet-hours) 23))
+    (let* ((start (first quiet-hours))
+           (end (second quiet-hours))
+           (hour (if (realp utc-offset)
+                     (multiple-value-bind (s m h)
+                         (decode-universal-time now (- (rational utc-offset)))
+                       (declare (ignore s m))
+                       h)
+                     (multiple-value-bind (s m h)
+                         (decode-universal-time now)
+                       (declare (ignore s m))
+                       h))))
+      (cond
+        ((= start end) nil)
+        ((< start end) (and (>= hour start) (< hour end)))
+        (t (or (>= hour start) (< hour end)))))))
+
+(declaim (ftype (function (t t t &key (:config t) (:now integer)) (or null string))
+                proactive-refusal))
+
+(defun proactive-refusal (store channel target &key config (now (get-universal-time)))
+  "Return a human-readable refusal reason if a proactive message cannot be sent, else NIL."
+  (let* ((config (or config (enchiridion:config)))
+         (enabled (enchiridion:config-setting config :sleep :proactive))
+         (quiet (enchiridion:config-setting config :sleep :quiet-hours))
+         (offset (enchiridion:config-setting config :sleep :utc-offset))
+         (cap (enchiridion:config-setting config :sleep :max-proactive-per-day)))
+    (cond
+      ((not enabled)
+       "Proactive messaging is disabled in config.")
+      ((or (null channel) (not (enchiridion.channel:channel-live-p channel)))
+       "The outbound channel is not live.")
+      ((or (not (stringp target)) (blank-text-p target))
+       "No operator DM channel is known yet. Wait for the operator to message first, or set :proactive-target in config.")
+      ((and store (enchiridion.memory.store:proactive-unanswered-p store))
+       "Your previous proactive message has not been answered yet. Wait until the operator writes back.")
+      ((quiet-hours-p quiet :now now :utc-offset offset)
+       (format nil "It is currently quiet hours (~2,'0D:00-~2,'0D:00 local time). Wait until quiet hours end."
+               (first quiet) (second quiet)))
+      ((and store (integerp cap) (not (minusp cap))
+            (>= (enchiridion.memory.store:proactive-send-count-since
+                 store (- now 86400))
+                cap))
+       (format nil "The daily proactive message cap (~D/~D) has been reached." cap cap))
+      (t nil))))
+
+(defun resolve-proactive-channel (supervisor config)
+  "Return the configured outbound channel from SUPERVISOR, or NIL."
+  (let ((name (enchiridion:config-setting config :sleep :proactive-channel)))
+    (and (stringp name)
+         (not (blank-text-p name))
+         (enchiridion.supervisor:find-channel supervisor name))))
+
+(defun resolve-proactive-target (channel store config)
+  "Return the DM channel target ID for proactive sends, or NIL."
+  (let* ((configured (enchiridion:config-setting config :sleep :proactive-target))
+         (channel-name (and channel (enchiridion.channel:channel-name channel))))
+    (cond
+      ((and (stringp configured) (not (blank-text-p configured))) configured)
+      ((and store channel-name)
+       (or (enchiridion.memory.store:proactive-target store channel-name)
+           (and (typep channel 'enchiridion.channel.fluxer:fluxer-channel)
+                (enchiridion.channel.fluxer:fluxer-last-dm-target channel))))
+      ((and (typep channel 'enchiridion.channel.fluxer:fluxer-channel)
+            (enchiridion.channel.fluxer:fluxer-last-dm-target channel)))
+      (t nil))))
+
+(declaim (ftype (function (enchiridion.supervisor:supervisor t &key (:now-fn function))
+                          (or null function))
+                make-proactive-sender))
+
+(defun make-proactive-sender (supervisor store &key (now-fn #'get-universal-time))
+  "Return a closure (text) -> result-string for message-operator when proactive DMs are enabled
+and a matching channel exists on SUPERVISOR, else NIL."
+  (let* ((config (or (enchiridion.supervisor:supervisor-config supervisor)
+                     (enchiridion:config)))
+         (enabled (enchiridion:config-setting config :sleep :proactive))
+         (channel (and enabled (resolve-proactive-channel supervisor config))))
+    (when channel
+      (lambda (text)
+        (let* ((now (funcall now-fn))
+               (live-channel (resolve-proactive-channel supervisor config))
+               (target (resolve-proactive-target live-channel store config))
+               (refusal (proactive-refusal store live-channel target
+                                           :config config :now now)))
+          (if refusal
+              (format nil "Refused: ~A" refusal)
+              (let* ((scrubbed (enchiridion.llm.secrets:scrub text))
+                     (channel-name (enchiridion.channel:channel-name live-channel))
+                     (channel-key (intern (string-upcase channel-name) :keyword))
+                     (ids (enchiridion.channel:channel-send live-channel target scrubbed))
+                     (first-id (if (and (consp ids) (stringp (first ids)))
+                                   (first ids)
+                                   "")))
+                (when store
+                  (enchiridion.memory.store:record-proactive-send
+                   store channel-name target scrubbed
+                   :message-id first-id :ts now)
+                  (persist-turn store
+                                (enchiridion.supervisor:supervisor-session supervisor)
+                                "assistant" scrubbed
+                                :channel channel-key
+                                :final-p t))
+                (enchiridion.log:log-info :sleep "sent proactive message via ~A (~D chars)"
+                                          channel-name (length scrubbed))
+                "Sent to operator.")))))))
+
 ;;;; The tick.
 
 (declaim (ftype (function (agent t t) agent) sleep-pass-agent))
@@ -557,6 +679,12 @@ RESERVE pre-checks expected pass cost against the tick cap; DAY-ONLY checks only
                :tool-rounds (agent-tool-rounds agent)
                :lock (agent-lock agent)))
 
+(defun newest-non-sleep-turn-id (store)
+  "Return the newest non-sleep turn row ID in STORE, or NIL."
+  (let ((recent (enchiridion.memory.store:recent-turns store :limit 1
+                                                             :not-channel :sleep)))
+    (and recent (enchiridion.memory.store:turn-row-id (first recent)))))
+
 (declaim (ftype (function (enchiridion.supervisor:supervisor t agent t
                                            &key (:start-row t))
                           string)
@@ -566,16 +694,22 @@ RESERVE pre-checks expected pass cost against the tick cap; DAY-ONLY checks only
   "Claim and run one queued task, run a maintenance pass if new turns exist, or return \"idle\"."
   (let* ((task (dequeue-task store))
          (cursor (enchiridion.supervisor:supervisor-last-sleep-turn supervisor))
-         (recent (enchiridion.memory.store:recent-turns store :limit 1
-                                                              :not-channel :sleep))
-         (newest (and recent (enchiridion.memory.store:turn-row-id (first recent)))))
+         (newest (newest-non-sleep-turn-id store))
+         (proactive-sender (make-proactive-sender supervisor store)))
     (flet ((pass (&key task text)
              (run-sleep-pass (sleep-pass-agent agent directory store)
                              store :task task :text text
-                                   :start-row start-row)))
+                                   :start-row start-row
+                                   :proactive-sender proactive-sender)))
       (cond
         (task
          (let ((result (pass :task task)))
+           ;; Advance cursor past any proactive assistant turn recorded during this task
+           ;; when no prior user turns were waiting for a maintenance pass.
+           (when (or (null newest) (<= newest cursor))
+             (let ((after (newest-non-sleep-turn-id store)))
+               (when (and after (> after cursor))
+                 (setf (enchiridion.supervisor:supervisor-last-sleep-turn supervisor) after))))
            ;; Pre-format optional suffixes so ~A arguments align unconditionally.
            (format nil "task ~D ~(~A~)~A~A"
                    (getf result :task-id) (getf result :status)
@@ -588,8 +722,9 @@ RESERVE pre-checks expected pass cost against the tick cap; DAY-ONLY checks only
         ((and newest (> newest cursor))
          (let* ((prompt (adaptation-maintenance-prompt
                          +sleep-maintenance-prompt+ directory store))
-                (result (pass :text prompt)))
-           (setf (enchiridion.supervisor:supervisor-last-sleep-turn supervisor) newest)
+                (result (pass :text prompt))
+                (after (or (newest-non-sleep-turn-id store) newest)))
+           (setf (enchiridion.supervisor:supervisor-last-sleep-turn supervisor) after)
            (format nil "maintenance pass~@[ (~A)~]" (getf result :note))))
         (t "idle")))))
 

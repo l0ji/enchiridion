@@ -256,6 +256,7 @@ such as the reranker, passes its own.")
 (defun record-memory-usage (&key (store *memory-usage-store*)
                               (session *memory-usage-session*)
                               model input output cache-read cache-write
+                              cache-read-reported-p cache-write-reported-p
                               (channel *memory-usage-channel*))
   "Record one optional model call's token usage to STORE and return its row id.
 No-op when STORE is NIL; logs to *ERROR-OUTPUT* and returns NIL on write error."
@@ -269,6 +270,8 @@ No-op when STORE is NIL; logs to *ERROR-OUTPUT* and returns NIL on write error."
          :output (or output 0)
          :cache-read (or cache-read 0)
          :cache-write (or cache-write 0)
+         :cache-read-reported-p cache-read-reported-p
+         :cache-write-reported-p cache-write-reported-p
          :channel channel)
       (error (condition)
         (format *error-output*

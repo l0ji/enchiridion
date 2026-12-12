@@ -35,6 +35,13 @@
     ;; Background work during serve. NIL disables the schedule
     (:enabled t)
     (:interval-seconds 900)
+    ;; Proactive DMs during sleep passes (off until enabled)
+    (:proactive nil)
+    (:proactive-channel "fluxer")
+    (:proactive-target nil)          ; optional DM channel ID; NIL uses last inbound DM
+    (:quiet-hours (23 8))            ; (start end) on your clock; NIL disables
+    (:utc-offset nil)                ; e.g. -5 for EST, -4 for EDT; NIL uses local clock
+    (:max-proactive-per-day nil)     ; optional 24h cap; NIL leaves frequency to the agent
 
     :budget
     (:max-tool-rounds 64)          ; per interactive or sleep turn

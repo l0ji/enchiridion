@@ -324,6 +324,36 @@
     (testing "and the total still counts the prompt once"
       (ok (= 121 (enchiridion.llm:completion-total-tokens completion))))))
 
+(deftest anthropic-cache-counters-carry-whether-they-were-reported ()
+  (testing "a reply that sends both counters reports both"
+    (let ((completion (enchiridion.llm:anthropic-parse-completion *text-reply*)))
+      (ok (enchiridion.llm:completion-cache-read-reported-p completion))
+      (ok (enchiridion.llm:completion-cache-write-reported-p completion))))
+  (testing "a reply with no caching fields reports neither"
+    (let ((completion (enchiridion.llm:anthropic-parse-completion *tool-reply*)))
+      (ok (= 0 (enchiridion.llm:completion-cache-read-tokens completion)))
+      (ok (not (enchiridion.llm:completion-cache-read-reported-p completion)))
+      (ok (not (enchiridion.llm:completion-cache-write-reported-p completion)))
+      (testing "and the folded input count is the uncached prompt alone"
+        (ok (= 20 (enchiridion.llm:completion-input-tokens completion))))))
+  (testing "an explicit zero is a report of zero, not an omission"
+    (let ((completion
+            (enchiridion.llm:anthropic-parse-completion
+             "{\"content\":[],\"stop_reason\":\"end_turn\",\
+\"usage\":{\"input_tokens\":11,\"output_tokens\":3,\
+\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}")))
+      (ok (= 0 (enchiridion.llm:completion-cache-read-tokens completion)))
+      (ok (= 0 (enchiridion.llm:completion-cache-write-tokens completion)))
+      (ok (enchiridion.llm:completion-cache-read-reported-p completion))
+      (ok (enchiridion.llm:completion-cache-write-reported-p completion))
+      (testing "and neither zero is folded into the prompt twice"
+        (ok (= 11 (enchiridion.llm:completion-input-tokens completion))))))
+  (testing "an empty usage block reports nothing"
+    (let ((completion (enchiridion.llm:anthropic-parse-completion
+                       "{\"content\":[],\"stop_reason\":\"end_turn\",\"usage\":{}}")))
+      (ok (not (enchiridion.llm:completion-cache-read-reported-p completion)))
+      (ok (not (enchiridion.llm:completion-cache-write-reported-p completion))))))
+
 (deftest a-tool-use-reply-parses-into-a-tool-call ()
   (let* ((completion (enchiridion.llm:anthropic-parse-completion *tool-reply*))
          (calls (enchiridion.llm:completion-tool-calls completion)))

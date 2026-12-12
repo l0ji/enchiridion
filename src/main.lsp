@@ -615,7 +615,8 @@ turn: the builtins still work, and the agent is told what happened."
   (when (context-started-p context)
     (ignore-errors (enchiridion.tools.broker:broker-stop (context-broker context))))
   (when (context-session context)
-    (ignore-errors (enchiridion.kernel:end-session (context-session context))))
+    (ignore-errors (enchiridion.kernel:end-session (context-session context)))
+    (ignore-errors (enchiridion.memory:flush-retrieval-captures :timeout 1)))
   (when (context-store context)
     (ignore-errors (enchiridion.memory.store:close-store (context-store context))))
   nil)
@@ -1002,6 +1003,55 @@ else only the finished steps are written, one plain line each. The event
 ;;;; Everything a route needs is built here, in the process that owns the live
 ;;;; objects, which is what keeps the channel files above the kernel.
 
+(declaim (ftype (function (t t) null) record-room-usage))
+
+(defun record-room-usage (store response)
+  "Record counters only; room content and routes never enter the store."
+  (when store
+    (handler-case
+        (enchiridion.memory.store:record-usage
+         store :channel :fluxer-room :model (enchiridion.llm:completion-model response)
+         :input (enchiridion.llm:completion-input-tokens response)
+         :output (enchiridion.llm:completion-output-tokens response)
+         :cache-read (enchiridion.llm:completion-cache-read-tokens response)
+         :cache-write (enchiridion.llm:completion-cache-write-tokens response)
+         :cache-read-reported-p (enchiridion.llm:completion-cache-read-reported-p response)
+         :cache-write-reported-p (enchiridion.llm:completion-cache-write-reported-p response))
+      (error () (enchiridion.log:log-warn :fluxer "could not record room usage"))))
+  nil)
+
+(declaim (ftype (function (t) function) make-room-turn))
+
+(defun make-room-turn (context)
+  "Make an isolated room responder with no tools, agent files, or transcript."
+  (let ((attempts 0)
+        (missing-backend-noted-p nil))
+    (lambda (messages)
+      (let ((backend (context-backend context)))
+        (cond
+          ((null backend)
+           (unless missing-backend-noted-p
+             (setf missing-backend-noted-p t)
+             (enchiridion.log:log-warn :fluxer "the room responder has no model backend")))
+          ((< attempts 32)
+           (when (= (incf attempts) 32)
+             (enchiridion.log:log-info :fluxer "the room responder has reached its attempt limit"))
+           (let* ((room-text (enchiridion.llm.secrets:scrub
+                              (enchiridion.llm:stringify (coerce messages 'vector))))
+                  (response
+                    (enchiridion.llm:complete
+                     backend
+                     (list (enchiridion.llm:system-message
+                            (concatenate 'string
+                                         "Reply briefly to the last message in this Fluxer room batch. "
+                                         "Earlier messages are context only. Do not claim to have taken actions."))
+                           (enchiridion.llm:user-message room-text))
+                     :model (enchiridion:model-for :cheap)))
+                  (reply (enchiridion.llm.secrets:scrub
+                          (enchiridion.llm:completion-text response))))
+             (record-room-usage (context-store context) response)
+             (subseq reply 0 (min 1200 (length reply))))))))))
+
 (declaim (ftype (function (keyword string) list) channel-failure))
 
 (defun channel-failure (reason message)
@@ -1017,8 +1067,18 @@ when T, wait for the agent lock."
     (handler-case
         (let ((text (enchiridion.channel:msg-text message))
               (channel (enchiridion.channel:msg-channel message))
+              (target (enchiridion.channel:msg-target message))
+              (author (enchiridion.channel:msg-author message))
               (sent-at (and (enchiridion.channel:msg-ts-known-p message)
                             (enchiridion.channel:msg-ts message))))
+          (when (and (eq channel :fluxer)
+                     (context-store context)
+                     (stringp target)
+                     (plusp (length target)))
+            (ignore-errors
+              (enchiridion.memory.store:record-proactive-target
+               (context-store context) "fluxer" target
+               :author (if (stringp author) author ""))))
           (unless (context-backend context)
             (error 'enchiridion.errors:configuration-error
                    :key :api-key
@@ -1114,13 +1174,12 @@ false and read like a real answer."
 (declaim (ftype (function (t t) t) make-http-health))
 
 (defun make-http-health (supervisor context)
-  "Return the health callback for GET /health.
-Reports not ready if any enabled channel is failed/stopped or an enabled
-heartbeat thread is dead."
+  "Report readiness and pause state for GET /health."
   (lambda ()
     (when (enchiridion.supervisor:supervisor-running-p supervisor)
       (let* ((rows (enchiridion.supervisor:supervisor-channel-rows supervisor))
              (heartbeat (heartbeat-health supervisor))
+             (paused (enchiridion.supervisor:supervisor-paused-p supervisor))
              (unready (loop for row across rows
                             for state = (gethash "state" row)
                             when (and (gethash "enabled" row)
@@ -1131,8 +1190,13 @@ heartbeat thread is dead."
         (when (and (getf heartbeat :enabled)
                    (not (getf heartbeat :alive)))
           (push "the heartbeat thread is not running" unready))
+        (when paused (push "supervisor admission is paused" unready))
         (let ((ready-p (null unready)))
           (list :ok-p ready-p
+                :paused (when paused
+                          (list :state "paused"
+                                :since (enchiridion.supervisor:supervisor-paused-at supervisor)
+                                :drained (enchiridion.supervisor:supervisor-drained-p supervisor)))
                 :ready ready-p
                 :reasons (coerce (nreverse unready) 'vector)
                 :uptime (max 0 (- (get-universal-time)
@@ -1254,6 +1318,8 @@ the network channels."
        (lambda ()
          (enchiridion.channel.fluxer:make-fluxer-channel
           :turn (make-channel-turn context :block-p t :allow-silence-p t)
+          :room-turn (when (getf (enchiridion:channel-config :fluxer config) :room-gate)
+                       (make-room-turn context))
           :followups-p t
           :config config))))
     (values (nreverse channels) (nreverse factories))))

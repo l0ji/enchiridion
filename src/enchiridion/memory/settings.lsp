@@ -44,6 +44,15 @@ embedder from these; nothing here makes a connection.")
       "The cue pack budget in characters. The resident blocks are charged
 separately, so this is not the whole prompt.")
 
+(defvar *retrieval-capture-p*)
+(setf (documentation '*retrieval-capture-p* 'variable)
+      "When true, a turn's first backend call keeps its exact scrubbed
+retrieval block in the agent's private directory. Off by default.")
+
+(defvar *retrieval-capture-entries*)
+(setf (documentation '*retrieval-capture-entries* 'variable)
+      "How many captured blocks the private capture file retains.")
+
 (defvar *push-max-fraction*)
 (setf (documentation '*push-max-fraction* 'variable)
       "Maximum fraction of the cue pack budget that push channels may occupy.")
@@ -193,6 +202,12 @@ own with this cap, so the chat path keeps the :llm section's :max-tokens.")
           do (setf (getf merged key) value))
     merged))
 
+(defun memory-option (config key default)
+  "Return KEY from CONFIG's :memory section, or DEFAULT when it is absent.
+Reads a key the shipped configuration does not name yet."
+  (let ((entry (assoc key (enchiridion:config-section config :memory) :test #'eq)))
+    (if entry (second entry) default)))
+
 (declaim (ftype (function (t) t) apply-memory-settings))
 
 (defun configured-canaries (value)
@@ -231,6 +246,15 @@ key by key to the shipped defaults. Return NIL."
           *memory-pack-chars* (setting :pack-chars)
           *recent-turn-count* (max 0 (setting :recent-turns))
           *recent-window-chars* (max 0 (setting :recent-window-chars))
+          *retrieval-capture-p*
+          (not (null (memory-option config :capture nil)))
+          *retrieval-capture-entries*
+          (let ((entries (memory-option config :capture-entries 200)))
+            (unless (typep entries '(integer 1 *))
+              (error 'enchiridion.errors:configuration-error
+                     :key :capture-entries
+                     :detail "Use a positive integer."))
+            entries)
           *push-max-fraction* (setting :push-max-fraction)
           *memory-graph-limit* (setting :graph-limit)
           *memory-gate-margin* (setting :gate-margin)

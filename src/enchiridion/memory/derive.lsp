@@ -321,6 +321,8 @@ for under the same prompt and model is reused. Returns
                    :output output
                    :cache-read (enchiridion.llm:completion-cache-read-tokens completion)
                    :cache-write (enchiridion.llm:completion-cache-write-tokens completion)
+                   :cache-read-reported-p (enchiridion.llm:completion-cache-read-reported-p completion)
+                   :cache-write-reported-p (enchiridion.llm:completion-cache-write-reported-p completion)
                    :channel :t2)
                 (error (condition)
                   (format *error-output* "~&enchiridion: could not write the T2 usage row: ~A~%"
@@ -377,6 +379,8 @@ Bills token usage to the active retrieval ledger on the :RERANK channel."
        :output (enchiridion.llm:completion-output-tokens completion)
        :cache-read (enchiridion.llm:completion-cache-read-tokens completion)
        :cache-write (enchiridion.llm:completion-cache-write-tokens completion)
+       :cache-read-reported-p (enchiridion.llm:completion-cache-read-reported-p completion)
+       :cache-write-reported-p (enchiridion.llm:completion-cache-write-reported-p completion)
        :channel :rerank)
       (parse-rerank-reply (enchiridion.llm:completion-text completion)
                           (length bodies)))))

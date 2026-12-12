@@ -43,7 +43,9 @@
 
 ;;;; Usage.
 ;;;;
-;;;; Cache read/write counts are tracked separately for cost accounting.
+;;;; Cache read/write counts are tracked separately for cost accounting. The
+;;;; reported flags say whether the reply carried a counter at all, so a
+;;;; provider that omits one is not read as having reported zero.
 ;;;; reasoning-text holds chain-of-thought apart from text so private reasoning
 ;;;; is not mixed into user-facing output.
 
@@ -58,7 +60,9 @@
   (:input-tokens 0 :type (integer 0 *))
   (:output-tokens 0 :type (integer 0 *))
   (:cache-read-tokens 0 :type (integer 0 *))
-  (:cache-write-tokens 0 :type (integer 0 *)))
+  (:cache-write-tokens 0 :type (integer 0 *))
+  (:cache-read-reported-p nil :type boolean)
+  (:cache-write-reported-p nil :type boolean))
 
 (defun take-completion-tool-message (completion)
   "Move the current tool round's replay data out of COMPLETION."

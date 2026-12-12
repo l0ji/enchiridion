@@ -198,3 +198,31 @@
                          (enchiridion.errors:configuration-error (condition) condition))))
         (ok (typep condition 'enchiridion.errors:configuration-error))
         (ok (search "bare" (princ-to-string condition)))))))
+
+;;;; Pause, resume, and the drain.
+
+;; The base class carries the flag and accepts the pause, because a channel with
+;; no admission cut of its own cannot invent one. What it must not do is look
+;; paused while nothing happened, so the flag is the whole of the default.
+
+(deftest a-channel-with-no-pause-of-its-own-accepts-one ()
+  (let ((channel (make-bare-channel :name "bare")))
+    (testing "the pause is accepted and recorded, and reports nothing"
+      (multiple-value-bind (report ok-p)
+          (enchiridion.channel:channel-pause channel)
+        (ok ok-p)
+        (ok (equal "" report))
+        (ok (enchiridion.channel:channel-paused-p channel))))
+    (testing "the state is left alone, so a channel can stay :live while paused"
+      (ok (eq :stopped (enchiridion.channel:channel-state channel))))
+    (testing "resume clears it the same way"
+      (multiple-value-bind (report ok-p)
+          (enchiridion.channel:channel-resume channel)
+        (ok ok-p)
+        (ok (equal "" report))
+        (ok (null (enchiridion.channel:channel-paused-p channel)))))
+    (testing "and a channel with no bookkeeping has nothing to drain"
+      (ok (enchiridion.channel:channel-drained-p channel)))))
+
+(deftest the-pause-flag-starts-clear ()
+  (ok (null (enchiridion.channel:channel-paused-p (make-stub-channel)))))

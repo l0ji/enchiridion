@@ -72,6 +72,36 @@ In `/health`, `assertion_deriver` shows whether the running service loaded the
 T2 memory deriver. It does not test model requests. `enchiridion memory
 preflight` inspects the CLI process itself, not the running service.
 
+### Token usage
+
+`enchiridion usage` shows cache-token totals and how many calls reported each
+counter. A call that reports zero counts as a report. Old ledger rows and
+providers that omit a counter do not count as reports.
+
+### Pause and drain
+
+Run `enchiridion pause` to close admission, then check `enchiridion health`
+until it says `admission paused: drained`. Already accepted work can finish.
+The HTTP listener stays up. `/health` reports not ready (503) while paused, so
+use a separate process-level liveness check. New turns are refused, and Fluxer
+messages received while paused are not replayed. Run `enchiridion resume` to
+reopen admission.
+
+### Checking multiple instances
+
+Give each supervisor separate state and control directories, and use your
+process manager to start and stop them. From a checkout, list their status files
+without sending control requests:
+
+```sh
+python3 tools/fleet-status.py /srv/agent-a/run /srv/agent-b/run
+```
+
+The check exits 1 if any instance is stale, stopped, or unreadable. It checks
+supervisor status freshness, not model or channel health. For a browser view,
+open [`tools/operator-console.html`](../tools/operator-console.html) and select
+those status files. The page reads local snapshots and cannot control a process.
+
 ### Running CLI commands inside the container
 
 Commands that load `config.lsp` need `ENCHIRIDION_CONFIG` passed explicitly,

@@ -79,6 +79,9 @@ field by field.
 | `:fluxer` | `:enabled` | `nil` | Enable Fluxer gateway under `serve` |
 | `:fluxer` | `:allowed-users` | `nil` | List of allowed string user IDs (empty admits nobody) |
 | `:fluxer` | `:token-env` | `"FLUXER_BOT_TOKEN"` | Env var for bot token |
+| `:fluxer` | `:room-gate` | `nil` | Optional `(guild-id channel-id)` pair for the experimental mention-only room responder |
+| `:fluxer` | `:room-debounce-seconds` | `nil` | Optional quiet period from 1 to 30 seconds before ambient room traffic wakes the bot; other values disable debounce |
+| `:fluxer` | `:room-probe` | `nil` | Optional `(guild-id channel-id)` pair of strings; log the first matching human message without queuing it |
 | `:fluxer` | `:typing-wait-seconds` | `8` | Maximum wait for a typing sender before sending a ready reply (`0` to `30`, `0` disables) |
 | `:fluxer` | `:custom-status` | `t` | Publish a temporary public mood after replies |
 | `:fluxer` | `:custom-status-user` | `nil` | Restrict updates to one allowed user and permit custom text |
@@ -91,6 +94,12 @@ field by field.
 | --- | --- | --- | --- |
 | `:sleep` | `:enabled` | `t` | Run scheduled background ticks during `serve` |
 | `:sleep` | `:interval-seconds` | `900` | Seconds between ticks (invalid values fall back to `900`) |
+| `:sleep` | `:proactive` | `nil` | Allow the sleep agent to send DMs with `message-operator` |
+| `:sleep` | `:proactive-channel` | `"fluxer"` | Outbound channel name for proactive DMs |
+| `:sleep` | `:proactive-target` | `nil` | Explicit DM channel ID; `nil` uses the last inbound DM |
+| `:sleep` | `:quiet-hours` | `(23 8)` | `(start-hour end-hour)` on the operator's clock; `nil` disables |
+| `:sleep` | `:utc-offset` | `nil` | Hours east of UTC (for example `-5` for EST); `nil` uses the local clock |
+| `:sleep` | `:max-proactive-per-day` | `nil` | Optional 24-hour cap on proactive DMs; `nil` disables |
 | `:budget` | `:max-tool-rounds` | `64` | Max tool rounds per interactive or sleep turn |
 | `:budget` | `:max-tokens-per-tick` | `400000` | Background token cap per tick (`nil` disables) |
 | `:budget` | `:max-tokens-per-day` | `40000000` | Rolling 24h token cap checked by background work (`nil` disables) |
@@ -123,6 +132,8 @@ Default `:block-limits`: `(:persona 6000 :operator 1600 :world 3000 :adapt 1200
 | --- | --- | --- |
 | `:enabled` | `t` | Master switch for episodic log and retrieval |
 | `:retrieve` | `t` | Inject retrieved context pack into user messages |
+| `:capture` | `nil` | Save the scrubbed retrieval block and ranking for explicit inspection; non-root only |
+| `:capture-entries` | `200` | Maximum retained capture records, also limited by the file byte cap |
 | `:push` | `nil` | Unfinished proactive retrieval (leave `nil`) |
 | `:push-max-fraction` | `0.5` | Context share reserved for push candidates |
 | `:record-sleep` | `t` | Log sleep and compaction turns |

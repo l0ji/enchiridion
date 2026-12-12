@@ -12,4 +12,5 @@
      (register-memory-tools)
      (register-meta-tools)
      (register-presence-tools)
+     (register-proactive-tools)
      (register-web-tools)))

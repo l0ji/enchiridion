@@ -30,18 +30,17 @@ Return the effective parameter plist."
   "Return recent user/assistant turns for SESSION, oldest first.
 Each is a (ROLE . TEXT) pair, or a (ROLE TEXT TS) list when WITH-TIME is set.
 Bounded by both LIMIT turns and CHARS total characters; excludes :sleep and memory rows."
+  (unless session (return-from conversation-window nil))
   (let ((rows (enchiridion.memory.store:recent-turns
-               store :limit (* 4 (max 1 limit)) :not-channel :sleep))
+               store :limit (* 4 (max 1 limit)) :not-channel :sleep :session session))
         (used 0)
         (taken 0)
         (kept '()))
     (dolist (row rows)
       (let ((role (enchiridion.memory.store:turn-row-role row))
-            (body (or (enchiridion.memory.store:turn-row-body row) ""))
-            (row-session (enchiridion.memory.store:turn-row-session row)))
+            (body (or (enchiridion.memory.store:turn-row-body row) "")))
         (when (and (< taken limit)
                    (member role '("user" "assistant") :test #'string=)
-                   (equal row-session session)
                    (plusp (length body)))
           (if (> (+ used (length body)) chars)
               (return)
@@ -267,11 +266,11 @@ a shorter prefix for ranking)."
         rows)))
 
 (defun select-pack-rows (store cue ranked)
-  "Select final pack rows from RANKED: rerank, cut to :TOP-K, expand neighbours,
-and refresh bodies."
+  "Return final pack rows and the pre-cut reranked order."
   (let* ((rows (rerank-rows ranked cue))
          (k (parameter :top-k *memory-parameters*)))
-    (refresh-pack-bodies store (pack-rows store (subseq rows 0 (min k (length rows)))))))
+    (values (refresh-pack-bodies store (pack-rows store (subseq rows 0 (min k (length rows)))))
+            rows)))
 
 (defun render-pack (rows &key (budget *memory-pack-chars*) cue)
   "Render ROWS as prompt text within BUDGET characters, returning (VALUES text included-rows)
@@ -330,14 +329,15 @@ or NIL. Claims under an episode are drawn from remaining budget after primary re
                                   (generation-id 0) (ts (get-universal-time)))
   "Insert a retrieval prediction row and return its id. OBSERVED stays NULL until
 an external signal arrives."
-  (enchiridion.memory.store:exec
-   store
-   "INSERT INTO retrievals (kind, ref, ts, query_id, cue_type, predicted,
-                            observed, cue, cue_terms, pack_refs, signal,
-                            observed_ts, generation_id)
-      VALUES ('pack', 0, ?, '', 'episodic', ?, NULL, ?, ?, ?, '', NULL, ?)"
-   (list ts predicted cue (or cue-terms "") (or pack-refs "") generation-id))
-  (enchiridion.memory.store:last-row-id store))
+  (enchiridion.memory.store:with-store-lock (store)
+    (enchiridion.memory.store:exec
+     store
+     "INSERT INTO retrievals (kind, ref, ts, query_id, cue_type, predicted,
+                              observed, cue, cue_terms, pack_refs, signal,
+                              observed_ts, generation_id)
+        VALUES ('pack', 0, ?, '', 'episodic', ?, NULL, ?, ?, ?, '', NULL, ?)"
+     (list ts predicted cue (or cue-terms "") (or pack-refs "") generation-id))
+    (enchiridion.memory.store:last-row-id store)))
 
 (defun fuse-semantic-candidates (episodes assertions)
   "Combine EPISODES and ASSERTIONS onto a single RRF lexical scale; returns EPISODES
@@ -432,45 +432,72 @@ GENERATION is :LIVE (default), a specific generation id, or NIL (episodes only).
                               :top-k (if assertions nil top-k))))
           (if assertions (fold-claims rows top-k) rows)))))))
 
+(defconstant +retrieval-ranking-limit+ 32)
+
+(defun retrieval-ranking (ranked reranked selected included)
+  "Return bounded, body-free diagnostics for the pack selection stages."
+  (flet ((refs (rows)
+           (coerce (loop for row in rows repeat +retrieval-ranking-limit+
+                         collect (pack-ref row))
+                   'vector)))
+    (enchiridion.llm::json-object
+     "ranked-count" (length ranked)
+     "ranked" (coerce (loop for row in ranked repeat +retrieval-ranking-limit+
+                            collect (enchiridion.llm::json-object
+                                     "ref" (pack-ref row) "score" (getf row :score)))
+                      'vector)
+     "reranked" (refs reranked)
+     "selected" (refs selected)
+     "included" (refs included)
+     "budget-excluded" (refs (remove-if (lambda (row)
+                                          (member (pack-ref row) included
+                                                  :key #'pack-ref :test #'string=))
+                                        selected)))))
+
 (defun retrieve-for-turn (store text &key (session "default") (channel :cli)
                                           (now (get-universal-time)))
-  "Return (VALUES pack-text retrieval-id), or NIL when disabled, empty, or on error."
+  "Return pack text, retrieval ID and optional ranking metadata, or NIL."
   (when (and store (retrieval-enabled-p))
     (with-memory-usage (store :session session :channel channel)
      (let ((terms (tokenise text))
            (started (get-internal-real-time)))
       (when terms
         (handler-case
-            (let ((rows (retrieve-rows-for-turn
-                         store text
-                         :session session
-                         :channel channel
-                         :now now
-                         ;; A reranker sees a wider pool than the pack keeps.
-                         :top-k (if *memory-reranker*
-                                    (max (parameter :top-k *memory-parameters*)
-                                         (parameter :rerank-pool *memory-parameters*))
-                                    (parameter :top-k *memory-parameters*)))))
+            (let* ((generation (live-generation-id store))
+                   (rows (retrieve-rows-for-turn
+                          store text
+                          :generation generation
+                          :session session
+                          :channel channel
+                          :now now
+                          ;; A reranker sees a wider pool than the pack keeps.
+                          :top-k (if *memory-reranker*
+                                     (max (parameter :top-k *memory-parameters*)
+                                          (parameter :rerank-pool *memory-parameters*))
+                                     (parameter :top-k *memory-parameters*)))))
               (when rows
-                (multiple-value-bind (pack included)
-                    (render-pack (select-pack-rows store text rows) :cue text)
-                  ;; Skip logging if nothing fit past the header.
-                  (when pack
-                    (let* ((refs (format nil "~{~A~^,~}"
-                                         (mapcan #'pack-refs included)))
-                           (id (record-retrieval store
-                                                 :cue text
-                                                 :cue-terms (format nil "~{~A~^ ~}" terms)
-                                                 :predicted nil
-                                                 :pack-refs refs
-                                                 :generation-id (live-generation-id store)
-                                                 :ts now))
-                           (elapsed-ms (round (* 1000 (- (get-internal-real-time) started))
-                                              internal-time-units-per-second)))
-                      (enchiridion.log:log-debug
-                       :memory "retrieved pack id=~A (rows=~D included=~D chars=~D ms=~D)"
-                       id (length rows) (length included) (length pack) elapsed-ms)
-                      (values pack id))))))
+                (multiple-value-bind (selected reranked) (select-pack-rows store text rows)
+                  (multiple-value-bind (pack included) (render-pack selected :cue text)
+                    ;; Skip logging if nothing fit past the header.
+                    (when pack
+                      (let* ((refs (format nil "~{~A~^,~}"
+                                           (mapcan #'pack-refs included)))
+                             (id (record-retrieval store
+                                                   :cue text
+                                                   :cue-terms (format nil "~{~A~^ ~}" terms)
+                                                   :predicted nil
+                                                   :pack-refs refs
+                                                   :generation-id generation
+                                                   :ts now))
+                             (elapsed-ms (round (* 1000 (- (get-internal-real-time) started))
+                                                internal-time-units-per-second)))
+                        (enchiridion.log:log-debug
+                         :memory "retrieved pack id=~A (rows=~D included=~D chars=~D ms=~D)"
+                         id (length rows) (length included) (length pack) elapsed-ms)
+                        (values pack id
+                                (when *retrieval-capture-p*
+                                  (ignore-errors
+                                    (retrieval-ranking rows reranked selected included))))))))))
           (enchiridion.errors:schema-error () nil)
           (error (c)
             (format *error-output*
@@ -487,6 +514,390 @@ GENERATION is :LIVE (default), a specific generation id, or NIL (episodes only).
             "UPDATE retrievals SET observed = ?, observed_ts = ?, signal = ?
               WHERE id = ?"
             (list observed ts signal retrieval-id)))))
+
+;;;; Exact retrieval-block capture.
+;;
+;; Off by default. The kernel queues the scrubbed block it is about to send on
+;; a turn's first backend call; a writer thread appends it to a private JSONL
+;; file. The queue keeps disk latency off the inference path. Capture refuses
+;; to run as root, through a symlink, or in a directory that is not private,
+;; and a refusal leaves the turn untouched.
+
+(defvar *retrieval-capture-file* nil
+  "When non-NIL, the file captures are written to rather than the agent's
+private path. Tests bind it to keep scratch out of the working directory.")
+
+(defparameter +retrieval-capture-queue-limit+ 64
+  "Captures that may wait for the writer before the oldest is dropped.")
+
+(defparameter +retrieval-capture-version+ 2
+  "The record shape version written into each capture line.")
+
+(defparameter +retrieval-capture-file-max-bytes+ (* 2 1024 1024)
+  "Hard byte bound for one capture file. Older lines are dropped to fit.")
+
+(defparameter +retrieval-capture-line-max-bytes+ (* 128 1024)
+  "A capture line larger than this is skipped rather than truncated.")
+
+(defparameter +retrieval-capture-counts-limit+ 8
+  "Distinct capture paths whose line counts are cached at once.")
+
+(defstruct (retrieval-capture-item (:constructor make-retrieval-capture-item))
+  (path #p"" :type pathname)
+  (line "" :type string)
+  (max-entries 200 :type integer)
+  (max-bytes +retrieval-capture-file-max-bytes+ :type integer))
+
+(defvar *retrieval-capture-queue* '()
+  "Captures waiting for the writer, oldest first.")
+
+(defvar *retrieval-capture-lock*
+  (bordeaux-threads:make-lock "enchiridion retrieval capture"))
+
+(defvar *retrieval-capture-ready*
+  (bordeaux-threads:make-condition-variable
+   :name "enchiridion retrieval capture ready")
+  "Wakes the writer when a capture is queued.")
+
+(defvar *retrieval-capture-drained*
+  (bordeaux-threads:make-condition-variable
+   :name "enchiridion retrieval capture drained")
+  "Wakes FLUSH when the writer has finished a batch.")
+
+(defvar *retrieval-capture-writing-p* nil
+  "True while the writer is appending a batch; FLUSH waits for it.")
+
+(defvar *retrieval-capture-thread* nil
+  "The writer thread, started on the first capture.")
+
+(defvar *retrieval-capture-counts* (make-hash-table :test #'equal)
+  "Lines already in each capture file, so retention is checked without a read.")
+
+(defun retrieval-capture-database (path)
+  "Return PATH as the absolute namestring capture records and trace compares."
+  (when path
+    (let ((pathname (pathname path)))
+      (namestring (or (probe-file pathname) pathname)))))
+
+(defun retrieval-capture-path (&optional directory)
+  "Return DIRECTORY/private/retrieval-capture.jsonl, or the default agent's."
+  (merge-pathnames
+   (make-pathname :directory '(:relative "private")
+                  :name "retrieval-capture" :type "jsonl")
+   (uiop:ensure-directory-pathname
+    (or directory (enchiridion:agent-directory)))))
+
+(defun capture-uid ()
+  "Return the effective uid, or NIL when it cannot be read."
+  (handler-case (enchiridion.compat:process-uid)
+    (error () nil)))
+
+(defun capture-allowed-p (&optional (uid (capture-uid)))
+  "Return T when UID, by default the effective uid, is readable and not root."
+  (and uid (plusp uid)))
+
+(defun capture-agent-directory-p (directory)
+  "Return T when DIRECTORY is a real directory owned by this process, or NIL."
+  (or (null directory)
+      (let ((uid (capture-uid)))
+        (and uid
+             (eq :directory (enchiridion.compat:file-kind directory))
+             (eql uid (enchiridion.compat:file-owner directory))))))
+
+(defun private-capture-directory-p (directory)
+  "Return T when DIRECTORY is a real directory owned by us with mode 0700."
+  (let ((uid (capture-uid)))
+    (and uid
+         (eq :directory (enchiridion.compat:file-kind directory))
+         (eql uid (enchiridion.compat:file-owner directory))
+         (eql #o700 (enchiridion.compat:file-mode directory)))))
+
+(defun private-capture-file-p (path)
+  "Return T when PATH is a regular file owned by us with mode 0600."
+  (let ((uid (capture-uid)))
+    (and uid
+         (eq :file (enchiridion.compat:file-kind path))
+         (eql uid (enchiridion.compat:file-owner path))
+         (eql #o600 (enchiridion.compat:file-mode path)))))
+
+(defun ensure-capture-directory (path)
+  "Return T when PATH's parent is a private directory, creating it when absent.
+An existing path is checked as it is; its mode is never changed."
+  (let ((directory (make-pathname :name nil :type nil :defaults path)))
+    (cond
+      ((probe-file directory) (private-capture-directory-p directory))
+      (t (handler-case
+             (progn
+               (enchiridion.compat:make-directory directory :mode #o700)
+               (private-capture-directory-p directory))
+           (error () nil))))))
+
+(defun retrieval-capture-line (text retrieval-id session channel db now ranking)
+  "Return one JSON line holding TEXT and its retrieval metadata."
+  (let ((object (make-hash-table :test #'equal)))
+    (setf (gethash "version" object) +retrieval-capture-version+
+          (gethash "id" object) (or retrieval-id 0)
+          (gethash "db" object) (or db "")
+          (gethash "ts" object) now
+          (gethash "session" object) (or session "")
+          (gethash "channel" object)
+          (if channel (string-downcase (string channel)) "")
+          (gethash "chars" object) (length text)
+          (gethash "text" object) text)
+    (when ranking (setf (gethash "ranking" object) ranking))
+    (com.inuoe.jzon:stringify object)))
+
+(defun capture-file-size (path)
+  "Return PATH's size in bytes, or NIL when it cannot be read."
+  (handler-case
+      (with-open-file (stream path :direction :input
+                                   :element-type '(unsigned-byte 8)
+                                   :if-does-not-exist nil)
+        (and stream (file-length stream)))
+    (error () nil)))
+
+(defun capture-file-line-count (path max-bytes)
+  "Return PATH's line count when it is at most MAX-BYTES.
+A larger file returns MOST-POSITIVE-FIXNUM so the caller compacts it."
+  (let ((size (capture-file-size path)))
+    (cond
+      ((null size) 0)
+      ((> size max-bytes) most-positive-fixnum)
+      (t (handler-case
+             (with-open-file (stream path :direction :input
+                                          :external-format :utf-8)
+               (loop for line = (read-line stream nil nil)
+                     while line count 1))
+           (error () most-positive-fixnum))))))
+
+(defun capture-tail-lines (path max-bytes)
+  "Return the complete lines in PATH's last MAX-BYTES, oldest first.
+The read is bounded by MAX-BYTES and drops a partial first line."
+  (handler-case
+      (with-open-file (stream path :direction :input
+                                   :element-type '(unsigned-byte 8)
+                                   :if-does-not-exist nil)
+        (when stream
+          (let* ((size (file-length stream))
+                 (start (max 0 (- size max-bytes))))
+            (file-position stream start)
+            (let* ((octets (make-array (- size start)
+                                       :element-type '(unsigned-byte 8)))
+                   (read (read-sequence octets stream)))
+              (setf octets (subseq octets 0 read))
+              (let ((text (enchiridion.compat:decode-utf8-lenient octets)))
+                (when (plusp start)
+                  (let ((newline (position #\Newline text)))
+                    (setf text (if newline (subseq text (1+ newline)) ""))))
+                (remove-if (lambda (line) (zerop (length line)))
+                           (uiop:split-string text
+                                              :separator '(#\Newline))))))))
+    (error () '())))
+
+(defun fit-capture-lines (lines max-entries max-bytes)
+  "Return the newest of LINES that fit MAX-ENTRIES and MAX-BYTES, oldest first."
+  (let ((kept '())
+        (total 0)
+        (count 0))
+    (loop for line in (reverse lines)
+          for size = (+ 1 (length (enchiridion.compat:encode-utf8 line)))
+          while (and (< count max-entries)
+                     (<= (+ total size) max-bytes))
+          do (push line kept)
+             (incf total size)
+             (incf count)
+          finally (return kept))))
+
+(defun compact-retrieval-capture-file (path max-entries max-bytes)
+  "Rewrite PATH with the newest lines that fit MAX-ENTRIES and MAX-BYTES.
+Return the number of lines kept, or NIL when the rewrite failed or the file
+could not be measured."
+  (let ((size (capture-file-size path)))
+    (when size
+      (let* ((kept (fit-capture-lines (capture-tail-lines path max-bytes)
+                                      max-entries max-bytes))
+             (directory (make-pathname :name nil :type nil :defaults path))
+             (temporary (merge-pathnames
+                         (format nil "retrieval-capture.jsonl.new.~D.~D"
+                                 (enchiridion.compat:process-id)
+                                 (get-internal-real-time))
+                         directory))
+             (renamed-p nil))
+        (handler-case
+            (unwind-protect
+                 (progn
+                   (let ((stream (enchiridion.compat:open-append-stream
+                                  temporary :mode #o600 :nofollow t)))
+                     (unwind-protect
+                          (dolist (line kept) (write-line line stream))
+                       (close stream)))
+                   (uiop:rename-file-overwriting-target temporary path)
+                   (setf renamed-p t)
+                   (length kept))
+              (unless renamed-p
+                (ignore-errors (delete-file temporary))))
+          (error () nil))))))
+
+(defun write-retrieval-capture-line (path line)
+  "Append LINE to PATH when PATH is, or can be created as, a private file.
+Return T only when the line was written."
+  (handler-case
+      (let* ((exists (probe-file path))
+             (stream (enchiridion.compat:open-append-stream
+                      path :mode (unless exists #o600) :nofollow t)))
+        (unwind-protect
+             (when (private-capture-file-p path)
+               (write-line line stream)
+               t)
+          (close stream)))
+    (error () nil)))
+
+(defun store-retrieval-capture (item)
+  "Append ITEM to its file, trimming it to the bounded newest records."
+  (unless (and (capture-allowed-p)
+               (ensure-capture-directory (retrieval-capture-item-path item)))
+    (return-from store-retrieval-capture nil))
+  (let* ((path (retrieval-capture-item-path item))
+         (key (namestring path))
+         (max-entries (retrieval-capture-item-max-entries item))
+         (max-bytes (retrieval-capture-item-max-bytes item))
+         (count (gethash key *retrieval-capture-counts*)))
+    (unless count
+      (when (>= (hash-table-count *retrieval-capture-counts*)
+                +retrieval-capture-counts-limit+)
+        (clrhash *retrieval-capture-counts*))
+      (setf count (capture-file-line-count path max-bytes)
+            (gethash key *retrieval-capture-counts*) count))
+    (unless (write-retrieval-capture-line path (retrieval-capture-item-line item))
+      (return-from store-retrieval-capture nil))
+    (incf count)
+    (when (or (> count max-entries)
+              (> (or (capture-file-size path) 0) max-bytes))
+      (let ((kept (compact-retrieval-capture-file path max-entries max-bytes)))
+        (when kept (setf count kept))))
+    (setf (gethash key *retrieval-capture-counts*) count)
+    t))
+
+(defun retrieval-capture-writer ()
+  "Append queued captures until the process ends. Never signals."
+  (loop
+    (let ((batch '()))
+      (bordeaux-threads:with-lock-held (*retrieval-capture-lock*)
+        (loop while (null *retrieval-capture-queue*)
+              do (bordeaux-threads:condition-wait
+                  *retrieval-capture-ready* *retrieval-capture-lock*))
+        (setf batch *retrieval-capture-queue*
+              *retrieval-capture-queue* '()
+              *retrieval-capture-writing-p* t))
+      (unwind-protect
+           (dolist (item batch)
+             (handler-case
+                 (store-retrieval-capture item)
+               (error (condition)
+                 (enchiridion.log:log-warn
+                  :memory "retrieval capture write failed: ~A" condition))))
+        (bordeaux-threads:with-lock-held (*retrieval-capture-lock*)
+          (setf *retrieval-capture-writing-p* nil)
+          (bordeaux-threads:condition-notify *retrieval-capture-drained*))))))
+
+(declaim (ftype (function (string &key (:retrieval-id t) (:session t)
+                                    (:channel t) (:directory t) (:db t)
+                                     (:now t) (:ranking (or null hash-table)))
+                            boolean)
+                 capture-retrieval-block))
+
+(defun capture-retrieval-block (text &key retrieval-id session channel directory
+                                        db (now (get-universal-time)) ranking)
+  "Queue TEXT, a turn's exact scrubbed retrieval block, when capture is enabled.
+Returns T when queued. Never signals and never touches a provider. Capture is
+refused as root, in a directory this process does not own, and through a
+symlink or a file that is not private."
+  (when (and *retrieval-capture-p*
+             (stringp text) (plusp (length text))
+             (capture-allowed-p)
+             (capture-agent-directory-p directory))
+    (handler-case
+        (let* ((safe-text (enchiridion.llm.secrets:scrub text))
+               (path (pathname (or *retrieval-capture-file*
+                                   (retrieval-capture-path directory)))))
+          (if (or (> (length safe-text) +retrieval-capture-line-max-bytes+)
+                  (> (length (enchiridion.compat:encode-utf8 safe-text))
+                     +retrieval-capture-line-max-bytes+))
+              (progn
+                (enchiridion.log:log-debug
+                 :memory "retrieval capture skipped: the block is too large")
+                nil)
+              (let ((line (retrieval-capture-line
+                            safe-text retrieval-id session channel db now ranking)))
+                (if (> (length (enchiridion.compat:encode-utf8 line))
+                       +retrieval-capture-line-max-bytes+)
+                    (progn
+                      (enchiridion.log:log-debug
+                       :memory "retrieval capture skipped: the JSON line is too large")
+                      nil)
+                    (let ((item (make-retrieval-capture-item
+                                 :path path :line line
+                                 :max-entries (max 1 *retrieval-capture-entries*)
+                                 :max-bytes +retrieval-capture-file-max-bytes+)))
+                      (bordeaux-threads:with-lock-held (*retrieval-capture-lock*)
+                        (when (>= (length *retrieval-capture-queue*)
+                                  +retrieval-capture-queue-limit+)
+                          (pop *retrieval-capture-queue*))
+                        (setf *retrieval-capture-queue*
+                              (nconc *retrieval-capture-queue* (list item)))
+                        (unless (and *retrieval-capture-thread*
+                                     (bordeaux-threads:thread-alive-p
+                                      *retrieval-capture-thread*))
+                          (setf *retrieval-capture-thread*
+                                (bordeaux-threads:make-thread
+                                 #'retrieval-capture-writer
+                                 :name "enchiridion retrieval capture"))))
+                      (bordeaux-threads:condition-notify *retrieval-capture-ready*)
+                      t)))))
+      (error (condition)
+        (enchiridion.log:log-warn :memory "retrieval capture was not queued: ~A"
+                                  condition)
+        nil))))
+
+(defun flush-retrieval-captures (&key (timeout 5))
+  "Wait until every queued capture is written, or TIMEOUT seconds pass.
+Return T when the queue drained."
+  (let ((deadline (+ (get-internal-real-time)
+                     (* timeout internal-time-units-per-second))))
+    (loop
+      (bordeaux-threads:with-lock-held (*retrieval-capture-lock*)
+        (when (and (null *retrieval-capture-queue*)
+                   (not *retrieval-capture-writing-p*))
+          (return-from flush-retrieval-captures t))
+        (let ((remaining (- deadline (get-internal-real-time))))
+          (when (<= remaining 0)
+            (return-from flush-retrieval-captures nil))
+          (bordeaux-threads:condition-wait
+           *retrieval-capture-drained* *retrieval-capture-lock*
+           :timeout (/ remaining internal-time-units-per-second)))))))
+
+(declaim (ftype (function (t integer t integer) (or null hash-table))
+                read-retrieval-capture))
+
+(defun read-retrieval-capture (path retrieval-id db ts)
+  "Return the capture whose retrieval ID, database, and timestamp all match.
+Return NIL when any of the three differs. Never signals, and refuses a file
+larger than the writer's hard bound."
+  (let ((size (capture-file-size path)))
+    (when (and size (<= size +retrieval-capture-file-max-bytes+))
+      (handler-case
+          (with-open-file (stream path :direction :input :external-format :utf-8
+                                       :if-does-not-exist nil)
+            (when stream
+              (loop for line = (read-line stream nil nil)
+                    while line
+                    for object = (ignore-errors (com.inuoe.jzon:parse line))
+                    when (and (hash-table-p object)
+                              (eql retrieval-id (gethash "id" object))
+                              (equal db (gethash "db" object))
+                              (eql ts (gethash "ts" object)))
+                      return object)))
+        (error () nil)))))
 
 (defun graph-terms-on-p (&optional (parameters *memory-parameters*))
   "Return T when :SPREAD-WEIGHT or :DISTINCT-WEIGHT is positive and requires the link graph."
@@ -542,6 +953,13 @@ plus this is the universal time the store keeps.")
 NIL when it is not one turn. BODY may be spelled content, as most exports do."
   (let ((object (ignore-errors (com.inuoe.jzon:parse line))))
     (when (hash-table-p object)
+      (let ((source (gethash "source" object)))
+        (when (and (hash-table-p source)
+                   (member (gethash "kind" source)
+                           '("codex-rollout" "enchiridion-episodes") :test #'equal))
+          (error 'enchiridion.errors:configuration-error
+                 :key :import
+                 :detail "Conversation previews cannot be imported as trusted transcripts.")))
       (let ((session (gethash "session" object))
             (role (gethash "role" object))
             (body (or (gethash "body" object) (gethash "content" object)))
@@ -598,6 +1016,7 @@ This is read-only and never signals on a missing table."
         (list :enabled (enabled-p)
               :retrieve (retrieval-enabled-p)
               :push (push-enabled-p)
+              :capture (not (null *retrieval-capture-p*))
               :episodes (row-count "SELECT COUNT(*) AS n FROM episodes")
               :retrievals (row-count "SELECT COUNT(*) AS n FROM retrievals")
               :generations (row-count "SELECT COUNT(*) AS n FROM generations")

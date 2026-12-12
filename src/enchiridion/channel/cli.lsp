@@ -362,7 +362,7 @@ here: their handlers own that refusal."
      "memory" "sessions" "journey" "undo" "tasks")
     ("Tools, skills, and providers" "skills" "tools" "providers" "secrets"
      "usage" "budget")
-    ("Supervisor and diagnostics" "health" "reload" "channels" "heartbeat"
+    ("Supervisor and diagnostics" "health" "pause" "resume" "reload" "channels" "heartbeat"
      "doctor" "check" "version" "help"))
   "Display order and section headings for `help`.")
 
@@ -394,6 +394,7 @@ here: their handlers own that refusal."
     ("memory"
      ("memory <query...>" "Full-text search over saved memories and past turns.")
      ("memory status" "Show episode counts, live generation, and retrieval switches.")
+     ("memory trace [id [--show-pack]]" "List recent retrievals or show references; --show-pack prints the exact captured block.")
      ("memory preflight" "Check T2 promotion readiness without building a candidate.")
      ("memory candidates" "List all generations and their gate verdicts.")
      ("memory gates <id>" "Show gate check results for generation ID.")
@@ -442,8 +443,12 @@ here: their handlers own that refusal."
      ("doctor" "Check git, config.lsp, configured provider keys, and the tool broker."))
     ("health"
      ("health" "Show the running supervisor's status, channels, and heartbeat."))
-    ("reload"
-     ("reload" "Ask the running supervisor to verify and hot-reload plugins and skills."))
+    ("pause"
+      ("pause" "Refuse new work and let admitted work finish."))
+     ("resume"
+      ("resume" "Reopen supervisor admission."))
+     ("reload"
+      ("reload" "Ask the running supervisor to verify and hot-reload plugins and skills."))
     ("channels"
      ("channels [list]" "List supervised channels and their states (default).")
      ("channels enable <name>" "Start a channel on the running supervisor.")
@@ -697,7 +702,7 @@ left off the slash, and the REPL says so instead of spending a turn on it."
 (defparameter +repl-eof-seconds+ 30
   "Seconds to let queued work finish after the input closes.")
 
-(defparameter +repl-live-commands+ '("stop" "quit" "who" "help")
+(defparameter +repl-live-commands+ '("stop" "quit" "who" "help" "health" "pause" "resume")
   "Commands the interactive REPL keeps for the operator while a turn runs.")
 
 (defstruct (repl-turn (:constructor make-repl-turn))
@@ -715,6 +720,7 @@ left off the slash, and the REPL says so instead of spending a turn on it."
   (active nil :type (or null repl-turn))
   (queued nil :type list)                 ; later turns, oldest first
   (queued-count 0 :type integer)
+  (paused-p nil :type boolean)
   (stopping-p nil :type boolean)
   (stopped-p nil :type boolean)
   (reading-p nil :type boolean)           ; READ-LINE is waiting for input
@@ -751,6 +757,8 @@ left off the slash, and the REPL says so instead of spending a turn on it."
     (bordeaux-threads:with-lock-held ((repl-state-lock state))
       (let ((active (repl-state-active state)))
         (cond
+          ((or (repl-state-paused-p state) (repl-state-stopping-p state))
+           (values :rejected "not accepted: terminal admission is closed."))
           ((and active
                 (not (repl-turn-cancelled-p active))
                 (not (repl-turn-sealed-p active))
@@ -1090,12 +1098,16 @@ follow-up while a turn is open, and a later turn otherwise."
                    (when line (say "~A" line)))
                  0))))))))
 
-(declaim (ftype (function (t t function) (values t t)) run-interactive-repl))
+(declaim (ftype (function (t t function &optional repl-state) (values t t))
+                run-interactive-repl))
 
-(defun run-interactive-repl (input output responder)
+(defun run-interactive-repl (input output responder &optional (state (make-repl-state)))
   "Run the REPL with RESPONDER on a worker thread. Return the result and worker."
-  (let* ((state (make-repl-state :responder responder))
-         (thread (bordeaux-threads:make-thread
+  (bordeaux-threads:with-lock-held ((repl-state-lock state))
+    (setf (repl-state-responder state) responder
+          (repl-state-stopping-p state) nil
+          (repl-state-stopped-p state) nil))
+  (let ((thread (bordeaux-threads:make-thread
                   (lambda ()
                     (let ((*standard-output* output))
                       (run-repl-worker state output)))
@@ -1161,11 +1173,13 @@ follow-up while a turn is open, and a later turn otherwise."
       (when (eq result :quit)
         (return :quit)))))
 
-(declaim (ftype (function (&key (:context t) (:input t) (:output t)) t) run-repl))
+(declaim (ftype (function (&key (:context t) (:input t) (:output t) (:state (or null repl-state))) t)
+                run-repl))
 
 (defun run-repl (&key (context *command-context*)
                       (input *standard-input*)
-                      (output *standard-output*))
+                      (output *standard-output*)
+                      state)
   "Read lines from INPUT and evaluate each until /quit or EOF.
 
 With RESPOND-INTERACTIVE in CONTEXT, one turn runs on a worker thread while the
@@ -1178,7 +1192,7 @@ process."
         (*standard-output* output))
     (let ((responder (command-context-respond-interactive context)))
       (if responder
-          (run-interactive-repl input output responder)
+          (run-interactive-repl input output responder (or state (make-repl-state)))
           (values (run-synchronous-repl input output) nil)))))
 
 ;;;; The handlers.
@@ -1420,6 +1434,70 @@ file a block is backed by."
       ((getf report :ready-p) (say "instruments ready"))
       (t (say "waiting for rarity scores")))))
 
+(declaim (ftype (function (list) integer) cmd-memory-trace))
+
+(defun cmd-memory-trace (arguments)
+  "Inspect recorded retrieval metadata without opening the writable store."
+  (let* ((raw-id (first arguments))
+         (flags (rest arguments))
+         (show-pack-p (and flags (member "--show-pack" flags :test #'string=)))
+         (id (and raw-id (parse-integer raw-id :junk-allowed t))))
+    (when (or (and flags (not (equal flags '("--show-pack"))))
+              (and raw-id
+                   (not (and id (<= 1 id (1- (expt 2 63)))
+                             (every #'digit-char-p raw-id)))))
+      (say "Usage: ~A trace [id [--show-pack]]" (command-label "memory"))
+      (return-from cmd-memory-trace 2))
+    (let* ((config (command-context-config (context)))
+           (path (or (and config (enchiridion:config-memory-db config))
+                     (enchiridion.memory.store:default-store-path (context-directory))))
+           (database
+             (enchiridion.memory:retrieval-capture-database
+              (merge-pathnames path (uiop:getcwd))))
+           (sql (if id
+                    (format nil "SELECT id, ts, generation_id, pack_refs, observed
+                                  FROM retrievals WHERE id = ~D AND kind = 'pack'" id)
+                    "SELECT id, ts, generation_id FROM retrievals
+                       WHERE kind = 'pack' ORDER BY id DESC LIMIT 20")))
+      (unless (probe-file database)
+        (say "No memory store at ~A." database)
+        (return-from cmd-memory-trace 1))
+      (handler-case
+          (let* ((json (uiop:run-program (list "sqlite3" "-batch" "-init" "/dev/null"
+                                              "-readonly" "-json" database sql)
+                                         :output :string :error-output :string))
+                 (rows (unless (zerop (length json)) (com.inuoe.jzon:parse json))))
+            (when (zerop (length rows))
+              (if id (say "No retrieval ~D." id) (say "No recorded retrievals."))
+              (return-from cmd-memory-trace (if id 1 0)))
+            (map nil (lambda (row)
+                       (say "~D  generation ~D  time ~D"
+                            (gethash "id" row) (gethash "generation_id" row)
+                            (gethash "ts" row))
+                       (when id
+                         (say "References: ~A" (gethash "pack_refs" row))
+                         (let ((observed (gethash "observed" row)))
+                           (when (integerp observed) (say "Observed: ~D" observed)))
+                         (when show-pack-p
+                           (let ((capture
+                                   (enchiridion.memory:read-retrieval-capture
+                                    (enchiridion.memory:retrieval-capture-path
+                                     (context-directory))
+                                    id database (gethash "ts" row))))
+                             (if capture
+                                 (progn
+                                   (say "Captured block:")
+                                   (say "~A" (gethash "text" capture))
+                                   (let ((ranking (gethash "ranking" capture)))
+                                     (when (hash-table-p ranking)
+                                       (say "Ranking: ~A" (enchiridion.llm:stringify ranking)))))
+                                 (say "No captured block matches this retrieval."))))))
+                 rows)
+            0)
+        (error ()
+          (say "Could not read retrievals from ~A." database)
+          1)))))
+
 (declaim (ftype (function (list) integer) cmd-memory))
 
 (defun cmd-memory (arguments)
@@ -1427,6 +1505,8 @@ file a block is backed by."
 The first argument selects an action when it is STATUS, BUILD, IMPORT,
 PREFLIGHT, CANDIDATES, GATES, PROMOTE, REGATE, ROLLBACK or CANARIES.
 Anything else is a search query, so the common call keeps working."
+  (when (string-equal (first arguments) "trace")
+    (return-from cmd-memory (cmd-memory-trace (rest arguments))))
   (let ((missing (require-store "memory")))
     (if missing
         missing
@@ -1435,8 +1515,8 @@ Anything else is a search query, so the common call keeps working."
           (cond
             ((string= action "status")
              (let ((status (enchiridion.memory:memory-status store)))
-               (dolist (key '(:enabled :retrieve :push :episodes :retrievals
-                              :generations :live-generation
+               (dolist (key '(:enabled :retrieve :push :capture :episodes
+                              :retrievals :generations :live-generation
                               :cue-index :canaries))
                  (say "~(~A~): ~A" key (getf status key))))
              0)
@@ -1653,11 +1733,12 @@ in two shifts every number after it."
         (progn
           ;; One line per group, built as a string and printed with ~A: a model
           ;; name is text a provider chose, and text is never a format control.
-          (say "  ~A" (format nil "~12A ~10@A ~10@A ~11@A ~12@A ~6@A"
-                              key "input" "output" "cache read" "cache write" "calls"))
+          (say "  ~A" (format nil "~12A ~10@A ~10@A ~11@A ~12@A ~6@A  ~A"
+                              key "input" "output" "cache read" "cache write" "calls"
+                              "reported (read/write)"))
           (dolist (row rows)
             (say "  ~A"
-                 (format nil "~12A ~10D ~10D ~11D ~12D ~6D"
+                 (format nil "~12A ~10D ~10D ~11D ~12D ~6D  ~D/~D"
                          ;; A model name is a provider's text and can contain a
                          ;; newline, which would break the table into two lines
                          ;; and shift every number after it.
@@ -1666,7 +1747,9 @@ in two shifts every number after it."
                                                              :keyword))))
                          (getf row :input) (getf row :output)
                          (getf row :cache-read) (getf row :cache-write)
-                         (getf row :calls)))))
+                         (getf row :calls)
+                         (or (getf row :cache-read-reports) 0)
+                         (or (getf row :cache-write-reports) 0)))))
         (say "  the ledger is empty.")))
   nil)
 
@@ -1993,6 +2076,8 @@ process."
   (say "supervisor pid ~A, generation ~A."
        (enchiridion.supervisor:status-pid status)
        (enchiridion.supervisor:status-generation status))
+  (when (and (hash-table-p status) (eq t (gethash "paused" status)))
+    (say "admission paused: ~:[draining~;drained~]." (eq t (gethash "drained" status))))
   (let ((report (enchiridion.supervisor:status-report status)))
     (when report (say "~A" report)))
   (let ((writes (enchiridion.supervisor:status-writes status)))
@@ -2036,6 +2121,15 @@ answer before: unattended work either happened, or said why it did not."
       (return-from cmd-health 1))
     (report-health status)
     0))
+
+(declaim (ftype (function (string) function) make-control-command))
+
+(defun make-control-command (verb)
+  (lambda (arguments)
+    (declare (ignore arguments))
+    (multiple-value-bind (status state detail)
+        (enchiridion.supervisor:request-control verb)
+      (report-control-state verb status state detail))))
 
 (declaim (ftype (function (list) integer) cmd-reload))
 
@@ -2188,7 +2282,8 @@ Each row is (name min-args max-args handler summary requirements)."
          '(:default (:directory)))
    (list "memory" 1 nil #'cmd-memory "Search memory or manage episodic generations"
          '(:default (:config :store)
-           :actions (("preflight" . (:config :directory :secrets :store :backend))
+           :actions (("trace" . (:config))
+                     ("preflight" . (:config :directory :secrets :store :backend))
                      ("build" . (:config :directory :secrets :store :backend))
                      ("promote" . (:config :directory :secrets :store :backend))
                      ("regate" . (:config :directory :secrets :store :backend)))))
@@ -2220,6 +2315,10 @@ Each row is (name min-args max-args handler summary requirements)."
          '(:default ()))
    (list "health" 0 0 #'cmd-health "Show running supervisor status"
          '(:default ()))
+   (list "pause" 0 0 (make-control-command "pause") "Pause new supervisor work"
+          '(:default ()))
+   (list "resume" 0 0 (make-control-command "resume") "Reopen supervisor admission"
+          '(:default ()))
    (list "reload" 0 0 #'cmd-reload "Verify and hot-reload plugins and skills"
          '(:default ()))
    (list "channels" 0 2 #'cmd-channels "List, enable, replace, or disable channels"
@@ -2240,6 +2339,7 @@ requirements); COMMAND-REQUIREMENTS reads the last element.")
 (defclass cli-channel (enchiridion.channel:channel)
   ((context :accessor cli-channel-context :initarg :context :initform nil :type t
             :documentation "The command context the REPL reads.")
+   (repl-state :reader cli-channel-repl-state :initform (make-repl-state))
    (output :accessor cli-channel-output :initarg :output :initform *standard-output* :type t
            :documentation "The stream command output and the REPL prompt go to."))
   (:documentation
@@ -2269,10 +2369,32 @@ other channel."))
         (enchiridion.channel:channel-state channel) :live)
   (unwind-protect
        (run-repl :context (cli-channel-context channel)
-                 :output (cli-channel-output channel))
+                 :output (cli-channel-output channel)
+                 :state (cli-channel-repl-state channel))
     (setf (enchiridion.channel:channel-live-p channel) nil
           (enchiridion.channel:channel-state channel) :stopped))
   channel)
+
+(defmethod enchiridion.channel:channel-pause ((channel cli-channel))
+  (when (and (enchiridion.channel:channel-live-p channel)
+             (not (command-context-respond-interactive (cli-channel-context channel))))
+    (return-from enchiridion.channel:channel-pause
+      (values "synchronous terminal has no admission gate" nil)))
+  (let ((state (cli-channel-repl-state channel)))
+    (bordeaux-threads:with-lock-held ((repl-state-lock state))
+      (setf (repl-state-paused-p state) t
+            (enchiridion.channel:channel-paused-p channel) t)))
+  (values "" t))
+
+(defmethod enchiridion.channel:channel-resume ((channel cli-channel))
+  (let ((state (cli-channel-repl-state channel)))
+    (bordeaux-threads:with-lock-held ((repl-state-lock state))
+      (setf (repl-state-paused-p state) nil
+            (enchiridion.channel:channel-paused-p channel) nil)))
+  (values "" t))
+
+(defmethod enchiridion.channel:channel-drained-p ((channel cli-channel))
+  (not (repl-busy-p (cli-channel-repl-state channel))))
 
 (defmethod enchiridion.channel:channel-stop ((channel cli-channel))
   "Mark CHANNEL stopped and return it."

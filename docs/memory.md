@@ -72,9 +72,45 @@ enchiridion undo 1        # revert the latest commit
   episode-ID]` tags. The agent can fetch full bodies with the `search` tool.
 - **Inspecting and searching:** `enchiridion memory "query"` searches saved
   memories and turns directly in SQLite (no LLM call). `enchiridion memory
-  status` shows counts and switches.
+  status` shows counts and switches. `enchiridion memory trace` lists recent
+  retrievals; `enchiridion memory trace <id>` shows recorded references, and
+  `--show-pack` prints the exact captured block. These records do not contain a
+  copy of the text sent to the model; opt-in capture stores that separately,
+  below.
 - **Off by default:** `:rerank` (cheap-model reranking) and `:embed` (dense
   vectors) are off by default; `:push` is unfinished and should stay `nil`.
+
+### Exact retrieval capture (opt-in)
+
+Set `(:capture t)` under `:memory` to keep the exact scrubbed retrieval block
+that a turn's first backend call carried. Capture includes bounded reference
+and score metadata for selection, but never the system prompt, history, tool
+results outside the retrieval block, or the operator's message. Each
+capture is one JSON line in `agents/default/private/retrieval-capture.jsonl`,
+created mode 0600 under a directory mode 0700.
+
+The newest `:capture-entries` records are kept (default 200). The file is hard
+capped at 2 MiB, and a capture line larger than 128 KiB is skipped rather than
+cut, so "exact" never becomes "truncated". A background writer appends records;
+a slow disk does not delay inference, and a full queue drops the oldest pending
+record. On orderly exit the process gives queued captures up to one second to
+finish.
+
+Capture refuses to run as root (effective UID 0), through a symlink, in a
+directory this process does not own, or where the directory is not mode 0700 or
+the file is not mode 0600. It never changes an existing path's mode: fix the
+permissions yourself, or remove the path, and the next turn tries again. A
+refusal leaves the turn untouched. The shipped Docker image runs the supervisor
+as root, so capture stays off there even with `(:capture t)`; run the harness as
+the agent user locally to use it.
+
+`enchiridion memory trace <id> --show-pack` prints the captured text when the
+retrieval id, database path, and retrieval timestamp all match; a rebuilt
+database that reuses ids does not normally show an older block. The ranking
+shows the scored pool, reranker order, expanded selections, and which top-level
+entries fit. Each stage lists at most 32 references. Without `--show-pack` the
+trace remains metadata-only. Treat the file as sensitive: it can outlive the
+episodes it quotes and is included in agent backups.
 
 > [!note]
 > Retrieved turns, tool outputs, and claims are **untrusted input**—a relevance

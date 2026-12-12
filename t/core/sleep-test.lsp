@@ -1339,3 +1339,206 @@ for them, so a pass reaches its build."
       (dolist (word '("adapt" "bearing" "emulat" "preference"))
         (testing word
           (ng (search word (string-downcase report))))))))
+
+;;;; Proactive messaging.
+
+(defclass mock-outbound-channel (enchiridion.channel:channel)
+  ((sent :accessor mock-channel-sent :initform nil :type list)))
+
+(defmethod enchiridion.channel:channel-send ((channel mock-outbound-channel) target text
+                                             &key reply-to)
+  (declare (ignore reply-to))
+  (push (cons target text) (mock-channel-sent channel))
+  (list (format nil "msg-~D" (length (mock-channel-sent channel)))))
+
+(defstruct (proactive-test-backend (:constructor make-proactive-test-backend))
+  (calls 0 :type integer)
+  (seen-tools nil :type list)
+  (messages-to-send nil :type list)
+  (tool-results nil :type list))
+
+(defmethod enchiridion.llm:complete ((backend proactive-test-backend) messages
+                                     &key model tools budget)
+  (declare (ignore model budget))
+  (incf (proactive-test-backend-calls backend))
+  (setf (proactive-test-backend-seen-tools backend)
+        (mapcar (lambda (entry) (gethash "name" entry)) tools))
+  (let ((last-tool (find "tool" messages :key #'enchiridion.llm:message-role
+                                         :test #'string= :from-end t)))
+    (when last-tool
+      (push (enchiridion.llm:message-content last-tool)
+            (proactive-test-backend-tool-results backend))))
+  (if (proactive-test-backend-messages-to-send backend)
+      (let ((body (pop (proactive-test-backend-messages-to-send backend))))
+        (enchiridion.llm::%make-completion
+         :text ""
+         :model "proactive-test-model"
+         :input-tokens 10
+         :output-tokens 5
+         :stop-reason "tool_calls"
+         :tool-calls (list (enchiridion.llm::%make-tool-call
+                            :id (format nil "pcall-~D"
+                                        (proactive-test-backend-calls backend))
+                            :name "message-operator"
+                            :arguments (com.inuoe.jzon:stringify
+                                        (let ((h (make-hash-table :test #'equal)))
+                                          (setf (gethash "text" h) body)
+                                          h))))))
+      (enchiridion.llm::%make-completion
+       :text "done"
+       :model "proactive-test-model"
+       :input-tokens 10
+       :output-tokens 5)))
+
+(defmethod enchiridion.llm:model-capabilities ((backend proactive-test-backend))
+  (declare (ignore backend))
+  '(:tools t))
+
+(defmethod enchiridion.llm:backend-name ((backend proactive-test-backend))
+  (declare (ignore backend))
+  "proactive-test")
+
+(deftest quiet-hours-respects-utc-offset-and-midnight-wrap ()
+  ;; 2026-01-15 04:00:00 UTC = 2026-01-14 23:00:00 at UTC-5.
+  (let ((utc-04 (encode-universal-time 0 0 4 15 1 2026 0))
+        ;; 2026-01-15 12:30:00 UTC = 2026-01-15 07:30:00 at UTC-5.
+        (utc-12-30 (encode-universal-time 0 30 12 15 1 2026 0))
+        ;; 2026-01-15 13:00:00 UTC = 2026-01-15 08:00:00 at UTC-5.
+        (utc-13 (encode-universal-time 0 0 13 15 1 2026 0))
+        ;; 2026-01-15 03:59:00 UTC = 2026-01-14 22:59:00 at UTC-5.
+        (utc-03-59 (encode-universal-time 0 59 3 15 1 2026 0)))
+    (ok (enchiridion.kernel:quiet-hours-p '(23 8) :now utc-04 :utc-offset -5))
+    (ok (enchiridion.kernel:quiet-hours-p '(23 8) :now utc-12-30 :utc-offset -5))
+    (ng (enchiridion.kernel:quiet-hours-p '(23 8) :now utc-13 :utc-offset -5))
+    (ng (enchiridion.kernel:quiet-hours-p '(23 8) :now utc-03-59 :utc-offset -5))
+    (ng (enchiridion.kernel:quiet-hours-p nil :now utc-04 :utc-offset -5))
+    (ng (enchiridion.kernel:quiet-hours-p '(8 8) :now utc-13 :utc-offset -5))
+    (testing "same-day range works without midnight wrap"
+      (ok (enchiridion.kernel:quiet-hours-p '(1 7) :now utc-04 :utc-offset 0))
+      (ng (enchiridion.kernel:quiet-hours-p '(1 7) :now utc-13 :utc-offset 0)))))
+
+(deftest proactive-refusal-enforces-gates-in-code ()
+  (with-scratch-world (store supervisor)
+    (let* ((channel (make-instance 'mock-outbound-channel
+                                   :name "fluxer" :live-p t :state :live))
+           ;; 15:00 UTC = 10:00 at UTC-5 (outside 23:00-08:00 quiet hours).
+           (daytime (encode-universal-time 0 0 15 15 1 2026 0))
+           ;; 05:00 UTC = 00:00 at UTC-5 (inside 23:00-08:00 quiet hours).
+           (midnight (encode-universal-time 0 0 5 15 1 2026 0))
+           (enabled-config '(:sleep (:proactive t) (:quiet-hours (23 8))
+                             (:utc-offset -5) (:max-proactive-per-day nil))))
+      (testing "disabled by default"
+        (ok (search "disabled"
+                    (enchiridion.kernel:proactive-refusal
+                     store channel "dm-1" :config '(:sleep (:proactive nil))
+                     :now daytime))))
+      (testing "refuses when channel is not live"
+        (setf (enchiridion.channel:channel-live-p channel) nil)
+        (ok (search "not live"
+                    (enchiridion.kernel:proactive-refusal
+                     store channel "dm-1" :config enabled-config :now daytime)))
+        (setf (enchiridion.channel:channel-live-p channel) t))
+      (testing "refuses without a known DM target"
+        (ok (search "DM channel"
+                    (enchiridion.kernel:proactive-refusal
+                     store channel nil :config enabled-config :now daytime))))
+      (testing "allowed during daytime with no unanswered message"
+        (ng (enchiridion.kernel:proactive-refusal
+             store channel "dm-1" :config enabled-config :now daytime)))
+      (testing "refuses during quiet hours"
+        (ok (search "quiet hours"
+                    (enchiridion.kernel:proactive-refusal
+                     store channel "dm-1" :config enabled-config :now midnight))))
+      (testing "refuses after one unanswered message until operator replies"
+        (enchiridion.memory.store:record-proactive-send
+         store "fluxer" "dm-1" "first note" :ts daytime)
+        (ok (search "not been answered"
+                    (enchiridion.kernel:proactive-refusal
+                     store channel "dm-1" :config enabled-config :now daytime)))
+        (enchiridion.memory.store:mark-proactive-answered store)
+        (ng (enchiridion.kernel:proactive-refusal
+             store channel "dm-1" :config enabled-config :now daytime)))
+      (testing "optional daily cap is enforced when configured"
+        (let ((capped-config '(:sleep (:proactive t) (:quiet-hours (23 8))
+                               (:utc-offset -5) (:max-proactive-per-day 1))))
+          (ok (search "daily proactive message cap"
+                      (enchiridion.kernel:proactive-refusal
+                       store channel "dm-1" :config capped-config
+                       :now (+ daytime 60)))))))))
+
+(deftest proactive-sleep-pass-sends-once-and-stops-until-reply ()
+  (enchiridion.tools:clear-registry)
+  (unwind-protect
+       (progn
+         (enchiridion.tools.builtin:register-proactive-tools)
+         (let* ((directory (scratch-directory))
+                (store (enchiridion.memory.store:open-store
+                        :path (merge-pathnames "memory.db" directory)))
+                (backend (make-proactive-test-backend
+                          :messages-to-send '("found a neat thing" "second ping")))
+                (agent (enchiridion.kernel:make-agent
+                        :backend backend
+                        :directory (namestring directory)
+                        :budget '(:max-tokens-per-tick 4000 :max-tokens-per-day 400000)
+                        :store store))
+                (session (enchiridion.kernel:make-session :agent agent))
+                (channel (make-instance 'mock-outbound-channel
+                                        :name "fluxer" :live-p t :state :live))
+                (config '(:sleep (:proactive t) (:proactive-channel "fluxer")
+                          (:quiet-hours nil) (:max-proactive-per-day nil)))
+                (supervisor (enchiridion.supervisor:make-supervisor
+                             :directory (namestring directory)
+                             :run-directory (namestring (merge-pathnames "run/" directory))
+                             :store store
+                             :agent agent
+                             :session session
+                             :config config
+                             :channels (list channel)
+                             :tick-function #'enchiridion.kernel:heartbeat)))
+           (unwind-protect
+                (progn
+                  (enchiridion.memory.store:record-proactive-target store "fluxer" "dm-42")
+                  (testing "message-operator is hidden on normal interactive turns"
+                    (let ((chat-backend (make-proactive-test-backend)))
+                      (let ((chat-agent (enchiridion.kernel:make-agent
+                                         :backend chat-backend
+                                         :directory (namestring directory)
+                                         :store store)))
+                        (enchiridion.kernel:run-turn chat-agent "hey"
+                                                     :session (enchiridion.kernel:make-session :agent chat-agent)
+                                                     :store store
+                                                     :channel :fluxer)
+                        (ng (member "message-operator"
+                                    (proactive-test-backend-seen-tools chat-backend)
+                                    :test #'string=)))))
+                  (testing "sleep pass exposes message-operator, sends first DM, refuses second"
+                    (let ((report (getf (enchiridion.kernel:heartbeat supervisor) :report)))
+                      (ok (search "maintenance pass" report))
+                      (ok (member "message-operator"
+                                  (proactive-test-backend-seen-tools backend)
+                                  :test #'string=))
+                      (ok (= 1 (length (mock-channel-sent channel))))
+                      (ok (equal '("dm-42" . "found a neat thing")
+                                 (first (mock-channel-sent channel))))
+                      (ok (some (lambda (r) (search "Sent to operator" r))
+                                (proactive-test-backend-tool-results backend)))
+                      (ok (some (lambda (r) (search "not been answered" r))
+                                (proactive-test-backend-tool-results backend)))
+                      (ok (enchiridion.memory.store:proactive-unanswered-p store))))
+                  (testing "proactive assistant turn does not re-trigger maintenance on next tick"
+                    (let ((calls-before (proactive-test-backend-calls backend))
+                          (report (getf (enchiridion.kernel:heartbeat supervisor) :report)))
+                      (ok (search "idle" report))
+                      (ng (search "maintenance pass" report))
+                      (ok (= calls-before (proactive-test-backend-calls backend)))))
+                  (testing "operator replying clears the unanswered gate"
+                    (enchiridion.kernel:run-turn agent "got it, thanks!"
+                                                 :session session
+                                                 :store store
+                                                 :channel :fluxer)
+                    (ng (enchiridion.memory.store:proactive-unanswered-p store))))
+             (ignore-errors (enchiridion.memory.store:close-store store))
+             (uiop:delete-directory-tree directory
+                                         :validate t
+                                         :if-does-not-exist :ignore))))
+    (enchiridion.tools:clear-registry)))

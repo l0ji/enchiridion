@@ -135,6 +135,17 @@
       (ok (equal '(("user" . "hello") ("assistant" . "hi"))
                  (enchiridion.memory:conversation-window store :session "s"))))))
 
+(deftest recent-history-is-limited-within-the-session
+  (with-store (store directory)
+    (enchiridion.memory.store:record-turn store :session "dm" :body "private history")
+    (enchiridion.memory.store:record-turn store :session "dm" :body "maintenance"
+                                         :channel :sleep)
+    (dotimes (i 6)
+      (enchiridion.memory.store:record-turn store :session "room" :body "room chatter"))
+    (ok (equal '(("user" . "private history"))
+               (enchiridion.memory:conversation-window store :session "dm" :limit 1)))
+    (ok (null (enchiridion.memory:conversation-window store :session nil :limit 1)))))
+
 (deftest status-reports-the-log-and-the-live-layer ()
   (with-store (store directory)
     (let ((status (enchiridion.memory:memory-status store)))
@@ -389,6 +400,42 @@
         (ok (null id)))
       (ok (zerop (count-rows store "SELECT COUNT(*) AS n FROM retrievals"))))))
 
+(deftest retrieval-logs-the-generation-used-before-reranking
+  (with-store (store directory)
+    (enchiridion.memory.store:exec
+     store "INSERT OR REPLACE INTO memory_state (id, live_generation_id) VALUES (1, 7)")
+    (enchiridion.memory.store:record-turn store :session "s" :body "release checklist")
+    (let ((enchiridion.memory::*memory-reranker*
+            (lambda (cue bodies)
+              (declare (ignore cue bodies))
+              (enchiridion.memory.store:exec
+               store "UPDATE memory_state SET live_generation_id = 8 WHERE id = 1")
+              nil)))
+      (multiple-value-bind (pack id)
+          (enchiridion.memory:retrieve-for-turn store "release checklist" :session "s")
+        (ok (and pack id))
+        (ok (= 8 (enchiridion.memory::live-generation-id store)))
+        (ok (= 7 (count-rows store "SELECT generation_id AS n FROM retrievals WHERE id = ?"
+                            (list id))))))))
+
+(deftest opted-in-retrieval-reports-ranking-without-copying-episode-bodies
+  (with-store (store directory)
+    (enchiridion.memory.store:record-turn store :session "s" :body "release checklist alpha")
+    (enchiridion.memory.store:record-turn store :session "s" :body "release checklist beta")
+    (let ((enchiridion.memory::*retrieval-capture-p* t)
+          (enchiridion.memory::*memory-reranker* (lambda (cue bodies)
+                                                  (declare (ignore cue bodies))
+                                                  '(1 0))))
+      (multiple-value-bind (pack id ranking)
+          (enchiridion.memory:retrieve-for-turn store "release checklist" :session "s")
+        (ok (and pack id))
+        (ok (= 2 (gethash "ranked-count" ranking)))
+        (let ((ranked (gethash "ranked" ranking))
+              (reranked (gethash "reranked" ranking)))
+          (ok (equal (gethash "ref" (aref ranked 1)) (aref reranked 0)))
+          (ok (numberp (gethash "score" (aref ranked 0))))
+          (ng (search "checklist" (enchiridion.llm:stringify ranking))))))))
+
 (deftest a-vector-survives-the-blob-round-trip ()
   (let* ((v (enchiridion.memory::normalise-vector #(3.0 4.0 0.0 -1.5)))
          (back (enchiridion.memory:decode-vector (enchiridion.memory:encode-vector v))))
@@ -482,3 +529,215 @@ car words and the vehicle words land together, everything else apart."
                          :reranker (lambda (cue bodies)
                                      (declare (ignore cue bodies))
                                      (enchiridion.memory:parse-rerank-reply "none" 5))))))))))
+
+(deftest capture-settings-follow-the-config-section ()
+  (unwind-protect
+       (progn
+         (enchiridion.memory:configure-memory
+          '(:memory (:capture t) (:capture-entries 7)))
+         (testing "keys the shipped defaults do not name are still read"
+           (ok enchiridion.memory:*retrieval-capture-p*)
+           (ok (= 7 enchiridion.memory:*retrieval-capture-entries*)))
+         (testing "an absent retention key keeps its fallback"
+           (enchiridion.memory:configure-memory '(:memory (:capture nil)))
+           (ng enchiridion.memory:*retrieval-capture-p*)
+           (ok (= 200 enchiridion.memory:*retrieval-capture-entries*)))
+         (testing "a non-positive retention count is rejected"
+           (ok (handler-case
+                   (progn
+                     (enchiridion.memory:configure-memory
+                      '(:memory (:capture-entries 0)))
+                     nil)
+                 (enchiridion.errors:configuration-error () t)))))
+    (enchiridion.memory:configure-memory (enchiridion:default-config))))
+
+(defun capture-scratch-directory ()
+  "Return a fresh, existing directory for a capture test."
+  (let ((directory
+          (uiop:ensure-directory-pathname
+           (merge-pathnames
+            (format nil "enchiridion-capture-test-~D/"
+                    (random most-positive-fixnum))
+            (uiop:ensure-directory-pathname *default-pathname-defaults*)))))
+    (ensure-directories-exist directory)
+    directory))
+
+(deftest capture-is-off-by-default-and-stays-out-of-the-agent-directory ()
+  (let ((directory (capture-scratch-directory)))
+    (unwind-protect
+         (let ((path (enchiridion.memory:retrieval-capture-path directory))
+               (enchiridion.memory:*retrieval-capture-p* nil)
+               (enchiridion.memory::*retrieval-capture-file* nil))
+           (testing "the default path is the agent's private directory"
+             (ok (uiop:pathname-equal
+                  path
+                  (merge-pathnames "private/retrieval-capture.jsonl"
+                                   directory))))
+           (testing "nothing is queued or created while the switch is off"
+             (ng (enchiridion.memory:capture-retrieval-block
+                  "Retrieved records" :retrieval-id 1 :directory directory))
+             (ng (probe-file path))))
+      (uiop:delete-directory-tree directory
+                                  :validate t :if-does-not-exist :ignore))))
+
+(deftest capture-keeps-the-newest-blocks-in-a-private-file ()
+  (let ((directory (capture-scratch-directory)))
+    (unwind-protect
+         (let* ((path (enchiridion.memory:retrieval-capture-path directory))
+                (enchiridion.memory:*retrieval-capture-p* t)
+                (enchiridion.memory::*retrieval-capture-file* path)
+                (enchiridion.memory:*retrieval-capture-entries* 2))
+           (dotimes (index 3)
+             (ok (enchiridion.memory:capture-retrieval-block
+                  (format nil "block ~D" index)
+                  :retrieval-id (1+ index) :session "s" :channel :cli
+                  :db "test.db" :now 1000)))
+           (ok (enchiridion.memory:flush-retrieval-captures))
+           (let ((lines (uiop:read-file-lines path :external-format :utf-8)))
+             (testing "retention keeps the newest blocks, not the first"
+               (ok (= 2 (length lines)))
+               (ok (search "block 1" (first lines)))
+               (ok (search "block 2" (second lines))))
+             (testing "the file and its directory are private"
+               (ok (= #o600 (enchiridion.compat:file-mode path)))
+               (ok (= #o700 (enchiridion.compat:file-mode
+                             (make-pathname :name nil :type nil
+                                            :defaults path)))))
+             (testing "one record names its retrieval and exact text"
+               (let ((record (enchiridion.memory:read-retrieval-capture
+                              path 3 "test.db" 1000)))
+                 (ok record)
+                 (ok (= 3 (gethash "id" record)))
+                 (ok (string= "test.db" (gethash "db" record)))
+                 (ok (= 1000 (gethash "ts" record)))
+                 (ok (string= "block 2" (gethash "text" record)))
+                 (ok (string= "s" (gethash "session" record)))
+                 (ok (string= "cli" (gethash "channel" record)))))
+             (testing "a different database or timestamp does not match"
+               (ng (enchiridion.memory:read-retrieval-capture
+                    path 3 "other.db" 1000))
+               (ng (enchiridion.memory:read-retrieval-capture
+                    path 3 "test.db" 999)))))
+      (uiop:delete-directory-tree directory
+                                  :validate t :if-does-not-exist :ignore))))
+
+(deftest capture-redacts-secrets-and-skips-empty-blocks ()
+  (let ((directory (capture-scratch-directory)))
+    (unwind-protect
+         (let* ((path (enchiridion.memory:retrieval-capture-path directory))
+                (enchiridion.memory:*retrieval-capture-p* t)
+                (enchiridion.memory::*retrieval-capture-file* path))
+           (ok (enchiridion.memory:capture-retrieval-block
+                "Retrieved records: key sk-abcdefghijklmn" :retrieval-id 1))
+           (ng (enchiridion.memory:capture-retrieval-block "" :retrieval-id 2))
+           (ok (enchiridion.memory:flush-retrieval-captures))
+           (let ((lines (uiop:read-file-lines path :external-format :utf-8)))
+             (testing "only the non-empty block was kept, with the secret redacted"
+               (ok (= 1 (length lines)))
+               (ok (search "[redacted]" (first lines)))
+               (ng (search "sk-abcdefghijklmn" (first lines))))))
+      (uiop:delete-directory-tree directory
+                                  :validate t :if-does-not-exist :ignore))))
+
+(deftest capture-refuses-a-symlink-and-leaves-its-target-alone ()
+  (let ((directory (capture-scratch-directory)))
+    (unwind-protect
+         (let* ((private (merge-pathnames "private/" directory))
+                (target (merge-pathnames "target.jsonl" directory))
+                (path (merge-pathnames "retrieval-capture.jsonl" private))
+                (enchiridion.memory:*retrieval-capture-p* t)
+                (enchiridion.memory::*retrieval-capture-file* path))
+           (enchiridion.compat:make-directory private :mode #o700)
+           (with-open-file (stream target :direction :output
+                                        :if-exists :supersede
+                                        :if-does-not-exist :create)
+             (write-line "original" stream))
+           (sb-posix:symlink (namestring target) (namestring path))
+           (ok (enchiridion.memory:capture-retrieval-block
+                "Retrieved records" :retrieval-id 1))
+           (ok (enchiridion.memory:flush-retrieval-captures))
+           (testing "the link is not followed and the target is unchanged"
+             (ok (string= "original"
+                          (string-trim '(#\Newline #\Return)
+                                       (uiop:read-file-string target))))
+             (ok (enchiridion.compat:symlink-target path))))
+      (uiop:delete-directory-tree directory
+                                  :validate t :if-does-not-exist :ignore))))
+
+(deftest capture-refuses-a-non-private-directory-or-file ()
+  (let ((directory (capture-scratch-directory)))
+    (unwind-protect
+         (let* ((private (merge-pathnames "private/" directory))
+                (path (merge-pathnames "retrieval-capture.jsonl" private))
+                (enchiridion.memory:*retrieval-capture-p* t)
+                (enchiridion.memory::*retrieval-capture-file* path))
+           (enchiridion.compat:make-directory private :mode #o700)
+           (enchiridion.compat:set-file-mode private #o755)
+           (ok (enchiridion.memory:capture-retrieval-block
+                "Retrieved records" :retrieval-id 1))
+           (ok (enchiridion.memory:flush-retrieval-captures))
+           (testing "an existing directory is refused, not repaired"
+             (ok (= #o755 (enchiridion.compat:file-mode private)))
+             (ng (probe-file path)))
+           (enchiridion.compat:set-file-mode private #o700)
+           (with-open-file (stream path :direction :output
+                                        :if-exists :supersede
+                                        :if-does-not-exist :create)
+             (write-line "old" stream))
+           (enchiridion.compat:set-file-mode path #o644)
+           (ok (enchiridion.memory:capture-retrieval-block
+                "Retrieved records" :retrieval-id 2))
+           (ok (enchiridion.memory:flush-retrieval-captures))
+           (testing "an existing file is refused, not repaired"
+             (ok (= #o644 (enchiridion.compat:file-mode path)))
+             (ok (string= "old"
+                          (string-trim '(#\Newline #\Return)
+                                       (uiop:read-file-string path))))))
+      (uiop:delete-directory-tree directory
+                                  :validate t :if-does-not-exist :ignore))))
+
+(deftest capture-bounds-the-file-by-bytes-even-when-entries-allow-more ()
+  (let ((directory (capture-scratch-directory)))
+    (unwind-protect
+         (let* ((path (enchiridion.memory:retrieval-capture-path directory))
+                (enchiridion.memory:*retrieval-capture-p* t)
+                (enchiridion.memory::*retrieval-capture-file* path)
+                (enchiridion.memory:*retrieval-capture-entries* 100)
+                (enchiridion.memory::+retrieval-capture-file-max-bytes+ 400))
+           (dotimes (index 8)
+             (ok (enchiridion.memory:capture-retrieval-block
+                  (format nil "block ~D ~A" index
+                          (make-string 60 :initial-element #\x))
+                  :retrieval-id (1+ index))))
+           (ok (enchiridion.memory:flush-retrieval-captures))
+           (let ((lines (uiop:read-file-lines path :external-format :utf-8))
+                 (size (with-open-file (stream path
+                                               :element-type '(unsigned-byte 8))
+                         (file-length stream))))
+             (testing "the newest blocks fit inside the byte bound"
+               (ok (plusp (length lines)))
+               (ok (< (length lines) 8))
+               (ok (<= size 400))
+               (ok (search "block 7" (car (last lines)))))))
+      (uiop:delete-directory-tree directory
+                                  :validate t :if-does-not-exist :ignore))))
+
+(deftest capture-refuses-the-root-uid ()
+  (testing "root and an unreadable uid both refuse"
+    (ng (enchiridion.memory::capture-allowed-p 0))
+    (ng (enchiridion.memory::capture-allowed-p nil)))
+  (testing "a normal user may capture"
+    (ok (enchiridion.memory::capture-allowed-p 501))))
+
+(deftest capture-skips-an-oversized-block ()
+  (let ((directory (capture-scratch-directory)))
+    (unwind-protect
+         (let* ((path (enchiridion.memory:retrieval-capture-path directory))
+                (enchiridion.memory:*retrieval-capture-p* t)
+                (enchiridion.memory::*retrieval-capture-file* path)
+                (enchiridion.memory::+retrieval-capture-line-max-bytes+ 100))
+           (ng (enchiridion.memory:capture-retrieval-block
+                (make-string 200 :initial-element #\x) :retrieval-id 1))
+           (ng (probe-file path)))
+      (uiop:delete-directory-tree directory
+                                  :validate t :if-does-not-exist :ignore))))

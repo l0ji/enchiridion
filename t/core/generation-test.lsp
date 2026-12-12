@@ -1919,6 +1919,18 @@ shipped schedule."
           (ok (zerop (getf again :turns)))
           (ok (= 2 (getf again :skipped-sessions))))))))
 
+(deftest an-external-preview-rolls-back-the-whole-trusted-import
+  (with-store (store directory)
+    (let ((path (merge-pathnames "mixed.jsonl" directory)))
+      (dolist (kind '("codex-rollout" "enchiridion-episodes"))
+        (with-open-file (out path :direction :output :if-exists :supersede)
+          (write-line "{\"session\":\"a\",\"role\":\"user\",\"body\":\"trusted first\"}" out)
+          (format out "{\"session\":\"a\",\"role\":\"user\",\"body\":\"external\",\"source\":{\"kind\":~S}}~%"
+                  kind))
+        (ok (handler-case (progn (enchiridion.memory:import-log store path) nil)
+              (enchiridion.errors:configuration-error () t)))
+        (ok (null (enchiridion.memory.store:recent-turns store)))))))
+
 (deftest an-imported-tool-turn-pairs-its-final-answer ()
   (with-store (store directory)
     (let ((path (merge-pathnames "tools.jsonl" directory)))

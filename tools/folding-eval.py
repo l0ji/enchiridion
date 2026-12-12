@@ -16,6 +16,7 @@ DEFAULT_TAIL = 4
 DEFAULT_BUDGET = 4000
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
+MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
 MAX_RECORDS = 100000
 MAX_EVIDENCE = 200
 MAX_EVIDENCE_CHARS = 1000
@@ -52,12 +53,16 @@ def read_list(path, key):
 
 def load_transcript(path):
     records, seen = [], set()
+    total_bytes = 0
     try:
         with open(path, "rb") as handle:
-            for number, raw in enumerate(handle, 1):
+            for number, raw in enumerate(iter(lambda: handle.readline(MAX_LINE_BYTES + 1), b""), 1):
                 where = "%s:%d" % (path, number)
                 need(len(raw) <= MAX_LINE_BYTES,
                      "%s: line is larger than %d bytes" % (where, MAX_LINE_BYTES))
+                total_bytes += len(raw)
+                need(total_bytes <= MAX_TRANSCRIPT_BYTES,
+                     "%s: transcript exceeds %d bytes" % (path, MAX_TRANSCRIPT_BYTES))
                 if not raw.strip():
                     continue
                 try:

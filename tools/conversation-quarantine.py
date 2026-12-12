@@ -2,6 +2,7 @@
 """Validate conversation exports or keep them in a separate SQLite archive."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,12 +21,13 @@ CREATE TABLE quarantined_turns (
     source_kind TEXT NOT NULL,
     source_file TEXT NOT NULL,
     source_row INTEGER NOT NULL,
+    content_digest TEXT NOT NULL,
     session TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
     body TEXT NOT NULL,
     ts INTEGER,
     source TEXT NOT NULL,
-    UNIQUE (source_kind, source_file, source_row)
+    UNIQUE (source_kind, source_file, source_row, content_digest)
 )
 """
 
@@ -52,7 +54,12 @@ def parse_record(raw):
         raise ValueError("invalid session, role, or text")
     if ts is not None and (type(ts) is not int or not -(2**63) <= ts < 2**63):
         raise ValueError("invalid timestamp")
-    return kind, name, identifier, session, role, text, ts, json.dumps(source, ensure_ascii=True, allow_nan=False)
+    source_json = json.dumps(source, ensure_ascii=True, sort_keys=True, allow_nan=False,
+                             separators=(",", ":"))
+    content = json.dumps([session, role, text, ts, source_json], ensure_ascii=True,
+                         allow_nan=False, separators=(",", ":"))
+    digest = hashlib.sha256(content.encode("ascii")).hexdigest()
+    return kind, name, identifier, digest, session, role, text, ts, source_json
 
 
 def records(paths):
@@ -80,8 +87,8 @@ def apply(paths, output):
     duplicates = 0
     if output is None:
         for row in records(paths):
-            duplicates += row[:3] in seen
-            seen.add(row[:3])
+            duplicates += row[:4] in seen
+            seen.add(row[:4])
         return len(seen), duplicates
     if output.exists() or output.is_symlink():
         raise ValueError("destination already exists")
@@ -94,7 +101,7 @@ def apply(paths, output):
                 connection.execute(SCHEMA)
                 for row in records(paths):
                     inserted = connection.execute(
-                        "INSERT OR IGNORE INTO quarantined_turns VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT OR IGNORE INTO quarantined_turns VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         row,
                     ).rowcount
                     duplicates += not inserted

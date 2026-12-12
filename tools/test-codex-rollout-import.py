@@ -121,6 +121,19 @@ class ConverterTest(unittest.TestCase):
         self.assertEqual(0, status)
         self.assertEqual("café ☕\nsecond", json.loads(out)["body"])
 
+    def test_textless_messages_are_counted(self):
+        path = self.write([
+            META,
+            msg("user", "", parts=[{"type": "input_image", "image_url": "fixture"}]),
+            line("response_item", {"type": "message", "role": "user",
+                                   "content": "unexpected shape"}),
+            msg("assistant", "visible reply"),
+        ])
+        status, out, err = self.cli(path)
+        self.assertEqual(0, status)
+        self.assertIn("1 turns (user 0, assistant 1)", out)
+        self.assertIn("no text 2", out)
+
     def test_message_and_line_caps(self):
         long_line = self.write([META, msg("user", "x" * 400)], "long.jsonl")
         with mock.patch.object(TOOL, "MAX_LINE", 200):

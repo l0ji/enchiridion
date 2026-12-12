@@ -202,6 +202,19 @@ class LoaderTest(unittest.TestCase):
                     TOOL.load_transcript(path)
                 self.assertIn(fragment, str(caught.exception))
 
+    def test_transcript_has_an_aggregate_byte_cap(self):
+        old_limit = TOOL.MAX_TRANSCRIPT_BYTES
+        TOOL.MAX_TRANSCRIPT_BYTES = 64
+        try:
+            path = self.write("bounded.jsonl", "".join(
+                json.dumps({"id": "r%d" % index, "text": "x" * 20}) + "\n"
+                for index in range(3)))
+            with self.assertRaises(TOOL.FoldingError) as caught:
+                TOOL.load_transcript(path)
+            self.assertIn("transcript exceeds 64 bytes", str(caught.exception))
+        finally:
+            TOOL.MAX_TRANSCRIPT_BYTES = old_limit
+
     def test_transcript_rejects_duplicates_and_bounds(self):
         records = [{"id": "r1", "text": "a"}, {"id": "r1", "text": "b"}]
         with self.assertRaises(TOOL.FoldingError) as caught:

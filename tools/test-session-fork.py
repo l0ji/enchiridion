@@ -219,6 +219,22 @@ class SessionForkTest(unittest.TestCase):
         self.assertEqual(0, status)
         self.assertIn("cap reached", out)
 
+    def test_record_cap_does_not_claim_a_dropped_row_was_truncated(self):
+        path = self.store([episode(1, "user", "first"),
+                           episode(2, "assistant", "second", final=1),
+                           episode(3, "tool", "dropped tool output")])
+        connection, problem = TOOL.open_backup(path)
+        self.assertIsNone(problem)
+        try:
+            fork = TOOL.Fork(path, SESSION, 3)
+            with mock.patch.object(TOOL, "MAX_RECORDS", 2):
+                records = list(fork.rows(connection))
+        finally:
+            connection.close()
+        self.assertEqual(2, len(records))
+        self.assertFalse(fork.limit_reached)
+        self.assertEqual({"role tool": 1}, dict(fork.dropped))
+
     def test_body_cap_drops_whole_rows(self):
         rows = self.base_rows() + [episode(10, "assistant", "x" * 400,
                                           ts=1010, final=1)]
@@ -326,6 +342,24 @@ class SessionForkTest(unittest.TestCase):
                 os.environ["ENCHIRIDION_HOME"] = previous
         self.assertEqual(2, status)
         self.assertIn("default live store", err)
+
+    def test_the_default_live_store_is_refused_without_home_variable(self):
+        home = pathlib.Path(self.dir)
+        directory = home / "agents" / "default"
+        directory.mkdir(parents=True)
+        path = directory / "memory.db"
+        connection = sqlite3.connect(path)
+        connection.executescript(SCHEMA)
+        connection.close()
+        previous = os.getcwd()
+        try:
+            os.chdir(home)
+            with mock.patch.dict(os.environ, {"ENCHIRIDION_HOME": ""}):
+                opened, problem = TOOL.open_backup(str(path))
+        finally:
+            os.chdir(previous)
+        self.assertIsNone(opened)
+        self.assertIn("default live store", problem)
 
     def test_a_file_that_is_not_a_database_is_refused(self):
         path = os.path.join(self.dir, "notes.db")

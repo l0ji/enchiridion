@@ -33,8 +33,8 @@ def open_backup(path):
     """Open PATH read-only and return (connection, problem)."""
     if not os.path.isfile(path):
         return None, "no such file: %s" % path
-    home = os.environ.get("ENCHIRIDION_HOME", "")
-    if home and os.path.realpath(path) == os.path.realpath(
+    home = os.environ.get("ENCHIRIDION_HOME") or os.getcwd()
+    if os.path.realpath(path) == os.path.realpath(
             os.path.join(home, "agents", "default", "memory.db")):
         return None, ("%s looks like the default live store; pass a copy made "
                       "with sqlite3 '.backup'" % path)
@@ -80,9 +80,6 @@ class Fork:
                  " final_p FROM episodes WHERE session = ? AND id <= ?"
                  " ORDER BY id")
         for row in connection.execute(query, (self.session, self.up_to)):
-            if self.exported >= MAX_RECORDS:
-                self.limit_reached = True
-                return
             self.seen += 1
             identifier, role, body, ts, channel, provenance, authority, \
                 final = row
@@ -107,6 +104,9 @@ class Fork:
             if reason:
                 self.dropped[reason] += 1
                 continue
+            if self.exported >= MAX_RECORDS:
+                self.limit_reached = True
+                return
             record = {"session": self.session, "role": role, "body": body}
             if isinstance(ts, int) and ts > 0:
                 record["ts"] = ts

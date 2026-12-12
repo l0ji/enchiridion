@@ -133,6 +133,7 @@ class Converter:
                 if isinstance(value, str) and value.strip():
                     texts.append(value)
         if not texts:
+            self.skipped["no text"] += 1
             return None
         text = "\n".join(texts)
         if len(text) > MAX_MESSAGE:

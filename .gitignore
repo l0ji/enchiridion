@@ -50,6 +50,10 @@ run/
 /.env.*
 !/.env.example
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # Editor and operating system
 .DS_Store
 *.swp

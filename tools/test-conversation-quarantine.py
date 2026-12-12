@@ -47,6 +47,20 @@ class QuarantineTest(unittest.TestCase):
                              [("user",), ("assistant",)])
         self.assertEqual(self.invoke("--output", str(self.output)).returncode, 1)
 
+    def test_distinct_rows_with_reused_source_identity_are_kept(self):
+        rows = [dict(session="s", role="user", body=body,
+                     source={"kind": "enchiridion-episodes", "file": "backup.db",
+                             "episode_id": 1})
+                for body in ("first backup body", "second backup body")]
+        self.write(rows)
+        created = self.invoke("--output", str(self.output))
+        self.assertEqual(created.returncode, 0, created.stderr)
+        self.assertIn("Archived 2 records (0 duplicate", created.stdout)
+        with sqlite3.connect(self.output) as conn:
+            bodies = conn.execute(
+                "SELECT body FROM quarantined_turns ORDER BY id").fetchall()
+        self.assertEqual([("first backup body",), ("second backup body",)], bodies)
+
     def test_invalid_record_leaves_no_archive(self):
         self.write(self.rows + [dict(self.rows[0], role="tool")])
         self.assertEqual(self.invoke("--output", str(self.output)).returncode, 1)

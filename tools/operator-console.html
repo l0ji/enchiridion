@@ -24,6 +24,7 @@
            border: 1px solid currentColor; font-size: .84rem; }
   .running { color: var(--albedo-added, #378346); }
   .paused { color: var(--albedo-accent, Highlight); }
+  .disabled { color: var(--albedo-muted, GrayText); }
   .stale, .unreadable { color: var(--albedo-danger, #b54a39); }
   dl { display: grid; grid-template-columns: auto 1fr; gap: .25rem .9rem; margin: .4rem 0 0; }
   dt { color: var(--albedo-muted, GrayText); }
@@ -54,11 +55,12 @@
     return 'running';
   }
 
-  function field(list, label, value) {
+  function field(list, label, value, muted = false) {
     const dt = document.createElement('dt');
     const dd = document.createElement('dd');
     dt.textContent = label;
     dd.textContent = value;
+    if (muted) dd.className = 'disabled';
     list.append(dt, dd);
   }
 
@@ -81,8 +83,9 @@
       field(list, 'Snapshot age', age < 0 ? 'Clock ahead' : `${age}s`);
       if (Array.isArray(status.channels)) {
         for (const row of status.channels.slice(0, 24)) {
-          if (row && row.enabled === true && typeof row.name === 'string' && typeof row.state === 'string') {
-            field(list, row.name.slice(0, 80), row.state.slice(0, 80));
+          if (row && typeof row.enabled === 'boolean' &&
+              typeof row.name === 'string' && typeof row.state === 'string') {
+            field(list, row.name.slice(0, 80), row.state.slice(0, 80), !row.enabled);
           }
         }
       }

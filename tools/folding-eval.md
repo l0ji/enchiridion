@@ -119,8 +119,8 @@ deltas are +2 and +1, and the tail ids are `r8`, `r9`, `r10`.
 - Evidence is derived by a token heuristic, not curated facts.
 - Summaries are supplied; the evaluator creates none and never integrates with
   live memory.
-- Input bounds: 8 MiB per JSON file, 1 MiB per transcript line, 100000 records,
-  200 evidence markers of at most 1000 characters, and the prompt budget.
+- Input bounds: 8 MiB per JSON file, 64 MiB total transcript, 1 MiB per line,
+  100000 records, 200 evidence markers of at most 1000 characters, and the prompt budget.
 - The budget is a shared cap, not padding; the two prompts can differ in size.
 
 ## Tests

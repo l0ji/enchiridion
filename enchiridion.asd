@@ -118,6 +118,7 @@
            (:file "meta")
            (:file "presence")
            (:file "proactive")
+           (:file "reply")
            (:file "web")
            (:file "register")))))
        (:module "plugin"

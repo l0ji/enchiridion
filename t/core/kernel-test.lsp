@@ -854,3 +854,129 @@
       (enchiridion.memory.store:close-store store)
       (uiop:delete-directory-tree directory
                                   :validate t :if-does-not-exist :ignore))))
+
+(defstruct (mid-turn-backend (:constructor make-mid-turn-backend))
+  (seen-tools nil :type list)
+  (seen-messages nil :type list)
+  (calls 0 :type integer))
+
+(defmethod enchiridion.llm:complete ((backend mid-turn-backend) messages
+                                     &key model tools budget)
+  (declare (ignore model budget))
+  (incf (mid-turn-backend-calls backend))
+  (setf (mid-turn-backend-seen-messages backend) messages
+        (mid-turn-backend-seen-tools backend)
+        (mapcar (lambda (entry) (gethash "name" entry)) tools))
+  (if (= 1 (mid-turn-backend-calls backend))
+      (enchiridion.llm::%make-completion
+       :text "" :model "mid-turn-model" :input-tokens 1 :output-tokens 1
+       :tool-calls (list (enchiridion.llm::%make-tool-call
+                          :id "send-1"
+                          :name "send-message"
+                          :arguments "{\"text\":\"on it, checking now\"}")))
+      (enchiridion.llm::%make-completion
+       :text enchiridion.kernel::+no-reply-text+
+       :model "mid-turn-model" :input-tokens 1 :output-tokens 1)))
+
+(defmethod enchiridion.llm:model-capabilities ((backend mid-turn-backend))
+  (declare (ignore backend))
+  '(:tools t))
+
+(defmethod enchiridion.llm:backend-name ((backend mid-turn-backend))
+  (declare (ignore backend))
+  "mid-turn")
+
+(deftest send-message-sends-mid-turn-persists-and-allows-silent-finish ()
+  (enchiridion.tools:clear-registry)
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-midturn-~D/"
+                              (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (store (enchiridion.memory.store:open-store
+                 :path (merge-pathnames "memory.db" directory)))
+         (backend (make-mid-turn-backend))
+         (agent (enchiridion.kernel:make-agent
+                 :backend backend
+                 :blocks (list (make-test-block "voice"))
+                 :tools-p t :tool-rounds 4))
+         (session (enchiridion.kernel:make-session :agent agent))
+         (delivered '()))
+    (unwind-protect
+         (progn
+           (enchiridion.tools.builtin:register-reply-tools)
+           (testing "send-message is advertised and delivers mid-turn when *turn-sender* is bound"
+             (let ((enchiridion.channel:*turn-sender*
+                     (lambda (text)
+                       (push text delivered)
+                       "Sent.")))
+               (multiple-value-bind (completion proposal silent-p work)
+                   (enchiridion.kernel:run-turn
+                    agent "check the logs"
+                    :session session :store store :channel :fluxer
+                    :allow-silence-p t :reuse-p t)
+                 (declare (ignore proposal))
+                 (ok (member "send-message" (mid-turn-backend-seen-tools backend)
+                             :test #'string=))
+                 (ok (equal '("on it, checking now") delivered))
+                 (ok silent-p "no-reply after mid-turn send is a clean silent finish")
+                 (ok (string= "" (enchiridion.llm:completion-text completion)))
+                 (ok (and work (string= "on it, checking now"
+                                        (enchiridion.kernel::turn-work-reply work)))))))
+           (testing "mid-turn message is persisted as an assistant turn"
+             (let ((rows (enchiridion.memory.store:query-rows
+                          store "SELECT role, body FROM turns ORDER BY id ASC")))
+               (ok (some (lambda (row)
+                           (and (string= "assistant" (enchiridion.memory.store:field row "role"))
+                                (string= "on it, checking now"
+                                         (enchiridion.memory.store:field row "body"))))
+                         rows))))
+           (testing "send-message is hidden when *turn-sender* is nil"
+             (setf (mid-turn-backend-calls backend) 1)
+             (enchiridion.kernel:run-turn agent "plain turn" :channel :cli)
+             (ng (member "send-message" (mid-turn-backend-seen-tools backend)
+                         :test #'string=))))
+      (enchiridion.tools:clear-registry)
+      (enchiridion.memory.store:close-store store)
+      (uiop:delete-directory-tree directory
+                                  :validate t :if-does-not-exist :ignore))))
+
+(deftest a-burst-of-messages-enters-one-turn-together-and-persists-each ()
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-burst-~D/"
+                              (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (store (enchiridion.memory.store:open-store
+                 :path (merge-pathnames "memory.db" directory)))
+         (backend (make-mid-turn-backend))
+         (agent (enchiridion.kernel:make-agent
+                 :backend backend
+                 :blocks (list (make-test-block "voice"))
+                 :tools-p nil :tool-rounds 0))
+         (session (enchiridion.kernel:make-session :agent agent))
+         (t1 (encode-universal-time 0 10 12 6 12 2026 0))
+         (t2 (encode-universal-time 2 10 12 6 12 2026 0)))
+    (unwind-protect
+         (progn
+           (setf (mid-turn-backend-calls backend) 1)
+           (enchiridion.kernel:run-turn
+            agent "hey"
+            :session session :store store :channel :fluxer
+            :sent-at t1 :timed-p t
+            :burst (list (cons "quick question" t2) "did deploy finish?"))
+           (let ((user-msgs (remove-if-not
+                             (lambda (m) (string= "user" (enchiridion.llm:message-role m)))
+                             (mid-turn-backend-seen-messages backend))))
+             (ok (= 3 (length user-msgs)))
+             (ok (search "hey" (enchiridion.llm:message-content (first user-msgs))))
+             (ok (search "quick question" (enchiridion.llm:message-content (second user-msgs))))
+             (ok (search "did deploy finish?" (enchiridion.llm:message-content (third user-msgs)))))
+           (let ((rows (enchiridion.memory.store:query-rows
+                        store "SELECT body FROM turns WHERE role = 'user' ORDER BY id ASC")))
+             (ok (equal '("hey" "quick question" "did deploy finish?")
+                        (mapcar (lambda (row) (enchiridion.memory.store:field row "body"))
+                                rows)))))
+      (enchiridion.memory.store:close-store store)
+      (uiop:delete-directory-tree directory
+                                  :validate t :if-does-not-exist :ignore))))

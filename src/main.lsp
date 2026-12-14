@@ -1103,6 +1103,7 @@ when T, wait for the agent lock."
                  :steer steer
                  :sent-at sent-at
                  :timed-p t
+                 :burst (enchiridion.channel:msg-burst message)
                  :reuse-p (or (eq channel :fluxer) (and (eq channel :http) (not (null steer))))
                  :prior-work prior-work)
               (list :ok-p t

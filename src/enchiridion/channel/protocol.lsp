@@ -18,7 +18,8 @@
   (:text "" :type string)        ; the body
   (:ts 0 :type fixnum)           ; unix time; the sender's when known
   (:ts-known-p nil :type boolean) ; true when :ts came from the sender, not the clock
-  (:reply-to "" :type string))   ; the message this one answers
+  (:reply-to "" :type string)     ; the message this one answers
+  (:burst nil :type list))        ; extra (text . sent-at) entries coalesced into this turn
 
 ;;;; Identifiers.
 
@@ -59,7 +60,8 @@ reported as a send time."
      :text (or (getf plist :text) "")
      :ts (if ts-known-p ts (get-universal-time))
      :ts-known-p ts-known-p
-     :reply-to (or (getf plist :reply-to) ""))))
+     :reply-to (or (getf plist :reply-to) "")
+     :burst (getf plist :burst))))
 
 ;;;; In-flight follow-ups.
 
@@ -261,3 +263,9 @@ so in its own method."
 (defun deliver (channel target text &key reply-to)
   "Send TEXT to TARGET through CHANNEL as a reply via CHANNEL-SEND."
   (channel-send channel target text :reply-to reply-to))
+
+;;;; Mid-turn outbound sender hook.
+
+(defvar *turn-sender* nil
+  "Function (text) -> result-string bound by a channel during an active turn
+when mid-turn outbound messages are supported, or NIL.")

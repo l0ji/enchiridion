@@ -376,6 +376,7 @@ before text reaches models, transcripts, or channels."))
    #:search-run #:block-ops #:memory-run #:meta-run #:presence-run
    #:register-presence-tools #:+status-moods+ #:status-mood
    #:proactive-run #:register-proactive-tools
+   #:reply-run #:register-reply-tools
    #:web-fetch #:cap-result #:spill-path)
   (:documentation "Built-in tools with result capping and oversized-output spilling."))
 
@@ -410,7 +411,8 @@ before text reaches models, transcripts, or channels."))
    #:define-channel #:channel-name #:channel-live-p #:channel-state
    #:channel-paused-p #:channel-thread
    #:msg #:make-msg #:msg-id #:msg-channel #:msg-target #:msg-thread #:msg-author
-   #:msg-text #:msg-ts #:msg-ts-known-p #:msg-reply-to #:normalize #:deliver
+   #:msg-text #:msg-ts #:msg-ts-known-p #:msg-reply-to #:msg-burst #:normalize #:deliver
+   #:*turn-sender*
    #:message-digest #:digest-text #:make-followup-selector
    #:make-turn-reuse #:remember-turn-work #:take-turn-work #:clear-turn-work)
   (:documentation "Channel protocol and normalized message type."))

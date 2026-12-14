@@ -13,4 +13,5 @@
      (register-meta-tools)
      (register-presence-tools)
      (register-proactive-tools)
+     (register-reply-tools)
      (register-web-tools)))

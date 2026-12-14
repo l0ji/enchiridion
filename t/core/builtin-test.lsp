@@ -185,6 +185,14 @@
   (ok (signals (enchiridion.tools.builtin:proactive-run (list :text "hello"))
                'enchiridion.errors:tool-error)))
 
+(deftest reply-tool-validates-and-refuses-direct-dispatch ()
+  (ok (signals (enchiridion.tools.builtin:reply-run '())
+               'enchiridion.errors:schema-error))
+  (ok (signals (enchiridion.tools.builtin:reply-run (list :text "  "))
+               'enchiridion.errors:schema-error))
+  (ok (signals (enchiridion.tools.builtin:reply-run (list :text "hello"))
+               'enchiridion.errors:tool-error)))
+
 (deftest every-builtin-registers ()
   (enchiridion.tools:clear-registry)
   (unwind-protect
@@ -192,7 +200,7 @@
          (enchiridion.tools.builtin:register-builtin-tools)
          (dolist (name '("index" "read-file" "write-file" "edit-file" "glob"
                          "shell" "search" "blockops" "memory" "meta" "presence"
-                         "message-operator" "web"))
+                         "message-operator" "send-message" "web"))
            (ok (enchiridion.tools:find-tool name))))
     (enchiridion.tools:clear-registry)))
 

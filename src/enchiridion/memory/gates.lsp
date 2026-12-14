@@ -1004,3 +1004,89 @@ the cap, so a spent budget can hold a complete candidate back until next tick."
                (gate-t2-candidate store (getf build :generation-id)
                                   :canaries canaries :scorer scorer :now now
                                   :tail (prepare-tail sample pending))))))))))
+
+(defun read-replay-probes (path)
+  "Read session, channel, cue, and expected evidence from a TSV file at PATH.
+Blank lines and lines starting with # are skipped."
+  (with-open-file (stream path :external-format :utf-8)
+    (loop for line = (read-line stream nil)
+          for number from 1
+          while line
+          unless (or (zerop (length line)) (char= (char line 0) #\#))
+            collect (let ((fields (uiop:split-string line :separator '(#\Tab))))
+                      (unless (and (= (length fields) 4)
+                                   (every (lambda (field)
+                                            (plusp (length (string-trim " " field))))
+                                          fields))
+                        (error 'enchiridion.errors:configuration-error
+                               :key :replay
+                               :detail (format nil "Expected four nonempty TSV fields on line ~D."
+                                               number)))
+                      (destructuring-bind (session channel cue evidence) fields
+                        (list :session session :channel channel :cue cue
+                              :evidence evidence))))))
+
+(defun replay-task-score (store task generation now budget)
+  (let* ((cue (task-cue-text (getf task :cue)))
+         (rows (retrieve-rows-for-turn store cue :session (getf task :session)
+                                       :channel (getf task :channel)
+                                       :generation generation :now now)))
+    (if (getf task :evidence)
+        (let ((pack (render-pack (select-pack-rows store cue rows)
+                                 :cue cue :budget budget)))
+          (if (and pack (search (getf task :evidence) pack :test #'char-equal))
+              1 0))
+        (answer-scorer store task nil rows))))
+
+(defun replay-arm-comparison (scores arm baseline)
+  (let ((wins 0) (losses 0) (total 0.0) (count (length scores)))
+    (dolist (row scores)
+      (let ((delta (- (nth arm row) (nth baseline row))))
+        (incf total delta)
+        (cond ((plusp delta) (incf wins))
+              ((minusp delta) (incf losses)))))
+    (list :delta (/ total count)
+          :wins wins
+          :losses losses
+          :ties (- count wins losses))))
+
+(defun replay-generation (store candidate &key (budget *memory-pack-chars*)
+                                            probes (now (get-universal-time)))
+  "Replay retrieval for CANDIDATE against raw history and live generation on STORE.
+Uses PROBES (from READ-REPLAY-PROBES) when supplied, or log-derived UTILITY-TASKS.
+Disables embedding and model reranking; never writes gate results or promotes."
+  (unless (and (integerp budget) (plusp budget)
+               (integerp candidate) (plusp candidate)
+               (generation-row store candidate))
+    (error 'enchiridion.errors:configuration-error
+           :key :replay
+           :detail "Expected a positive budget and an existing candidate generation."))
+  (let ((live (live-generation-id store)))
+    (when (= live candidate)
+      (error 'enchiridion.errors:configuration-error
+             :key :replay
+             :detail (format nil "Candidate must differ from live generation ~D." live)))
+    (let* ((*memory-embedder* nil)
+           (*memory-reranker* nil)
+           (*gate-pack-chars* budget)
+           (arms (list nil live candidate))
+           (tasks (if probes probes (utility-tasks store))))
+      (if (null tasks)
+          (list :replayed nil :reason :no-tasks
+                :budget budget :live live :candidate candidate)
+          (let* ((scores (loop for task in tasks
+                               collect (loop for arm in arms
+                                             collect (replay-task-score store task arm now budget))))
+                 (count (length scores)))
+            (list :replayed t
+                  :tasks count
+                  :budget budget
+                  :live live
+                  :candidate candidate
+                  :metric (if probes :evidence :source-rank)
+                  :raw (/ (reduce #'+ scores :key #'first) count)
+                  :live-score (/ (reduce #'+ scores :key #'second) count)
+                  :candidate-score (/ (reduce #'+ scores :key #'third) count)
+                  :vs-live (replay-arm-comparison scores 2 1)
+                  :vs-raw (replay-arm-comparison scores 2 0)
+                  :live-vs-raw (replay-arm-comparison scores 1 0)))))))

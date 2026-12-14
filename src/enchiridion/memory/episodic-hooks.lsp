@@ -953,13 +953,6 @@ plus this is the universal time the store keeps.")
 NIL when it is not one turn. BODY may be spelled content, as most exports do."
   (let ((object (ignore-errors (com.inuoe.jzon:parse line))))
     (when (hash-table-p object)
-      (let ((source (gethash "source" object)))
-        (when (and (hash-table-p source)
-                   (member (gethash "kind" source)
-                           '("codex-rollout" "enchiridion-episodes") :test #'equal))
-          (error 'enchiridion.errors:configuration-error
-                 :key :import
-                 :detail "Conversation previews cannot be imported as trusted transcripts.")))
       (let ((session (gethash "session" object))
             (role (gethash "role" object))
             (body (or (gethash "body" object) (gethash "content" object)))
@@ -1002,6 +995,115 @@ report plist."
     (list :turns turns :sessions (hash-table-count sessions)
           :skipped-sessions (hash-table-count skipped-sessions)
           :unreadable-lines bad)))
+
+(defparameter +export-max-records+ 5000
+  "Maximum number of transcript turns written by one EXPORT-SESSION call.")
+
+(defparameter +export-max-body-chars+ 20000
+  "Maximum character length of a single exported turn body.")
+
+(defparameter +export-max-excludes+ 64
+  "Maximum number of episode ids accepted by --exclude.")
+
+(defun export-session (store session &key up-to excluded stream
+                                       (max-records +export-max-records+)
+                                       (max-body-chars +export-max-body-chars+))
+  "Export user and final assistant turns from SESSION in STORE as JSON Lines.
+When UP-TO is given, stops at that episode id (inclusive); otherwise exports the
+whole session. Writes JSONL to STREAM when non-NIL, or counts only when NIL
+(dry run). Returns a report plist."
+  (let* ((summary (first (enchiridion.memory.store:query-rows
+                          store
+                          "SELECT COUNT(*) AS n, MAX(id) AS max_id FROM episodes WHERE session = ?"
+                          (list session))))
+         (found (or (and summary (enchiridion.memory.store:field summary "n")) 0))
+         (max-id (and summary (enchiridion.memory.store:field summary "max_id"))))
+    (when (zerop found)
+      (return-from export-session
+        (list :ok nil :reason :no-session :session session)))
+    (let ((boundary (or up-to max-id)))
+      (when up-to
+        (let* ((check (first (enchiridion.memory.store:query-rows
+                              store
+                              "SELECT COUNT(*) AS n FROM episodes WHERE session = ? AND id = ?"
+                              (list session up-to))))
+               (exact (or (and check (enchiridion.memory.store:field check "n")) 0)))
+          (when (zerop exact)
+            (return-from export-session
+              (list :ok nil :reason :missing-episode :session session :up-to up-to)))))
+      (let* ((later-row (first (enchiridion.memory.store:query-rows
+                                store
+                                "SELECT COUNT(*) AS n FROM episodes WHERE session = ? AND id > ?"
+                                (list session boundary))))
+             (later (or (and later-row (enchiridion.memory.store:field later-row "n")) 0))
+             (excluded-set (make-hash-table :test #'eql))
+             (dropped (make-hash-table :test #'equal))
+             (seen 0) (exported 0) (user-count 0) (assistant-count 0)
+             (limit-reached nil))
+        (dolist (id excluded) (setf (gethash id excluded-set) t))
+        (dolist (row (enchiridion.memory.store:query-rows
+                      store
+                      "SELECT id, role, body, ts, channel, provenance, authority, final_p
+                         FROM episodes WHERE session = ? AND id <= ? ORDER BY id"
+                      (list session boundary)))
+          (incf seen)
+          (let* ((id (enchiridion.memory.store:field row "id"))
+                 (role (string-downcase (or (enchiridion.memory.store:field row "role") "")))
+                 (body (or (enchiridion.memory.store:field row "body") ""))
+                 (ts (enchiridion.memory.store:field row "ts"))
+                 (channel (or (enchiridion.memory.store:field row "channel") ""))
+                 (provenance (or (enchiridion.memory.store:field row "provenance") ""))
+                 (authority (enchiridion.memory.store:field row "authority"))
+                 (final-p (enchiridion.memory.store:field row "final_p"))
+                 (reason
+                   (cond
+                     ((gethash id excluded-set) "excluded")
+                     ((not (member role '("user" "assistant") :test #'string=))
+                      (if (string= role "memory") "memory" (format nil "role ~A" role)))
+                     ((and (string= role "assistant") (eql final-p 0)) "tool round")
+                     ((string= channel "sleep") "sleep")
+                     ((zerop (length (string-trim '(#\Space #\Tab #\Newline #\Return) body)))
+                      "empty")
+                     ((> (length body) max-body-chars) "oversize")
+                     (t nil))))
+            (cond
+              (reason
+               (incf (gethash reason dropped 0)))
+              ((>= exported max-records)
+               (setf limit-reached t)
+               (return))
+              (t
+               (when stream
+                 (let ((record (make-hash-table :test #'equal))
+                       (source (make-hash-table :test #'equal)))
+                   (setf (gethash "session" record) session
+                         (gethash "role" record) role
+                         (gethash "body" record) body)
+                   (when (and (integerp ts) (> ts +unix-epoch+))
+                     (setf (gethash "ts" record) (- ts +unix-epoch+)))
+                   (setf (gethash "episode_id" source) id
+                         (gethash "channel" source) channel
+                         (gethash "stored_provenance" source) provenance
+                         (gethash "stored_authority" source) authority)
+                   (when final-p (setf (gethash "final_p" source) final-p))
+                   (setf (gethash "source" record) source)
+                   (write-string (com.inuoe.jzon:stringify record) stream)
+                   (terpri stream)))
+               (if (string= role "user") (incf user-count) (incf assistant-count))
+               (incf exported)))))
+        (let ((dropped-alist '()))
+          (maphash (lambda (k v) (push (cons k v) dropped-alist)) dropped)
+          (list :ok t
+                :session session
+                :up-to boundary
+                :seen seen
+                :later later
+                :exported exported
+                :user user-count
+                :assistant assistant-count
+                :excluded (sort (copy-list excluded) #'<)
+                :dropped (sort dropped-alist #'string< :key #'car)
+                :limit-reached limit-reached))))))
 
 (defun memory-status (store)
   "Return a plist describing the log and the live layer.

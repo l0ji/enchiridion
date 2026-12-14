@@ -17,12 +17,6 @@ For the full list of CLI and REPL commands, run `enchiridion help` (or
 | [Tools and plugins](tools-and-plugins.md) | Built-in tools, writing `.lsp` plugins and `.md` skills, verification, and hot-reload |
 | [Deployment](deployment.md) | Docker Compose, Tailscale Serve, backups, supervisor/schedule, and secret isolation |
 
-## Offline tools
-
-- [Codex rollout preview](../tools/codex-rollout-import.md) and [session fork export](../tools/session-fork.md)
-- [Conversation quarantine](../tools/conversation-quarantine.md)
-- [Folding evaluation](../tools/folding-eval.md)
-
 ## Reference
 
 | Page | Covers |

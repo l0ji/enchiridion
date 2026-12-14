@@ -405,7 +405,11 @@ here: their handlers own that refusal."
      ("memory rollback <id>" "Roll back a live generation to its parent.")
      ("memory canaries" "List configured, approved, and shadow canary checks.")
      ("memory canaries approve|discard|revoke <id>" "Approve, discard, or revoke a canary.")
-     ("memory import <file>" "Import turns from a JSON Lines file."))
+     ("memory import <file>" "Import turns from a JSON Lines file.")
+     ("memory export --session <id> [--up-to <ep>] [--exclude <ids>] [--dry-run]"
+      "Export a session (or prefix) as JSON Lines.")
+     ("memory replay <id> [budget] [probes.tsv]"
+      "Replay retrieval for candidate ID against live and raw history."))
     ("sessions"
      ("sessions" "List stored sessions with their turn counts."))
     ("journey"
@@ -1500,10 +1504,131 @@ file a block is backed by."
 
 (declaim (ftype (function (list) integer) cmd-memory))
 
+(defun parse-positive-int (text)
+  "Parse TEXT as a positive integer with no trailing junk, or return NIL."
+  (when (and (stringp text) (plusp (length text)) (every #'digit-char-p text))
+    (let ((value (ignore-errors (parse-integer text))))
+      (and (integerp value) (plusp value) value))))
+
+(defun print-replay-comparison (label comparison)
+  (say "~A: delta ~,4F, wins ~D, losses ~D, ties ~D"
+       label (getf comparison :delta) (getf comparison :wins)
+       (getf comparison :losses) (getf comparison :ties)))
+
+(defun cmd-memory-replay (store arguments)
+  "Replay candidate retrieval against raw history and live generation."
+  (unless (<= 1 (length arguments) 3)
+    (say "Usage: ~A replay <candidate-id> [budget] [probes.tsv]" (command-label "memory"))
+    (return-from cmd-memory-replay 2))
+  (let* ((candidate (parse-positive-int (first arguments)))
+         (budget-arg (second arguments))
+         (budget (if budget-arg
+                     (parse-positive-int budget-arg)
+                     enchiridion.memory:*memory-pack-chars*))
+         (probes-path (third arguments)))
+    (unless (and candidate budget)
+      (say "Usage: ~A replay <candidate-id> [budget] [probes.tsv]" (command-label "memory"))
+      (return-from cmd-memory-replay 2))
+    (when (and probes-path (not (probe-file probes-path)))
+      (say "No probe file at ~A." probes-path)
+      (return-from cmd-memory-replay 2))
+    (handler-case
+        (let* ((probes (and probes-path (enchiridion.memory:read-replay-probes probes-path)))
+               (report (enchiridion.memory:replay-generation
+                        store candidate :budget budget :probes probes)))
+          (cond
+            ((not (getf report :replayed))
+             (say "no tasks to score.")
+             1)
+            (t
+             (say "~D tasks; ~D chars; live ~D; candidate ~D; metric: ~A"
+                  (getf report :tasks) (getf report :budget)
+                  (getf report :live) (getf report :candidate)
+                  (if (eq (getf report :metric) :evidence)
+                      "literal evidence hit rate"
+                      "historical source-rank proxy"))
+             (say "Raw ~,4F; live ~,4F; candidate ~,4F"
+                  (getf report :raw) (getf report :live-score)
+                  (getf report :candidate-score))
+             (print-replay-comparison "Candidate vs live" (getf report :vs-live))
+             (print-replay-comparison "Candidate vs raw" (getf report :vs-raw))
+             (print-replay-comparison "Live vs raw" (getf report :live-vs-raw))
+             0)))
+      (enchiridion.errors:configuration-error (condition)
+        (say "~A" (enchiridion.errors:condition-report-line condition))
+        2))))
+
+(defun cmd-memory-export (store arguments)
+  "Export a session (or prefix) from STORE as JSON Lines."
+  (let ((session nil) (up-to nil) (excluded '()) (dry-run nil) (rest arguments))
+    (flet ((usage (&optional message)
+             (when message (say "~A" message))
+             (say "Usage: ~A export --session <id> [--up-to <ep>] [--exclude <id[,id...]>] [--dry-run]"
+                  (command-label "memory"))
+             (return-from cmd-memory-export 2)))
+      (loop while rest
+            do (let ((flag (pop rest)))
+                 (cond
+                   ((string= flag "--session")
+                    (let ((value (pop rest)))
+                      (when (or (null value) (zerop (length (string-trim " " value))))
+                        (usage "--session requires a value."))
+                      (setf session value)))
+                   ((string= flag "--up-to")
+                    (let ((value (parse-positive-int (pop rest))))
+                      (unless value (usage "--up-to takes a positive integer episode id."))
+                      (setf up-to value)))
+                   ((string= flag "--exclude")
+                    (let ((value (pop rest)))
+                      (unless (and value (plusp (length value)))
+                        (usage "--exclude requires one or more integer episode ids."))
+                      (dolist (part (uiop:split-string value :separator '(#\,)))
+                        (let ((id (parse-positive-int part)))
+                          (unless id (usage "--exclude takes positive integer episode ids."))
+                          (pushnew id excluded :test #'eql)))))
+                   ((string= flag "--dry-run")
+                    (setf dry-run t))
+                   (t
+                    (usage (format nil "Unknown option ~A." flag))))))
+      (unless session (usage "--session is required."))
+      (when (> (length excluded) 64)
+        (usage "--exclude takes at most 64 ids.")))
+    (let ((report (enchiridion.memory:export-session
+                   store session :up-to up-to :excluded excluded
+                   :stream (unless dry-run *standard-output*))))
+      (unless (getf report :ok)
+        (case (getf report :reason)
+          (:no-session (say "no transcript rows for session ~A" session))
+          (:missing-episode (say "episode ~D is not in session ~A" up-to session))
+          (t (say "export failed: ~(~A~)" (getf report :reason))))
+        (return-from cmd-memory-export 1))
+      (cond
+        (dry-run
+         (let ((dropped (getf report :dropped))
+               (excl (getf report :excluded)))
+           (say "dry run, no records written")
+           (say "  session   ~A  boundary  episode ~D (inclusive)"
+                (getf report :session) (getf report :up-to))
+           (say "  range     ~D rows read, ~D later, excluded ~A~A"
+                (getf report :seen) (getf report :later)
+                (if excl (format nil "~{~D~^, ~}" excl) "none")
+                (if (getf report :limit-reached) ", cap reached" ""))
+           (say "  records   ~D (user ~D, assistant ~D), dropped ~A"
+                (getf report :exported) (getf report :user) (getf report :assistant)
+                (if dropped
+                    (format nil "~{~A~^, ~}"
+                            (mapcar (lambda (pair) (format nil "~A ~D" (car pair) (cdr pair)))
+                                    dropped))
+                    "none"))))
+        (t
+         (format *error-output* "wrote ~D record~:P~%" (getf report :exported))
+         (finish-output *error-output*)))
+      0)))
+
 (defun cmd-memory (arguments)
   "Search sessions, memories and episodes, or run a log action.
-The first argument selects an action when it is STATUS, BUILD, IMPORT,
-PREFLIGHT, CANDIDATES, GATES, PROMOTE, REGATE, ROLLBACK or CANARIES.
+The first argument selects an action when it is STATUS, BUILD, IMPORT, EXPORT,
+REPLAY, PREFLIGHT, CANDIDATES, GATES, PROMOTE, REGATE, ROLLBACK or CANARIES.
 Anything else is a search query, so the common call keeps working."
   (when (string-equal (first arguments) "trace")
     (return-from cmd-memory (cmd-memory-trace (rest arguments))))
@@ -1607,6 +1732,10 @@ Anything else is a search query, so the common call keeps working."
                          (getf report :skipped-sessions) (getf report :unreadable-lines))
                     (say "Scheduled T2 uses daily budget admission. Manual builds are not gated, but their usage counts.")
                     0)))))
+            ((string= action "export")
+             (cmd-memory-export store (rest arguments)))
+            ((string= action "replay")
+             (cmd-memory-replay store (rest arguments)))
             ((string= action "build")
              (let ((report (enchiridion.memory:build-candidate store)))
                (cond

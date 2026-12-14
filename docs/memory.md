@@ -135,7 +135,16 @@ promoting it:
 A failing candidate is quarantined without touching the live generation. On a
 fresh log, T2 skips until enough Q&A pairs exist (`enchiridion memory preflight`
 reports any missing prerequisites). Manage generations with `enchiridion memory
-candidates|gates|build|promote|regate|adopt|rollback`.
+candidates|gates|build|promote|regate|adopt|rollback|replay`.
+
+`memory replay <id> [budget] [probes.tsv]` scores candidate `<id>` against raw
+history and the live generation without writing gate results or promoting. Pass
+a tab-separated probe file (`session`, `channel`, `cue`, `expected evidence`) to
+measure literal evidence hit rate instead of the source-rank proxy.
+
+`memory export --session <id> [--up-to <ep>] [--exclude <ids>] [--dry-run]`
+exports user and final assistant turns from a session (or prefix) as JSON Lines
+compatible with `memory import`.
 
 `memory adopt <id>` makes a completed candidate live without running the
 gates and records an operator-override check. Use it to rescue a generation

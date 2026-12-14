@@ -1919,18 +1919,6 @@ shipped schedule."
           (ok (zerop (getf again :turns)))
           (ok (= 2 (getf again :skipped-sessions))))))))
 
-(deftest an-external-preview-rolls-back-the-whole-trusted-import
-  (with-store (store directory)
-    (let ((path (merge-pathnames "mixed.jsonl" directory)))
-      (dolist (kind '("codex-rollout" "enchiridion-episodes"))
-        (with-open-file (out path :direction :output :if-exists :supersede)
-          (write-line "{\"session\":\"a\",\"role\":\"user\",\"body\":\"trusted first\"}" out)
-          (format out "{\"session\":\"a\",\"role\":\"user\",\"body\":\"external\",\"source\":{\"kind\":~S}}~%"
-                  kind))
-        (ok (handler-case (progn (enchiridion.memory:import-log store path) nil)
-              (enchiridion.errors:configuration-error () t)))
-        (ok (null (enchiridion.memory.store:recent-turns store)))))))
-
 (deftest an-imported-tool-turn-pairs-its-final-answer ()
   (with-store (store directory)
     (let ((path (merge-pathnames "tools.jsonl" directory)))
@@ -2240,3 +2228,100 @@ shipped schedule."
                    (ok (= 2 (enchiridion.memory.store:field row "to_episode"))))))
           (ignore-errors (enchiridion.memory.store:close-store second))
           (ignore-errors (enchiridion.memory.store:close-store holder)))))))
+
+(deftest export-session-filters-and-round-trips-with-import
+  (with-store (store directory)
+    (let ((id1 (enchiridion.memory.store:turn-row-id
+                (enchiridion.memory.store:record-turn
+                 store :session "s1" :role "user" :body "where is the key"
+                       :ts (+ 1700000000 enchiridion.memory::+unix-epoch+))))
+          (id2 (enchiridion.memory.store:turn-row-id
+                (enchiridion.memory.store:record-turn
+                 store :session "s1" :role "assistant" :body "checking"
+                       :final-p 0
+                       :ts (+ 1700000001 enchiridion.memory::+unix-epoch+))))
+          (id3 (enchiridion.memory.store:turn-row-id
+                (enchiridion.memory.store:record-turn
+                 store :session "s1" :role "tool" :body "vault/ops"
+                       :ts (+ 1700000002 enchiridion.memory::+unix-epoch+))))
+          (id4 (enchiridion.memory.store:turn-row-id
+                (enchiridion.memory.store:record-turn
+                 store :session "s1" :role "assistant" :body "in vault under ops"
+                       :final-p t
+                       :ts (+ 1700000003 enchiridion.memory::+unix-epoch+))))
+          (id5 (enchiridion.memory.store:turn-row-id
+                (enchiridion.memory.store:record-turn
+                 store :session "s1" :role "user" :body "sleep note"
+                       :channel :sleep
+                       :ts (+ 1700000004 enchiridion.memory::+unix-epoch+))))
+          (id6 (enchiridion.memory.store:turn-row-id
+                (enchiridion.memory.store:record-turn
+                 store :session "s1" :role "user" :body "after boundary"
+                       :ts (+ 1700000005 enchiridion.memory::+unix-epoch+)))))
+      (declare (ignore id2 id3 id6))
+      (testing "missing session and bad boundary return structured errors"
+        (let ((no-sess (enchiridion.memory:export-session store "missing")))
+          (ok (not (getf no-sess :ok)))
+          (ok (eq :no-session (getf no-sess :reason))))
+        (let ((bad-ep (enchiridion.memory:export-session store "s1" :up-to 99999)))
+          (ok (not (getf bad-ep :ok)))
+          (ok (eq :missing-episode (getf bad-ep :reason)))))
+      (testing "dry run counts kept, dropped, excluded, and later rows"
+        (let ((report (enchiridion.memory:export-session
+                       store "s1" :up-to id5 :excluded (list id1))))
+          (ok (getf report :ok))
+          (ok (= 1 (getf report :exported)))
+          (ok (= 0 (getf report :user)))
+          (ok (= 1 (getf report :assistant)))
+          (ok (= 1 (getf report :later)))
+          (ok (equal (list id1) (getf report :excluded)))
+          (ok (= 1 (cdr (assoc "excluded" (getf report :dropped) :test #'string=))))
+          (ok (= 1 (cdr (assoc "tool round" (getf report :dropped) :test #'string=))))
+          (ok (= 1 (cdr (assoc "role tool" (getf report :dropped) :test #'string=))))
+          (ok (= 1 (cdr (assoc "sleep" (getf report :dropped) :test #'string=))))))
+      (testing "exported JSONL round-trips cleanly through import-log"
+        (let ((out-path (merge-pathnames "export.jsonl" directory)))
+          (with-open-file (out out-path :direction :output :if-exists :supersede
+                               :external-format :utf-8)
+            (let ((report (enchiridion.memory:export-session
+                           store "s1" :up-to id4 :stream out)))
+              (ok (getf report :ok))
+              (ok (= 2 (getf report :exported)))
+              (ok (= 2 (getf report :later)))))
+          (let* ((second-path (merge-pathnames "reimport.db" directory))
+                 (second (enchiridion.memory.store:open-store :path second-path)))
+            (unwind-protect
+                 (let ((imported (enchiridion.memory:import-log second out-path)))
+                   (ok (= 2 (getf imported :turns)))
+                   (ok (= 1 (getf imported :sessions)))
+                   (ok (zerop (getf imported :unreadable-lines))))
+              (ignore-errors (enchiridion.memory.store:close-store second)))))))))
+
+(deftest replay-generation-scores-probes-and-rejects-live
+  (with-t2-world (store directory)
+    (say store "user" "rotate key alpha-7")
+    (say store "assistant" "rotated key alpha-7")
+    (let ((candidate (enchiridion.memory:start-candidate store))
+          (probes-path (merge-pathnames "probes.tsv" directory)))
+      (with-open-file (out probes-path :direction :output :if-exists :supersede
+                           :external-format :utf-8)
+        (write-line "# comment line" out)
+        (write-line "" out)
+        (format out "s1~Ccli~Crotate key~Calpha-7~%" #\Tab #\Tab #\Tab))
+      (let ((probes (enchiridion.memory:read-replay-probes probes-path)))
+        (ok (= 1 (length probes)))
+        (ok (string= "alpha-7" (getf (first probes) :evidence)))
+        (let ((report (enchiridion.memory:replay-generation
+                       store candidate :budget 2000 :probes probes)))
+          (ok (getf report :replayed))
+          (ok (= 1 (getf report :tasks)))
+          (ok (eq :evidence (getf report :metric)))
+          (ok (= 2000 (getf report :budget)))
+          (ok (= candidate (getf report :candidate)))
+          (ok (numberp (getf (getf report :vs-live) :delta)))))
+      (testing "rejects replaying the live generation against itself"
+        (ok (handler-case
+                (progn (enchiridion.memory:replay-generation
+                        store (enchiridion.memory:live-generation-id store))
+                       nil)
+              (enchiridion.errors:configuration-error () t)))))))

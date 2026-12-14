@@ -82,7 +82,10 @@ field by field.
 | `:fluxer` | `:room-gate` | `nil` | Optional `(guild-id channel-id)` pair for the experimental mention-only room responder |
 | `:fluxer` | `:room-debounce-seconds` | `nil` | Optional quiet period from 1 to 30 seconds before ambient room traffic wakes the bot; other values disable debounce |
 | `:fluxer` | `:room-probe` | `nil` | Optional `(guild-id channel-id)` pair of strings; log the first matching human message without queuing it |
-| `:fluxer` | `:typing-wait-seconds` | `8` | Maximum wait for a typing sender before sending a ready reply (`0` to `30`, `0` disables) |
+| `:fluxer` | `:dm-debounce-seconds` | `2` | Quiet window in seconds to coalesce a rapid burst of DMs from the same sender before starting a turn (`0` to `15`, `0` disables) |
+| `:fluxer` | `:typing-wait-seconds` | `8` | Maximum wait for a typing sender before starting a burst or sending a ready reply (`0` to `30`, `0` disables) |
+| `:fluxer` | `:outbound-typing` | `t` | Send periodic outbound typing indicators while working on a DM turn |
+| `:fluxer` | `:max-mid-turn-messages` | `8` | Maximum `send-message` calls allowed per DM turn (`0` to `32`, `0` disables) |
 | `:fluxer` | `:custom-status` | `t` | Publish a temporary public mood after replies |
 | `:fluxer` | `:custom-status-user` | `nil` | Restrict updates to one allowed user and permit custom text |
 | `:fluxer` | `:custom-status-ttl-seconds` | `300` | Status lifetime before clearing |

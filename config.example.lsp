@@ -27,7 +27,10 @@
      (:enabled nil)
      (:allowed-users nil)            ; e.g. ("your-user-id")
      (:token-env "FLUXER_BOT_TOKEN")
+     (:dm-debounce-seconds 2)        ; coalesce rapid bursts of small DMs (0 disables)
      (:typing-wait-seconds 8)        ; wait for a sender who is typing
+     (:outbound-typing t)            ; show typing indicator while working on a DM
+     (:max-mid-turn-messages 8)      ; max send-message calls per DM turn (0 disables)
      (:custom-status t)              ; temporary public mood
      (:custom-status-user nil))      ; optionally restrict status to one user
 

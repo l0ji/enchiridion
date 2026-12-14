@@ -2192,3 +2192,115 @@ message: the frame tests do that once, at the edge.")
              (ok (null (enchiridion.channel:channel-live-p channel)))))
       (enchiridion.llm.secrets:clear-secrets)
       (ignore-errors (enchiridion.channel:channel-stop channel)))))
+
+(deftest outbound-typing-posts-to-the-typing-endpoint-and-respects-config ()
+  (let* ((urls '())
+         (worker-hit (bordeaux-threads:make-semaphore))
+         (channel (enchiridion.channel.fluxer:make-fluxer-channel
+                   :config '(:allowed-users ("u-1") :outbound-typing t))))
+    (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake-token")
+    (let ((enchiridion.llm::*http-request-function*
+            (lambda (url &rest options)
+              (push (list url (getf options :method)) urls)
+              "")))
+      (ok (enchiridion.channel.fluxer::post-typing "fake-token" "d-1"))
+      (ok (equal '("https://api.fluxer.app/v1/channels/d-1/typing" :post)
+                 (first urls))))
+    (setf urls nil)
+    (let ((disabled (enchiridion.channel.fluxer:make-fluxer-channel
+                     :config '(:allowed-users ("u-1") :outbound-typing nil))))
+      (ng (enchiridion.channel.fluxer::channel-outbound-typing-p disabled))
+      (enchiridion.channel.fluxer::start-typing-indicator disabled "d-1")
+      (ng (enchiridion.channel.fluxer::fluxer-channel-typing-target disabled)))
+    (unwind-protect
+         (progn
+           (setf (enchiridion.channel.fluxer::fluxer-channel-typing-worker channel)
+                 (bordeaux-threads:make-thread
+                  (lambda ()
+                    (let ((enchiridion.llm::*http-request-function*
+                            (lambda (url &rest options)
+                              (push (list url (getf options :method)) urls)
+                              (bordeaux-threads:signal-semaphore worker-hit)
+                              "")))
+                      (enchiridion.channel.fluxer::run-typing-worker channel)))))
+           (enchiridion.channel.fluxer::start-typing-indicator channel "d-1")
+           (ok (bordeaux-threads:wait-on-semaphore worker-hit :timeout 2))
+           (enchiridion.channel.fluxer::stop-typing-indicator channel)
+           (ok (equal '("https://api.fluxer.app/v1/channels/d-1/typing" :post)
+                      (first urls))))
+      (enchiridion.channel.fluxer::stop-typing-worker channel))))
+
+(deftest dm-burst-coalescing-folds-rapid-same-route-messages-and-waits-for-typing ()
+  (let* ((now 100)
+         (step 0)
+         (channel (enchiridion.channel.fluxer:make-fluxer-channel
+                   :config '(:allowed-users ("u-1" "u-2")
+                             :dm-debounce-seconds 2
+                             :typing-wait-seconds 8)
+                   :followups-p t))
+         (m1 (list* :id "m-1" :content "hey" +direct-message+))
+         (m2 (list* :id "m-2" :content "can you check" +direct-message+))
+         (m3 (list* :id "m-3" :content "the logs?" +direct-message+))
+         (other (list* :id "m-other" :author '(:id "u-2") :content "hi" +direct-message+)))
+    (setf (enchiridion.channel.fluxer::fluxer-channel-pending channel)
+          (list m2 other))
+    (let ((burst
+            (enchiridion.channel.fluxer::collect-dm-burst
+             channel m1
+             :clock (lambda () now)
+             :wait (lambda (event lock &key timeout)
+                     (declare (ignore event lock))
+                     (incf step)
+                     (cond
+                       ((= step 1)
+                        (incf now 1)
+                        (setf (enchiridion.channel.fluxer::fluxer-channel-pending channel)
+                              (append (enchiridion.channel.fluxer::fluxer-channel-pending channel)
+                                      (list m3))))
+                       (t
+                        (incf now (or timeout 2))))))))
+      (ok (equal '("m-2" "m-3")
+                 (mapcar (lambda (item) (getf item :id)) burst)))
+      (ok (equal '("m-other")
+                 (mapcar (lambda (item) (getf item :id))
+                         (enchiridion.channel.fluxer::fluxer-channel-pending channel))))))
+  (let ((disabled (enchiridion.channel.fluxer:make-fluxer-channel
+                   :config '(:dm-debounce-seconds 0)
+                   :followups-p t)))
+    (ok (null (enchiridion.channel.fluxer::collect-dm-burst disabled +direct-message+)))))
+
+(deftest mid-turn-send-message-posts-early-anchors-first-only-and-enforces-cap ()
+  (let ((posted '())
+        (cap-signalled nil))
+    (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel
+                    :config '(:allowed-users ("u-1") :max-mid-turn-messages 2)
+                    :followups-p t
+                    :turn (lambda (message steer prior-work)
+                            (declare (ignore message steer prior-work))
+                            (ok (functionp enchiridion.channel:*turn-sender*))
+                            (funcall enchiridion.channel:*turn-sender* "first update")
+                            (funcall enchiridion.channel:*turn-sender* "second update")
+                            (handler-case
+                                (funcall enchiridion.channel:*turn-sender* "third blocked")
+                              (enchiridion.errors:tool-error ()
+                                (setf cap-signalled t)))
+                            (list :ok-p t :silent-p t :reply "")))))
+      (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
+      (let ((enchiridion.llm::*http-request-function*
+              (lambda (url &rest options)
+                (declare (ignore url))
+                (push (enchiridion.llm:parse-json (getf options :content)) posted)
+                "{\"id\":\"reply\"}")))
+        (enchiridion.channel.fluxer::handle-inkbound
+         channel +direct-message+
+         :burst (list (list* :id "m-2" :content "part two" +direct-message+))))
+      (let ((ordered (nreverse posted)))
+        (ok (= 2 (length ordered)))
+        (ok (equal "first update" (getf (first ordered) :content)))
+        (ok (equal '(:message_id "m-1") (getf (first ordered) :message_reference)))
+        (ok (equal "second update" (getf (second ordered) :content)))
+        (ng (getf (second ordered) :message_reference)))
+      (ok cap-signalled)
+      (let ((reactions (enchiridion.channel.fluxer::fluxer-channel-reaction-pending channel)))
+        (ok (eq :delivered (gethash "d-1/m-1" reactions)))
+        (ok (eq :delivered (gethash "d-1/m-2" reactions)))))))

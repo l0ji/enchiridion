@@ -68,6 +68,21 @@ Prevents rapid retry loops when a gateway reaches READY and immediately closes."
 
 (defparameter +typing-fresh-seconds+ 8)
 
+(defparameter +typing-timeout-seconds+ 5
+  "HTTP timeout in seconds for a single outbound typing indicator request.")
+
+(defparameter +typing-refresh-seconds+ 7
+  "Seconds between outbound typing refreshes while a DM turn is running.")
+
+(defparameter +typing-stop-seconds+ 1
+  "Seconds to wait for the typing worker thread to exit during stop.")
+
+(defparameter +dm-burst-message-limit+ 8
+  "Maximum additional DM messages folded into one burst or in-flight steer.")
+
+(defparameter +max-mid-turn-messages-cap+ 32
+  "Upper bound for configurable :MAX-MID-TURN-MESSAGES.")
+
 (defparameter +worker-wait-seconds+ 0.2
   "Semaphore wait timeout in seconds before re-checking the stop flag.")
 
@@ -984,7 +999,26 @@ before websocket-driver discards it."))
                       :type boolean)
    (active-reactions :accessor fluxer-channel-active-reactions :initform nil
                      :type list
-                     :documentation "Reaction keys for messages claimed by the current turn."))
+                     :documentation "Reaction keys for messages claimed by the current turn.")
+   (typing-target :accessor fluxer-channel-typing-target :initform nil
+                  :type (or null string)
+                  :documentation "DM channel ID currently showing outbound typing, or NIL.")
+   (typing-pulse :accessor fluxer-channel-typing-pulse :initform 0
+                 :type (integer 0 *)
+                 :documentation "Monotonic counter bumped to trigger an immediate typing refresh.")
+   (typing-lock :accessor fluxer-channel-typing-lock
+                :initform (bordeaux-threads:make-lock "fluxer typing")
+                :type t
+                :documentation "Guards TYPING-TARGET, TYPING-PULSE, and TYPING-STOPPING-P.")
+   (typing-ready :accessor fluxer-channel-typing-ready
+                 :initform (bordeaux-threads:make-condition-variable :name "fluxer typing")
+                 :type t
+                 :documentation "Signalled when outbound typing starts, pulses, stops, or shuts down.")
+   (typing-worker :accessor fluxer-channel-typing-worker :initform nil :type t
+                  :documentation "Background thread sending outbound typing keepalives, or NIL.")
+   (typing-stopping-p :accessor fluxer-channel-typing-stopping-p :initform nil
+                      :type boolean
+                      :documentation "True once typing worker shutdown has been requested."))
   (:documentation
    "Fluxer DM and optional room channel with separate turn and reaction workers."))
 
@@ -1091,6 +1125,27 @@ Merges a section plist over the active config key-by-key so partial overrides pr
   "Return the cooldown between accepted custom status changes on CHANNEL."
   (status-seconds channel :custom-status-cooldown-seconds
                   0 +custom-status-max-cooldown-seconds+))
+
+(declaim (ftype (function (fluxer-channel) boolean) channel-outbound-typing-p))
+
+(defun channel-outbound-typing-p (channel)
+  "Return T when outbound typing indicators are enabled for CHANNEL."
+  (not (null (getf (channel-options channel) :outbound-typing))))
+
+(declaim (ftype (function (fluxer-channel) real) dm-debounce-seconds))
+
+(defun dm-debounce-seconds (channel)
+  "Return the DM burst debounce window in seconds (0 disables), bounded to [0, 15]."
+  (let ((value (getf (channel-options channel) :dm-debounce-seconds)))
+    (if (and (realp value) (<= 0 value 15))
+        value
+        (or (shipped-status-seconds :dm-debounce-seconds) 0))))
+
+(declaim (ftype (function (fluxer-channel) integer) channel-max-mid-turn-messages))
+
+(defun channel-max-mid-turn-messages (channel)
+  "Return how many mid-turn send-message calls are allowed per DM turn."
+  (status-seconds channel :max-mid-turn-messages 0 +max-mid-turn-messages-cap+))
 
 ;;;; Saying what happened.
 
@@ -1945,6 +2000,124 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
       (setf (fluxer-channel-reaction-worker channel) nil)))
   nil)
 
+;;;; Outbound typing indicator: POST /channels/{channel_id}/typing keepalive.
+
+(declaim (ftype (function (string) string) typing-url))
+
+(defun typing-url (channel-id)
+  "Return the POST typing indicator endpoint URL for CHANNEL-ID."
+  (format nil "~A/channels/~A/typing"
+          +rest-base+
+          (percent-encode-segment channel-id)))
+
+(declaim (ftype (function (string string) boolean) post-typing))
+
+(defun post-typing (token channel-id)
+  "Send one best-effort outbound typing indicator to CHANNEL-ID; return T on 2xx."
+  (handler-case
+      (progn
+        (enchiridion.llm::bounded-http-request
+         (enchiridion.llm:make-http-request
+          :url (typing-url channel-id)
+          :headers (bot-headers token)
+          :body ""
+          :timeout +typing-timeout-seconds+)
+         :method :post
+         :body-limit 4096)
+        t)
+    (error (condition)
+      (note "the typing indicator for ~A failed: ~A" channel-id condition)
+      nil)))
+
+(declaim (ftype (function (fluxer-channel t) null) start-typing-indicator))
+
+(defun start-typing-indicator (channel target)
+  "Begin periodic outbound typing indicators for TARGET when enabled."
+  (let ((clean (non-blank-string target)))
+    (when (and clean (channel-outbound-typing-p channel))
+      (bordeaux-threads:with-lock-held ((fluxer-channel-typing-lock channel))
+        (setf (fluxer-channel-typing-target channel) clean)
+        (incf (fluxer-channel-typing-pulse channel))
+        (bordeaux-threads:condition-notify (fluxer-channel-typing-ready channel)))))
+  nil)
+
+(declaim (ftype (function (fluxer-channel) null) pulse-typing-indicator))
+
+(defun pulse-typing-indicator (channel)
+  "Trigger an immediate outbound typing refresh if a turn is currently typing."
+  (bordeaux-threads:with-lock-held ((fluxer-channel-typing-lock channel))
+    (when (fluxer-channel-typing-target channel)
+      (incf (fluxer-channel-typing-pulse channel))
+      (bordeaux-threads:condition-notify (fluxer-channel-typing-ready channel))))
+  nil)
+
+(declaim (ftype (function (fluxer-channel) null) stop-typing-indicator))
+
+(defun stop-typing-indicator (channel)
+  "Stop outbound typing indicators for the active turn."
+  (bordeaux-threads:with-lock-held ((fluxer-channel-typing-lock channel))
+    (setf (fluxer-channel-typing-target channel) nil)
+    (bordeaux-threads:condition-notify (fluxer-channel-typing-ready channel)))
+  nil)
+
+(declaim (ftype (function (fluxer-channel) null) run-typing-worker))
+
+(defun run-typing-worker (channel)
+  "Send periodic outbound typing indicators while TYPING-TARGET is active."
+  (let ((lock (fluxer-channel-typing-lock channel))
+        (ready (fluxer-channel-typing-ready channel)))
+    (loop
+      (multiple-value-bind (stop-p target pulse)
+          (bordeaux-threads:with-lock-held (lock)
+            (loop while (and (not (fluxer-channel-typing-stopping-p channel))
+                             (null (fluxer-channel-typing-target channel)))
+                  do (bordeaux-threads:condition-wait ready lock))
+            (values (fluxer-channel-typing-stopping-p channel)
+                    (fluxer-channel-typing-target channel)
+                    (fluxer-channel-typing-pulse channel)))
+        (when stop-p
+          (return))
+        (let ((token (non-blank-string (fluxer-channel-token channel))))
+          (when (and token target (channel-outbound-typing-p channel))
+            (post-typing token target)))
+        (let ((deadline (+ (real-seconds) +typing-refresh-seconds+)))
+          (bordeaux-threads:with-lock-held (lock)
+            (loop while (and (not (fluxer-channel-typing-stopping-p channel))
+                             (equal target (fluxer-channel-typing-target channel))
+                             (= pulse (fluxer-channel-typing-pulse channel))
+                             (< (real-seconds) deadline))
+                  do (bordeaux-threads:condition-wait
+                      ready lock :timeout (max 0.01 (- deadline (real-seconds))))))))))
+  nil)
+
+(declaim (ftype (function (fluxer-channel) fluxer-channel) start-typing-worker))
+
+(defun start-typing-worker (channel)
+  "Reset typing state and start the outbound typing keepalive thread."
+  (bordeaux-threads:with-lock-held ((fluxer-channel-typing-lock channel))
+    (setf (fluxer-channel-typing-stopping-p channel) nil
+          (fluxer-channel-typing-target channel) nil
+          (fluxer-channel-typing-pulse channel) 0))
+  (setf (fluxer-channel-typing-worker channel)
+        (bordeaux-threads:make-thread
+         (lambda () (run-typing-worker channel))
+         :name "enchiridion fluxer typing"))
+  channel)
+
+(declaim (ftype (function (fluxer-channel) null) stop-typing-worker))
+
+(defun stop-typing-worker (channel)
+  "Stop and bounded-join the outbound typing worker thread."
+  (let ((worker (fluxer-channel-typing-worker channel)))
+    (when worker
+      (bordeaux-threads:with-lock-held ((fluxer-channel-typing-lock channel))
+        (setf (fluxer-channel-typing-stopping-p channel) t
+              (fluxer-channel-typing-target channel) nil)
+        (bordeaux-threads:condition-notify (fluxer-channel-typing-ready channel)))
+      (join-thread-bounded worker +typing-stop-seconds+)
+      (setf (fluxer-channel-typing-worker channel) nil)))
+  nil)
+
 ;;;; The queue between the read thread and the worker.
 
 (defun dm-route (target author)
@@ -2086,21 +2259,73 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
             (funcall wait (fluxer-channel-pending-ready channel)
                      lock :timeout (- wait-until now))))))))
 
+(defun burst-entry (data)
+  "Return DATA's text paired with its gateway send time when known, or just its text."
+  (let ((text (text-field data :content))
+        (sent (message-sent-time data)))
+    (if (and sent (plusp sent))
+        (cons text sent)
+        text)))
+
+(defun collect-dm-burst (channel initial &key (clock #'real-seconds)
+                                           (wait #'bordeaux-threads:condition-wait))
+  "Wait briefly after INITIAL for rapid follow-up DMs on the same route so a
+burst of small messages enters one turn together. Extends while messages arrive
+or the sender is actively typing, bounded by :TYPING-WAIT-SECONDS (or debounce)."
+  (let ((debounce (dm-debounce-seconds channel))
+        (route (inbound-route initial)))
+    (when (and (fluxer-channel-followups-p channel)
+               (plusp debounce)
+               route)
+      (labels ((text (data) (text-field data :content))
+               (matches (data)
+                 (and (equal route (inbound-route data))
+                      (non-blank-string (text data)))))
+        (let* ((lock (fluxer-channel-pending-lock channel))
+               (select (enchiridion.channel:make-followup-selector
+                        #'matches #'text :count +dm-burst-message-limit+))
+               (max-wait (max debounce (status-seconds channel :typing-wait-seconds 0 30)))
+               (first-at (funcall clock))
+               (hard-deadline (+ first-at max-wait))
+               (quiet-deadline (min hard-deadline (+ first-at debounce)))
+               (collected nil))
+          (bordeaux-threads:with-lock-held (lock)
+            (setf (fluxer-channel-active-route channel) route)
+            (loop
+              (when (fluxer-channel-stopping-p channel)
+                (return (nreverse collected)))
+              (multiple-value-bind (claimed waiting room-p)
+                  (funcall select (fluxer-channel-pending channel))
+                (when claimed
+                  (setf (fluxer-channel-pending channel) waiting)
+                  (dolist (item claimed)
+                    (push item collected))
+                  (setf quiet-deadline (min hard-deadline (+ (funcall clock) debounce)))
+                  (unless room-p
+                    (return (nreverse collected))))
+                (unless claimed
+                  (let* ((now (funcall clock))
+                         (typing-end (when room-p (typing-expires-at channel route)))
+                         (wait-until (min hard-deadline
+                                          (if (and typing-end (> typing-end quiet-deadline))
+                                              typing-end
+                                              quiet-deadline))))
+                    (unless (< now wait-until)
+                      (return (nreverse collected)))
+                    (funcall wait (fluxer-channel-pending-ready channel)
+                             lock :timeout (- wait-until now))))))))))))
+
 (defun make-turn-steer (channel route)
   "Return the follow-up callback for an authenticated DM route.
 A claimed message is its text, paired with the gateway send time when the
 payload carries one, so the kernel can date the follow-up."
   (when route
     (labels ((text (data) (text-field data :content))
-             (entry (data)
-               (let ((sent (message-sent-time data)))
-                 (if (and sent (plusp sent))
-                     (cons (text data) sent)
-                     (text data))))
              (matches (data)
                (and (equal route (inbound-route data))
                     (non-blank-string (text data)))))
-      (let ((select (enchiridion.channel:make-followup-selector #'matches #'text))
+      (let ((select (enchiridion.channel:make-followup-selector
+                     #'matches #'text :count +dm-burst-message-limit+))
             (grace (status-seconds channel :typing-wait-seconds 0 30))
             (held-p nil))
         (lambda (phase)
@@ -2108,7 +2333,37 @@ payload carries one, so the kernel can date the follow-up."
               (claim-followups channel select route
                                (if (and (eq phase :before-final) (not held-p)) grace 0))
             (when waited (setf held-p t))
-            (mapcar #'entry claimed)))))))
+            (mapcar #'burst-entry claimed)))))))
+
+(defun make-turn-sender (channel target anchor anchor-box)
+  "Return the mid-turn send callback for an active DM turn.
+Uses ANCHOR on the first message posted in the turn (recording it in ANCHOR-BOX)
+and pulses the outbound typing indicator after each send so long work stays visible."
+  (let ((limit (channel-max-mid-turn-messages channel))
+        (sent 0))
+    (when (and (fluxer-channel-followups-p channel)
+               (non-blank-string (fluxer-channel-token channel))
+               (non-blank-string target)
+               (plusp limit))
+      (lambda (text)
+        (cond
+          ((fluxer-channel-stopping-p channel)
+           (error 'enchiridion.errors:tool-error
+                  :tool "send-message"
+                  :detail "The Fluxer channel is stopping."))
+          ((>= sent limit)
+           (error 'enchiridion.errors:tool-error
+                  :tool "send-message"
+                  :detail (format nil "Mid-turn message limit (~D) reached for this turn; finish with your final reply."
+                                  limit)))
+          (t
+           (let ((reply-to (unless (car anchor-box)
+                             (setf (car anchor-box) t)
+                             anchor)))
+             (send-reply channel target text :reply-to reply-to)
+             (incf sent)
+             (pulse-typing-indicator channel)
+             "Sent.")))))))
 
 (defun set-active-reactions (channel keys &optional route)
   (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
@@ -2119,28 +2374,43 @@ payload carries one, so the kernel can date the follow-up."
     (setf (fluxer-channel-active-reactions channel) keys
           (fluxer-channel-active-route channel) route)))
 
-(declaim (ftype (function (fluxer-channel t) null) handle-inkbound))
+(declaim (ftype (function (fluxer-channel t &key (:burst list)) null) handle-inkbound))
 
-(defun handle-inkbound (channel data)
-  "Execute one turn for DATA and send its reply, catching errors so the worker stays alive.
+(defun handle-inkbound (channel data &key burst)
+  "Execute one turn for DATA (and any coalesced BURST messages) and send its reply,
+catching errors so the worker stays alive.
 Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
   (let* ((message (message-create->msg data))
-         (key (message-reaction-key data))
+         (items (cons data burst))
+         (keys (loop for item in items
+                     for k = (message-reaction-key item)
+                     when k collect k))
          (route (inbound-route data))
+         (target (enchiridion.channel:msg-target message))
+         (anchor (reply-anchor data))
+         (anchor-box (list nil))
          (reuse (fluxer-channel-reuse channel))
          (turn (fluxer-channel-turn channel))
          (completed nil))
+    (when burst
+      (setf (enchiridion.channel:msg-burst message)
+            (mapcar #'burst-entry burst)))
     (unwind-protect
          (progn
-           (set-active-reactions channel (when key (list key)) route)
-           (enqueue-reaction channel key :processing)
+           (set-active-reactions channel keys route)
+           (dolist (k keys)
+             (enqueue-reaction channel k :processing))
+           (start-typing-indicator channel target)
            (cond
              ((not (functionp turn))
               (note "there is no turn function, so ~A was not answered."
                     (enchiridion.channel:message-digest message))
-              (enqueue-reaction channel key :failed))
+              (dolist (k keys)
+                (enqueue-reaction channel k :failed)))
              ((handler-case
-                  (let ((result (if (fluxer-channel-followups-p channel)
+                  (let* ((enchiridion.channel:*turn-sender*
+                           (make-turn-sender channel target anchor anchor-box))
+                         (result (if (fluxer-channel-followups-p channel)
                                      (funcall turn message (make-turn-steer channel route)
                                               (enchiridion.channel:take-turn-work reuse route))
                                      (funcall turn message))))
@@ -2155,8 +2425,15 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
                              (or (getf result :error) "no reason given"))
                        nil)
                       ((getf result :silent-p)
-                       (note "chose not to reply to message ~A."
-                             (enchiridion.channel:msg-id message))
+                       (if (car anchor-box)
+                           (progn
+                             (when route
+                               (enchiridion.channel:remember-turn-work
+                                reuse route (getf result :work)))
+                             (ignore-errors
+                               (publish-turn-status channel message (getf result :status))))
+                           (note "chose not to reply to message ~A."
+                                 (enchiridion.channel:msg-id message)))
                        t)
                       ((not (non-blank-string (getf result :reply)))
                        (note "the turn returned no reply for message ~A."
@@ -2166,9 +2443,9 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
                        (handler-case
                            (progn
                              (send-reply channel
-                                         (enchiridion.channel:msg-target message)
+                                         target
                                          (getf result :reply)
-                                         :reply-to (reply-anchor data))
+                                         :reply-to (unless (car anchor-box) anchor))
                              (when route
                                (enchiridion.channel:remember-turn-work reuse route (getf result :work)))
                              (ignore-errors
@@ -2190,6 +2467,7 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
               (dolist (claimed (fluxer-channel-active-reactions channel))
                 (enqueue-reaction channel claimed :failed))))
            (setf completed t))
+      (stop-typing-indicator channel)
       ;; Leave active reactions if destroyed mid-turn so STOP-WORKER marks it failed.
       (when completed
         (set-active-reactions channel nil))))
@@ -2218,7 +2496,8 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
         do (unwind-protect
                 (if (room-batch-p data)
                     (handle-room-batch channel data)
-                    (handle-inkbound channel data))
+                    (let ((burst (collect-dm-burst channel data)))
+                      (handle-inkbound channel data :burst burst)))
              (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
                (setf (fluxer-channel-handling-p channel) nil))))
   nil)
@@ -2668,10 +2947,11 @@ to detect half-open transports."
 (declaim (ftype (function (fluxer-channel) null) shutdown))
 
 (defun shutdown (channel)
-  "Idempotently close the socket, stop the turn worker, and drain the reaction worker.
+  "Idempotently close the socket, stop the turn worker, stop typing, and drain the reaction worker.
 Stops the turn worker before the reaction worker so failure markers can still be sent."
   (close-socket (fluxer-channel-socket channel))
   (stop-worker channel)
+  (stop-typing-worker channel)
   (stop-reaction-worker channel)
   nil)
 
@@ -2709,8 +2989,9 @@ Fatal close codes stop retrying immediately."
         (enchiridion.channel:channel-live-p channel) t
         (enchiridion.channel:channel-state channel) :live)
   (enchiridion.channel:clear-turn-work (fluxer-channel-reuse channel))
-  ;; Start reaction worker before turn worker so queued messages have a reaction consumer.
+  ;; Start reaction and typing workers before turn worker so queued messages have consumers.
   (start-reaction-worker channel)
+  (start-typing-worker channel)
   (setf (fluxer-channel-worker channel)
         (bordeaux-threads:make-thread
          (lambda () (run-worker channel))

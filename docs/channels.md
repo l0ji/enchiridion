@@ -169,15 +169,27 @@ DMs still use the normal agent.
   (capacity 32) so turns never block the heartbeat. The bot reacts with ⏳ while
   queued, 🔧 while running, removes the reaction on delivery, and marks ⚠️ on
   failure or queue eviction.
-- **Follow-ups:** New messages from the same sender in the same DM can join a
-  turn while the agent works. A message after the reply is released starts its own
+- **Burst coalescing and follow-ups:** Rapid bursts of small DMs from the same
+  sender wait through a brief quiet window (`:dm-debounce-seconds`, default `2`,
+  extended while typing up to `:typing-wait-seconds`) so they enter a single
+  turn together. Additional messages arriving while the agent works can also
+  join the active turn. A message after the reply is released starts its own
   turn. For 30 seconds after sending, the next turn in that DM can reuse the
   last reply and its tool results instead of repeating the work. Replies to
   several messages link to the first one.
-- **Typing:** If the sender is typing when an answer is ready, the bot waits up
-  to eight seconds for another message to join that answer. A typing signal
-  expires after eight seconds without an update. Updates do not extend the reply
-  deadline. Set `:typing-wait-seconds` to `0` to disable the wait.
+- **Typing (inbound & outbound):** While working on a DM turn, the bot sends
+  periodic outbound typing indicators (`POST /channels/{id}/typing`) when
+  `:outbound-typing` is enabled (default `t`). Inbound: if the sender is typing
+  when a burst or answer is ready, the bot waits up to `:typing-wait-seconds`
+  (default `8`) for another message to join. A typing signal expires after eight
+  seconds without an update. Set `:typing-wait-seconds` to `0` to disable the
+  inbound wait, or `:outbound-typing nil` to disable outbound typing.
+- **Mid-turn messages:** During a DM turn, the agent can call `send-message`
+  (up to `:max-mid-turn-messages`, default `8`) to acknowledge longer work,
+  share progress updates, or send multiple short messages in sequence instead of
+  waiting until the final model call. If it has already said everything via
+  `send-message`, it can finish with `[enchiridion:no-reply]` without posting a
+  duplicate final message.
 - **Silence:** The agent can choose not to reply to a DM. It still records the
   incoming message and clears the processing reaction. An empty model response
   without that decision counts as a failed turn.

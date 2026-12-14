@@ -275,6 +275,7 @@ cannot be replayed. Keeps reasoning-text separate from reply text."
     (unless (and (listp choices) (plusp (length choices)))
       (error 'enchiridion.errors:backend-error
              :backend "openai"
+             :reason :no-choices
              :detail (format nil "The reply carried no choices: ~S"
                              (getf data :error))))
     (let* ((choice (first choices))
@@ -298,6 +299,7 @@ cannot be replayed. Keeps reasoning-text separate from reply text."
                      (and (stringp wire-reasoning) (plusp (length wire-reasoning)))))
         (error 'enchiridion.errors:backend-error
                :backend "openai"
+               :reason :reasoning-replay
                :detail "Thinking tool calls require reasoning replay. This OpenAI-compatible backend only replays reasoning for deepseek-v4.1-flash on OpenCode Go. Disable thinking or choose a nonthinking model."))
       (%make-completion
        :text (or (getf reply :content) "")

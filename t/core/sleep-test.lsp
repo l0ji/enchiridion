@@ -266,6 +266,14 @@ countable from the test."
         (ok (search "idle" (getf report :report)))
         (ok (zerop (calls-made supervisor)))))))
 
+(deftest a-failed-sleep-pass-marks-the-tick-unhealthy ()
+  (with-scratch-world (store supervisor)
+    (enchiridion.kernel:enqueue-task store "fixture")
+    (setf (counting-backend-fail-p (backend-of supervisor)) t)
+    (let ((report (enchiridion.kernel:heartbeat supervisor)))
+      (ok (not (getf report :ok-p)))
+      (ok (search "counting" (getf report :report))))))
+
 (deftest a-tick-drains-one-task-and-writes-the-ledger ()
   (with-scratch-world (store supervisor)
     (enchiridion.kernel:enqueue-task store "write the world file")

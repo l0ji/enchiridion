@@ -3,11 +3,11 @@
 (in-package #:enchiridion.errors)
 
 (declaim (ftype function condition-report-line))
-
 (defun condition-report-line (condition)
   "Return a single-line summary of CONDITION."
-  (with-output-to-string (stream)
-    (princ condition stream)))
+  (substitute-if #\Space
+                 (lambda (char) (member char '(#\Newline #\Return #\Tab)))
+                 (princ-to-string condition)))
 
 ;;;; Root.
 
@@ -48,12 +48,17 @@
 ;;;; Backends.
 
 (define-condition backend-error (enchiridion-error)
-  ((backend :initarg :backend :initform nil :reader error-backend))
+  ((backend :initarg :backend :initform nil :reader error-backend)
+   (reason :initarg :reason :initform nil :reader backend-reason))
   (:report (lambda (condition stream)
              (if (error-backend condition)
                  (format stream "The ~A backend refused the request."
                          (error-backend condition))
-                 (format stream "The backend refused the request."))))
+                 (format stream "The backend refused the request."))
+             (case (backend-reason condition)
+               (:no-choices (write-string " The reply carried no choices." stream))
+               (:reasoning-replay
+                (write-string " Thinking tool calls require reasoning replay." stream)))))
   (:documentation "Unimplemented backend feature or unparseable response."))
 
 (define-condition transport-error (enchiridion-error)

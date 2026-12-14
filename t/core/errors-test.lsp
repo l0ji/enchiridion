@@ -130,6 +130,33 @@
     (ok (search "OPERATOR" text))
     (ng (search (format nil "~%") text) "a report line is a line")))
 
+(deftest condition-report-line-keeps-provider-data-private ()
+  (flet ((report (reply)
+           (handler-case (enchiridion.llm:parse-completion reply)
+             (enchiridion.errors:backend-error (condition)
+               (enchiridion.errors:condition-report-line condition)))))
+    (let ((line (report '(:error (:message "private input")))))
+      (ok (search "no choices" line))
+      (ng (search "private input" line)))
+    (ok (search "reasoning replay"
+                (report '(:choices ((:message (:reasoning_content "private"
+                                               :tool_calls ((:id "call")))))))))))
+
+(deftest condition-report-line-flattens-the-whole-report ()
+  (let ((condition (make-condition 'enchiridion.errors:http-deadline-exceeded
+                                   :detail (format nil "first~%second~Cthird~Cend"
+                                                   #\Return #\Tab))))
+    (ok (string= "first second third end"
+                 (enchiridion.errors:condition-report-line condition)))))
+
+(deftest condition-report-line-does-not-repeat-a-detail-it-already-has ()
+  ;; http-deadline-exceeded reports its detail and nothing else, so appending
+  ;; the detail again would print the same sentence twice.
+  (let ((text (enchiridion.errors:condition-report-line
+                (make-condition 'enchiridion.errors:http-deadline-exceeded
+                                :detail "Deadline of 30s exceeded"))))
+    (ok (string= "Deadline of 30s exceeded" text))))
+
 (deftest turn-busy-names-the-agent-when-it-knows ()
   ;; One agent answers one turn at a time, and the caller that is refused has
   ;; to be able to say which agent was busy: the sleep agent, the webhook and

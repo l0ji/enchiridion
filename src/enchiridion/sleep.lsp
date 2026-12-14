@@ -746,12 +746,12 @@ unanswered messages, daily caps, or missing targets never spend tokens."
 
 (declaim (ftype (function (enchiridion.supervisor:supervisor t agent t
                                            &key (:start-row t) (:now integer))
-                          string)
+                          (values string boolean))
                 run-sleep-phase))
 
 (defun run-sleep-phase (supervisor store agent directory &key start-row (now (get-universal-time) now-p))
   "Claim and run one queued task, run a maintenance pass if new turns exist,
-run an idle proactive check-in if due, or return \"idle\"."
+run an idle proactive check-in if due, or return \"idle\". The second value is true if the pass failed."
   (let* ((task (dequeue-task store))
          (cursor (enchiridion.supervisor:supervisor-last-sleep-turn supervisor))
          (newest (newest-non-sleep-turn-id store))
@@ -765,7 +765,10 @@ run an idle proactive check-in if due, or return \"idle\"."
                              store :task task :text text
                                    :start-row start-row
                                    :proactive-sender proactive-sender
-                                   :adaptation-p adaptation-p)))
+                                   :adaptation-p adaptation-p))
+           (report (result control &rest arguments)
+             (values (apply #'format nil control arguments)
+                     (eq :failed (getf result :status)))))
       (cond
         (task
          (mark-proactive-check store now)
@@ -777,7 +780,7 @@ run an idle proactive check-in if due, or return \"idle\"."
                (when (and after (> after cursor))
                  (setf (enchiridion.supervisor:supervisor-last-sleep-turn supervisor) after))))
            ;; Pre-format optional suffixes so ~A arguments align unconditionally.
-           (format nil "task ~D ~(~A~)~A~A"
+           (report result "task ~D ~(~A~)~A~A"
                    (getf result :task-id) (getf result :status)
                    (if (getf result :cut-p)
                        (format nil " (body cut to ~D characters)" +task-prompt-limit+)
@@ -792,7 +795,7 @@ run an idle proactive check-in if due, or return \"idle\"."
                 (result (pass :text prompt))
                 (after (or (newest-non-sleep-turn-id store) newest)))
            (setf (enchiridion.supervisor:supervisor-last-sleep-turn supervisor) after)
-           (format nil "maintenance pass~@[ (~A)~]" (getf result :note))))
+           (report result "maintenance pass~@[ (~A)~]" (getf result :note))))
         ((and proactive-sender
               (proactive-checkin-due-p supervisor store :now now))
          (mark-proactive-check store now)
@@ -802,8 +805,8 @@ run an idle proactive check-in if due, or return \"idle\"."
            (let ((after (newest-non-sleep-turn-id store)))
              (when (and after (> after cursor))
                (setf (enchiridion.supervisor:supervisor-last-sleep-turn supervisor) after)))
-           (format nil "proactive check-in~@[ (~A)~]" (getf result :note))))
-        (t "idle")))))
+           (report result "proactive check-in~@[ (~A)~]" (getf result :note))))
+        (t (values "idle" nil))))))
 
 (declaim (ftype (function (enchiridion.supervisor:supervisor t agent &key (:rebase-p t))
                           (or null string))
@@ -1118,7 +1121,10 @@ compaction (first claim on tick cap), T2 (day cap only), embeddings, harness blo
         (if refusal
             (say "sleep skipped: ~A" refusal)
             (attempt "the sleep agent"
-                     (lambda () (run-sleep-phase supervisor store agent directory
-                                                 :start-row start-row)))))
+                     (lambda ()
+                       (multiple-value-bind (line failed-p)
+                           (run-sleep-phase supervisor store agent directory :start-row start-row)
+                         (when failed-p (setf ok-p nil))
+                         line)))))
       (list :ok-p ok-p
             :report (if notes (format nil "~{~A~^; ~}" (nreverse notes)) "idle")))))

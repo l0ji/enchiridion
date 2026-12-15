@@ -106,3 +106,36 @@ WORKDIR /var/lib/enchiridion
 USER 0:0
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+
+
+# Optional browser client; runtime remains the default target.
+FROM runtime AS browser-client
+USER 0:0
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends socat \
+ && rm -rf /var/lib/apt/lists/*
+COPY --chmod=755 docker/browser-client.sh /usr/local/bin/enchiridion-browser-client
+ENV ENCHIRIDION_BROWSER_WORKER=/usr/local/bin/enchiridion-browser-client
+
+# The browser process has no application tree, config, secrets, or host mounts.
+FROM node:24-bookworm-slim AS browser-worker
+COPY --from=base /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/debian.sources
+USER 0:0
+RUN rm -f /etc/apt/sources.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends socat \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /run/browser /opt/enchiridion/browser \
+ && chown 1001:1001 /run/browser
+COPY browser/package.json browser/package-lock.json /opt/enchiridion/browser/
+COPY browser/worker.mjs browser/proxy.mjs /opt/enchiridion/browser/
+RUN npm ci --prefix /opt/enchiridion/browser \
+ && PLAYWRIGHT_BROWSERS_PATH=/opt/enchiridion/browser/browsers \
+    /opt/enchiridion/browser/node_modules/.bin/playwright install --with-deps --only-shell chromium
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/enchiridion/browser/browsers
+WORKDIR /opt/enchiridion/browser
+COPY --chmod=755 docker/browser-start.sh /usr/local/bin/browser-start
+USER 1001:1001
+CMD ["/usr/local/bin/browser-start"]
+
+FROM runtime AS default

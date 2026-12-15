@@ -6,6 +6,7 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile
+      target: ${ENCHIRIDION_BUILD_TARGET:-runtime}
     container_name: enchiridion
     restart: unless-stopped
     env_file:

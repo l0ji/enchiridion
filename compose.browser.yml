@@ -1,0 +1,41 @@
+services:
+  enchiridion:
+    image: enchiridion:browser-client
+    build:
+      target: browser-client
+    volumes:
+      - browser-socket:/run/browser
+    depends_on:
+      browser:
+        condition: service_healthy
+
+  browser:
+    image: enchiridion-browser:0.1.0
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: browser-worker
+    user: "1001:1001"
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=1g
+    shm_size: 1gb
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./docker/browser-seccomp.json
+    volumes:
+      - browser-socket:/run/browser
+    environment:
+      HOME: /tmp
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/browser/worker.sock"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+      start_period: 20s
+
+volumes:
+  browser-socket:

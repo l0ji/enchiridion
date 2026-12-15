@@ -28,3 +28,4 @@ scratch
 .docker-build.log
 
 config.cl
+browser/node_modules

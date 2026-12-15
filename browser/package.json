@@ -1,0 +1,7 @@
+{
+  "name": "enchiridion-browser",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test worker.test.mjs" },
+  "dependencies": { "playwright": "1.66.0" }
+}

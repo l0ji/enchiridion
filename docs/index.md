@@ -16,6 +16,7 @@ For the full list of CLI and REPL commands, run `enchiridion help` (or
 | [Memory](memory.md) | Identity files, bootstrap, git history, episodic retrieval, T2 claims, and `ADAPT.md` |
 | [Tools and plugins](tools-and-plugins.md) | Built-in tools, writing `.lsp` plugins and `.md` skills, verification, and hot-reload |
 | [Deployment](deployment.md) | Docker Compose, Tailscale Serve, backups, supervisor/schedule, and secret isolation |
+| [Browser](browser.md) | Optional isolated Playwright Chromium sidecar |
 
 ## Reference
 

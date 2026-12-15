@@ -9,6 +9,33 @@ Enable channels in `config.lsp` under `:channels` (see
 [Configuration](configuration.md#channels)), or turn one on for a single run
 with `--channel http` or `--channel fluxer`.
 
+## Attachments
+
+```sh
+enchiridion ask --attach chart.png --attach notes.pdf 'Do the totals agree?'
+```
+
+Attach up to eight files, 16 MiB total per turn, including screenshots.
+Claude images are limited to 10 MB after base64 encoding, or 5 MB on Bedrock.
+Fluxer accepts uploads from its attachment CDN in authorized DMs. The harness keeps file bytes in memory,
+not in the conversation database. Recent turns can reuse them on the same
+route for up to 30 minutes, subject to eviction. HTTP routes last one turn.
+The model provider receives supported files, and replies may quote them.
+
+Run `enchiridion providers refresh` to update a catalog that predates media
+support. For an unlisted model, set
+`:providers ((:id :custom :models ((:id "vision" :input-kinds (:text :image)))))`
+in `config.lsp` alongside the provider's connection settings. Unknown models
+receive text only. Unsupported inputs become a notice, not a download link.
+
+| Adapter | Inputs when supported by the model |
+| --- | --- |
+| OpenAI Chat | Images, PDF, WAV, MP3 |
+| OpenRouter | Images, PDF, audio, video |
+| Anthropic Messages, including Bedrock and Vertex | Images, PDF |
+
+See [Browser](browser.md) for web pages and screenshots.
+
 ## Terminal
 
 `enchiridion chat` runs the interactive REPL (`enchiridion>`).
@@ -37,11 +64,23 @@ to start without one. Generate a token with `openssl rand -hex 32` and put it in
 
 ### Routes
 
+```sh
+url=http://127.0.0.1:8787
+auth="Authorization: Bearer $ENCHIRIDION_HTTP_TOKEN"
+id=$(curl -fsS -H "$auth" -H 'Content-Type: image/png' --data-binary @chart.png \
+  "$url/attachment" | jq -r .id)
+curl -fsS -H "$auth" --json "{\"attachments\":[\"$id\"],\"text\":\"Describe this chart.\"}" "$url/message"
+```
+
+`attachments` also works with `follow_up_to`. Text is optional with an
+attachment. If the webhook returns busy, retry with the same IDs.
+
 All responses are JSON. Errors return `{"ok":false,"error":"..."}` (except
 degraded `/health`, which returns the full health object with `ok:false`).
 
 | Method & Path | What it does |
 | --- | --- |
+| `POST /attachment` | Upload raw bytes with `Content-Type` and `Content-Length`. Returns `201` and a single-use ID valid for five minutes. |
 | `POST /message` | Runs one synchronous turn. Body: `{"text": "...", "author": "optional"}` (`author` defaults to `"webhook"`). Requires `Content-Type: application/json`, max 64 KiB (configurable via `:max-body-bytes`). Returns `503` with `Retry-After: 1` if another turn is in flight. |
 | `GET /health` | Returns `200` when ready, `503` if an enabled channel is down, an enabled heartbeat died, or no supervisor is running. |
 | `GET /usage` | Returns token ledger rows (`count`, `rows`), oldest first. Optional `?limit=N` (default `50`, max `1000`). |

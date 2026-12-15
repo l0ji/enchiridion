@@ -370,7 +370,7 @@ here: their handlers own that refusal."
   '(("init"
      ("init [dir]" "Create the agent directory and seed files (never overwrites existing files)."))
     ("ask"
-     ("ask <prompt...>" "Run one turn in a short-lived session and print the reply to stdout."))
+     ("ask [--attach FILE]... <prompt...>" "Run one turn, optionally attaching files, and print the reply to stdout."))
     ("check"
      ("check" "Compile all system files and entry scripts with warnings as errors (requires Nix)."))
     ("skills"
@@ -1221,11 +1221,54 @@ process."
 
 (declaim (ftype (function (list) integer) cmd-ask))
 
+(declaim (ftype (function (list) (values (or null string) list (or null string)))
+                parse-ask-arguments))
+
+(defun parse-ask-arguments (arguments)
+  "Return prompt and attachment paths from ARGUMENTS, or an error string."
+  (let ((prompt nil)
+        (attachments nil)
+        (remaining arguments))
+    (loop while remaining
+          for argument = (pop remaining)
+          do (if (string= argument "--attach")
+                 (if (and remaining (plusp (length (first remaining)))
+                          (not (uiop:string-prefix-p "--" (first remaining))))
+                     (push (pop remaining) attachments)
+                     (return-from parse-ask-arguments
+                       (values nil nil "--attach needs a file path.")))
+                 (push argument prompt)))
+    (values (join-arguments (nreverse prompt)) (nreverse attachments) nil)))
+
 (defun cmd-ask (arguments)
   "Run one turn in a short lived session, print the reply, and exit."
-  (let ((missing (require-respond "ask")))
-    (if missing missing (funcall (command-context-respond (context))
-                                 (join-arguments arguments)))))
+  (multiple-value-bind (prompt attachments problem) (parse-ask-arguments arguments)
+    (when problem
+      (say "ask: ~A" problem)
+      (return-from cmd-ask 2))
+    (let ((missing (require-respond "ask")))
+      (when missing (return-from cmd-ask missing)))
+    (handler-case
+        (progn
+          (when (> (length attachments) enchiridion.media:+max-parts+)
+            (error "at most ~D attachments are allowed" enchiridion.media:+max-parts+))
+          (let ((parts nil)
+                (size 0)
+                (respond (command-context-respond (context))))
+            (dolist (path attachments)
+              (let ((part (enchiridion.media:from-file path)))
+                (incf size (enchiridion.media:part-size part))
+                (when (> size enchiridion.media:+max-bytes+)
+                  (error "attachments exceed the ~D-byte limit"
+                         enchiridion.media:+max-bytes+))
+                (push part parts)))
+            (setf parts (nreverse parts))
+            (if parts
+                (funcall respond prompt :parts parts)
+                (funcall respond prompt))))
+      (error (condition)
+        (say "ask: ~A" condition)
+        2))))
 
 (declaim (ftype (function (list) integer) cmd-check))
 

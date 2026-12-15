@@ -504,19 +504,60 @@ Deny-by-default: NIL/empty/non-list allowlists and non-string entries match noth
        (let ((type (getf frame :t)))
          (and (stringp type) (string= "READY" type)))))
 
+(defvar *attachment-downloader* #'dexador:get)
+(defvar *attachment-bytes-left* enchiridion.media:+max-bytes+)
+(defvar *attachment-count-left* enchiridion.media:+max-parts+)
+
+(defun trusted-media-url-p (url)
+  (and (stringp url) (uiop:string-prefix-p "https://fluxerusercontent.com/attachments/" url)))
+
+(defun fetch-attachment (attachment budget)
+  (let ((url (text-field attachment :url))
+        (size (getf attachment :size)))
+    (when (and (trusted-media-url-p url) (typep size '(integer 1 *)) (<= size budget))
+      (multiple-value-bind (stream status)
+          (funcall *attachment-downloader* url :want-stream t :force-binary t
+                   :max-redirects 0 :connect-timeout 5 :read-timeout 10
+                   :use-connection-pool nil :keep-alive nil
+                   :headers '(("Accept-Encoding" . "identity")))
+        (unwind-protect
+             (when (= status 200)
+               (let ((bytes (make-array size :element-type '(unsigned-byte 8))))
+                 (when (and (= (read-sequence bytes stream) size) (null (read-byte stream nil)))
+                   (enchiridion.media:from-bytes bytes (getf attachment :content_type)
+                                                 (getf attachment :filename)))))
+          (close stream))))))
+
+(defun download-message-parts (attachments)
+  "Fetch authorized DM attachments on the turn worker, outside the inbox lock."
+  (let ((parts nil))
+    (enchiridion.compat:with-deadline (15 :on-timeout nil)
+      (loop for attachment in attachments
+            while (plusp *attachment-count-left*)
+            do (decf *attachment-count-left*)
+               (let ((part (ignore-errors (fetch-attachment attachment *attachment-bytes-left*))))
+                 (when part
+                   (decf *attachment-bytes-left* (enchiridion.media:part-size part))
+                   (push part parts)))))
+    (nreverse parts)))
+
 (declaim (ftype (function (t) list) message-fields))
 
 (defun message-fields (data)
   "Convert MESSAGE_CREATE payload DATA to the plist expected by NORMALIZE.
-Uses channel_id as :target and passes the gateway's :timestamp as a numeric
-:ts, so the send time survives. NORMALIZE stamps the receive time only when the
-payload carries no readable timestamp."
-  (let ((sent (message-sent-time data)))
+Uses channel_id as :target and preserves the gateway send time."
+  (let* ((sent (message-sent-time data))
+         (attachments (getf data :attachments))
+         (parts (when (consp attachments) (download-message-parts attachments)))
+         (text (text-field data :content)))
     (append (list :channel :fluxer
                   :id (text-field data :id)
                   :author (or (author-id data) "")
                   :target (text-field data :channel_id)
-                  :text (text-field data :content))
+                  :text (if (and (consp attachments) (< (length parts) (length attachments)))
+                            (format nil "~A~%[Attachment unavailable]" text)
+                            text)
+                  :parts parts)
             (when (and sent (plusp sent)) (list :ts sent)))))
 
 (declaim (ftype (function (t) t) message-create->msg))
@@ -2260,12 +2301,12 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
                      lock :timeout (- wait-until now))))))))
 
 (defun burst-entry (data)
-  "Return DATA's text paired with its gateway send time when known, or just its text."
-  (let ((text (text-field data :content))
-        (sent (message-sent-time data)))
-    (if (and sent (plusp sent))
-        (cons text sent)
-        text)))
+  "Return DATA as a rich message when it carries attachments, else its legacy text entry."
+  (if (getf data :attachments)
+      (message-create->msg data)
+      (let ((text (text-field data :content))
+            (sent (message-sent-time data)))
+        (if (and sent (plusp sent)) (cons text sent) text))))
 
 (defun collect-dm-burst (channel initial &key (clock #'real-seconds)
                                            (wait #'bordeaux-threads:condition-wait))
@@ -2280,7 +2321,8 @@ or the sender is actively typing, bounded by :TYPING-WAIT-SECONDS (or debounce).
       (labels ((text (data) (text-field data :content))
                (matches (data)
                  (and (equal route (inbound-route data))
-                      (non-blank-string (text data)))))
+                      (or (non-blank-string (text data))
+                          (consp (getf data :attachments))))))
         (let* ((lock (fluxer-channel-pending-lock channel))
                (select (enchiridion.channel:make-followup-selector
                         #'matches #'text :count +dm-burst-message-limit+))
@@ -2323,7 +2365,8 @@ payload carries one, so the kernel can date the follow-up."
     (labels ((text (data) (text-field data :content))
              (matches (data)
                (and (equal route (inbound-route data))
-                    (non-blank-string (text data)))))
+                    (or (non-blank-string (text data))
+                        (consp (getf data :attachments))))))
       (let ((select (enchiridion.channel:make-followup-selector
                      #'matches #'text :count +dm-burst-message-limit+))
             (grace (status-seconds channel :typing-wait-seconds 0 30))
@@ -2380,7 +2423,9 @@ and pulses the outbound typing indicator after each send so long work stays visi
   "Execute one turn for DATA (and any coalesced BURST messages) and send its reply,
 catching errors so the worker stays alive.
 Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
-  (let* ((message (message-create->msg data))
+  (let* ((*attachment-bytes-left* enchiridion.media:+max-bytes+)
+         (*attachment-count-left* enchiridion.media:+max-parts+)
+         (message (message-create->msg data))
          (items (cons data burst))
          (keys (loop for item in items
                      for k = (message-reaction-key item)

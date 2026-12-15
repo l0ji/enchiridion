@@ -13,6 +13,18 @@
   "Default max request body size in bytes (checked against Content-Length before
 reading, and counted during chunked reads).")
 
+(defparameter +http-attachment-storage-limit+ (* 64 1024 1024)
+  "Maximum bytes held across unclaimed uploads.")
+
+(defparameter +http-attachment-limit+ (* 16 1024 1024)
+  "Maximum bytes in one uploaded attachment.")
+
+(defparameter +http-attachment-count+ 8
+  "Maximum attachments admitted to one message.")
+
+(defparameter +http-attachment-ttl+ 300
+  "Seconds an uploaded attachment remains available.")
+
 (defparameter +http-usage-limit+ 50
   "Default row count returned by GET /usage.")
 
@@ -132,7 +144,9 @@ CODE, when set, is the stable machine-readable reason a follow-up was refused."
   (followup-lock nil :type t)
   (in-flight 0 :type integer)
   (in-flight-lock nil :type t)
-  (paused-p nil :type boolean))
+  (paused-p nil :type boolean)
+  (attachments (make-hash-table :test #'equal) :type hash-table)
+  (attachment-lock (bordeaux-threads:make-lock "enchiridion http attachments") :type t))
 
 (declaim (ftype (function (&key (:turn t) (:health t) (:usage t) (:token t)
                                 (:bind string) (:port integer) (:body-limit integer)
@@ -359,10 +373,10 @@ webhook takes no follow-ups and starts its next run clean."
         (setf (http-service-last-work service) nil))))
   nil)
 
-(declaim (ftype (function (http-service string string) (values integer string))
+(declaim (ftype (function (http-service string string &optional list) (values integer string))
                 followup-response))
 
-(defun followup-response (service key text)
+(defun followup-response (service key text &optional parts)
   "Admit TEXT to the active turn KEY within its 4-text and 16000-character
 budget, or refuse it with a coded 409. The codes are unknown_turn, turn_pending,
 turn_closed, and turn_full. A key is a capability: the body's author field is
@@ -391,7 +405,10 @@ not read and cannot name a different sender."
          (incf (http-turn-count turn))
          (incf (http-turn-chars turn) (length text))
          (setf (http-turn-queue turn)
-               (nconc (http-turn-queue turn) (list text)))
+               (nconc (http-turn-queue turn)
+                      (list (if parts
+                                (enchiridion.channel:normalize :channel :http :text text :parts parts)
+                                text))))
          (values 202 (json-text (json-object "ok" t "accepted" t))))))))
 
 ;;;; Authentication.
@@ -498,23 +515,26 @@ Seals RAW-POST-DATA on init so hunchentoot never allocates an unvalidated Conten
   (authorization nil :type t)
   (content-type nil :type t)
   (content-length nil :type t)
-  (body "" :type string))
+  (body "" :type string)
+  (body-octets nil :type t))
 
 (declaim (ftype (function (&key (:method string) (:path string) (:query string)
                                 (:authorization t) (:content-type t)
-                                (:content-length t) (:body string))
+                                (:content-length t) (:body string)
+                                (:body-octets t))
                           http-request)
                 make-http-request))
 
 (defun make-http-request (&key (method "GET") (path "/") (query "") authorization
-                               content-type content-length (body ""))
+                               content-type content-length (body "") body-octets)
   "Construct an HTTP-REQUEST value (used by tests and REQUEST-FROM-HUNCHENTOOT)."
   (check-type method string)
   (check-type path string)
   (check-type body string)
   (%make-http-request :method (string-upcase method) :path path :query query
                       :authorization authorization :content-type content-type
-                      :content-length content-length :body body))
+                      :content-length content-length :body body
+                      :body-octets body-octets))
 
 (declaim (ftype (function (t) (or null integer)) declared-length))
 
@@ -616,34 +636,119 @@ drain an unread body while writing a refusal. Guarded by SLOT-EXISTS-P."
   (body-declared-p (declared-length (hunchentoot:header-in* :content-length request))
                    (hunchentoot:header-in* :transfer-encoding request)))
 
+(defun read-attachment-body (raw length)
+  (unless (and length (plusp length))
+    (http-fail 411 "An attachment needs Content-Length."))
+  (when (> length +http-attachment-limit+)
+    (http-fail 413 (format nil "The attachment is larger than ~D bytes."
+                           +http-attachment-limit+)))
+  (let ((stream (hunchentoot:raw-post-data :request raw :want-stream t))
+        (bytes (make-array length :element-type '(unsigned-byte 8))))
+    (unless stream (http-fail 400 "The attachment body is empty."))
+    (dotimes (index length)
+      (let ((byte (read-byte stream nil :eof)))
+        (when (eq byte :eof) (http-fail 400 "The attachment body is truncated."))
+        (setf (aref bytes index) byte)))
+    bytes))
+
 (declaim (ftype (function (http-service t) http-request) request-from-hunchentoot))
 
 (defun request-from-hunchentoot (service raw)
-  "Convert RAW into an HTTP-REQUEST, reading the body only for framed POST
-requests and marking abandoned bodies on RAW."
+  "Convert RAW into an HTTP-REQUEST, preserving binary upload bytes."
   (let* ((method (string-upcase (string (hunchentoot:request-method* raw))))
+         (path (or (hunchentoot:script-name* raw) "/"))
          (length-header (hunchentoot:header-in* :content-length raw))
          (length (declared-length length-header))
          (declared-p (and (stringp length-header) (plusp (length length-header))))
          (transfer-encoding (hunchentoot:header-in* :transfer-encoding raw))
          (chunked-p (chunked-body-p transfer-encoding))
-         (framed-p (body-declared-p length transfer-encoding)))
-    (multiple-value-bind (body clean-p)
-        (if (and (string= method "POST") framed-p)
-            (progn (open-request-body raw)
-                   (read-request-body service raw length chunked-p declared-p))
-            (values "" (not framed-p)))
-      (note-body-abandoned raw (not clean-p))
-      (%make-http-request
-       :method method
-       :path (or (hunchentoot:script-name* raw) "/")
-       :query (or (hunchentoot:query-string* raw) "")
-       :authorization (hunchentoot:header-in* :authorization raw)
-       :content-type (hunchentoot:header-in* :content-type raw)
-       :content-length length
-       :body body))))
+         (framed-p (body-declared-p length transfer-encoding))
+         (upload-p (and (string= method "POST") (string= path "/attachment"))))
+    (when (and upload-p chunked-p)
+      (http-fail 411 "An attachment needs Content-Length."))
+    (if upload-p
+        (progn
+          (open-request-body raw)
+          (let ((bytes (read-attachment-body raw length)))
+            (note-body-abandoned raw nil)
+            (%make-http-request :method method :path path
+                                :authorization (hunchentoot:header-in* :authorization raw)
+                                :content-type (hunchentoot:header-in* :content-type raw)
+                                :content-length length :body-octets bytes)))
+        (multiple-value-bind (body clean-p)
+            (if (and (string= method "POST") framed-p)
+                (progn (open-request-body raw)
+                       (read-request-body service raw length chunked-p declared-p))
+                (values "" (not framed-p)))
+          (note-body-abandoned raw (not clean-p))
+          (%make-http-request :method method :path path
+                              :query (or (hunchentoot:query-string* raw) "")
+                              :authorization (hunchentoot:header-in* :authorization raw)
+                              :content-type (hunchentoot:header-in* :content-type raw)
+                              :content-length length :body body)))))
 
 ;;;; The routes.
+
+(defstruct http-attachment part (expires 0 :type integer) claimed-p)
+
+(defun expired-attachments (service now)
+  (bordeaux-threads:with-lock-held ((http-service-attachment-lock service))
+    (maphash (lambda (key entry)
+               (when (<= (http-attachment-expires entry) now)
+                 (remhash key (http-service-attachments service))))
+             (http-service-attachments service))))
+
+(defun attachment-id ()
+  (ironclad:byte-array-to-hex-string (ironclad:random-data 32)))
+
+(defun upload-response (service request)
+  (let* ((mime (http-request-content-type request))
+         (bytes (http-request-body-octets request)))
+    (unless (and (stringp mime) (search "/" mime) bytes (plusp (length bytes)))
+      (http-fail 400 "An attachment needs a MIME type and non-empty body."))
+    (when (> (length bytes) +http-attachment-limit+)
+      (http-fail 413 (format nil "The attachment is larger than ~D bytes."
+                             +http-attachment-limit+)))
+    (let* ((part (handler-case (enchiridion.media:from-bytes bytes mime)
+                   (error () (http-fail 415 "Invalid or unsupported media."))))
+           (now (get-universal-time))
+           (id (attachment-id)))
+      (expired-attachments service now)
+      (bordeaux-threads:with-lock-held ((http-service-attachment-lock service))
+        (when (>= (hash-table-count (http-service-attachments service)) 128)
+          (http-fail 429 "Too many pending attachments."))
+        (let ((pending-bytes 0))
+          (maphash (lambda (key entry)
+                     (declare (ignore key))
+                     (incf pending-bytes (enchiridion.media:part-size
+                                          (http-attachment-part entry))))
+                   (http-service-attachments service))
+          (when (> (+ pending-bytes (enchiridion.media:part-size part))
+                   +http-attachment-storage-limit+)
+            (http-fail 413 "Pending attachments exceed 64 MiB."))
+          (setf (gethash id (http-service-attachments service))
+                (make-http-attachment :part part :expires (+ now +http-attachment-ttl+)))))
+      (values 201 (json-text (json-object "id" id))))))
+
+(defun claim-attachments (service ids)
+  (unless (and (vectorp ids) (not (stringp ids))
+               (<= 1 (length ids) +http-attachment-count+)
+               (= (length ids) (length (remove-duplicates ids :test #'equal))))
+    (http-fail 400 "Attachments must be a unique array of at most 8 IDs."))
+  (let ((now (get-universal-time)) (parts nil))
+    (bordeaux-threads:with-lock-held ((http-service-attachment-lock service))
+      (loop for id across ids
+            for entry = (and (stringp id) (gethash id (http-service-attachments service)))
+            unless (and entry (not (http-attachment-claimed-p entry))
+                        (> (http-attachment-expires entry) now))
+              do (http-fail 400 "An attachment ID is unknown or expired.")
+            do (push (http-attachment-part entry) parts))
+      (when (> (reduce #'+ parts :key #'enchiridion.media:part-size :initial-value 0)
+               +http-attachment-limit+)
+        (http-fail 413 "Message attachments exceed 16 MiB total."))
+      (loop for id across ids
+            do (setf (http-attachment-claimed-p (gethash id (http-service-attachments service))) t)))
+    (nreverse parts)))
 
 (declaim (ftype (function (t) t) channel-object))
 
@@ -800,18 +905,20 @@ the turn with 503 before the callback is called."
 (defun required-text (body)
   "Return the non-empty text field BODY needs, or refuse it with a 400."
   (let ((text (gethash "text" body)))
+    (when (and text (not (stringp text))) (http-fail 400 "Text must be a string."))
     (unless (and (stringp text)
                  (plusp (length (string-trim '(#\Space #\Tab #\Newline #\Return)
                                              text))))
-      (http-fail 400 "The body needs a non-empty text field."))
-    text))
+      (unless (gethash "attachments" body)
+        (http-fail 400 "The body needs text or attachments.")))
+    (or text "")))
 
 (declaim (ftype (function (http-service string t (or null string)
-                                          (or null string))
+                                          (or null string) &optional t)
                           (values integer string))
                 run-message-turn))
 
-(defun run-message-turn (service text author turn-key reply-to)
+(defun run-message-turn (service text author turn-key reply-to &optional parts)
   "Run one synchronous turn, registering TURN-KEY for follow-ups when set and
 passing work remembered under REPLY-TO when it is still fresh."
   (let ((turn (http-service-turn service)))
@@ -823,7 +930,7 @@ passing work remembered under REPLY-TO when it is still fresh."
     (let* ((message (enchiridion.channel:normalize
                      :channel :http
                      :author (if (stringp author) author "webhook")
-                     :text text))
+                     :text text :parts parts))
            (state (and turn-key (register-http-turn service turn-key)))
            (work nil)
            (claimed nil)
@@ -852,6 +959,19 @@ passing work remembered under REPLY-TO when it is still fresh."
         (t
          (http-fail 502 (or (getf result :error) "the turn failed.")))))))
 
+(defun call-with-attachments (service ids function)
+  "Reserve IDs until admission succeeds, releasing them on a rejected turn."
+  (if (null ids)
+      (funcall function nil)
+      (let ((parts (claim-attachments service ids)) (accepted nil))
+        (unwind-protect
+             (multiple-value-prog1 (funcall function parts) (setf accepted t))
+          (bordeaux-threads:with-lock-held ((http-service-attachment-lock service))
+            (loop with table = (http-service-attachments service)
+                  for id across ids for entry = (gethash id table)
+                  when entry do (if accepted (remhash id table)
+                                    (setf (http-attachment-claimed-p entry) nil))))))))
+
 (declaim (ftype (function (http-service http-request) (values integer string))
                 message-response))
 
@@ -873,7 +993,8 @@ until an empty :BEFORE-FINAL drain closes admission."
          (follow-up-to (gethash "follow_up_to" body))
          (follow-up-p (nth-value 1 (gethash "follow_up_to" body)))
          (reply-to (gethash "reply_to" body))
-         (reply-to-p (nth-value 1 (gethash "reply_to" body))))
+         (reply-to-p (nth-value 1 (gethash "reply_to" body)))
+         (attachment-ids (gethash "attachments" body)))
     (cond
       ((and turn-key-p follow-up-p)
        (http-fail 400 "Use turn_key or follow_up_to, not both."
@@ -889,8 +1010,9 @@ until an empty :BEFORE-FINAL drain closes admission."
        (unless (turn-key-p follow-up-to)
          (http-fail 400 "A follow-up key must be 64 lower-case hexadecimal characters."
                     :code "invalid_turn_key"))
-       (followup-response service follow-up-to text))
-      ((or turn-key-p reply-to-p)
+       (call-with-attachments service attachment-ids
+                              (lambda (parts) (followup-response service follow-up-to text parts))))
+      (t
        (when turn-key-p
          (unless (turn-key-p turn-key)
            (http-fail 400 "A turn key must be 64 lower-case hexadecimal characters."
@@ -899,11 +1021,9 @@ until an empty :BEFORE-FINAL drain closes admission."
          (unless (turn-key-p reply-to)
            (http-fail 400 "A reply_to key must be 64 lower-case hexadecimal characters."
                       :code "invalid_reply_to")))
-       (run-message-turn service text author
-                         (and turn-key-p turn-key)
-                         (and reply-to-p reply-to)))
-      (t
-       (run-message-turn service text author nil nil)))))
+       (call-with-attachments service attachment-ids
+                              (lambda (parts)
+                                (run-message-turn service text author turn-key reply-to parts)))))))
 
 (declaim (ftype (function (http-service http-request) (values integer string))
                 handle-http-request))
@@ -916,15 +1036,17 @@ until an empty :BEFORE-FINAL drain closes admission."
     (cond
       ((and (string= method "POST") (string= path "/message"))
        (message-response service request))
+      ((and (string= method "POST") (string= path "/attachment"))
+       (upload-response service request))
       ((and (string= method "GET") (string= path "/health"))
        (health-response service))
       ((and (string= method "GET") (string= path "/usage"))
        (usage-response service request))
-      ((member path '("/message" "/health" "/usage") :test #'string=)
-       (http-fail 405 (format nil "~A takes ~A." path (if (string= path "/message")
+      ((member path '("/message" "/health" "/usage" "/attachment") :test #'string=)
+       (http-fail 405 (format nil "~A takes ~A." path (if (member path '("/message" "/attachment") :test #'string=)
                                                           "POST"
                                                           "GET"))
-                  :allow (if (string= path "/message") "POST" "GET")))
+                  :allow (if (member path '("/message" "/attachment") :test #'string=) "POST" "GET")))
       (t
        (http-fail 404 (format nil "There is no route ~A." path))))))
 

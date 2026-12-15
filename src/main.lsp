@@ -612,12 +612,14 @@ turn: the builtins still work, and the agent is told what happened."
   (when (and (context-terminal-worker context)
              (bordeaux-threads:thread-alive-p (context-terminal-worker context)))
     (return-from close-context nil))
+  (enchiridion.browser:shutdown)
   (when (context-started-p context)
     (ignore-errors (enchiridion.tools.broker:broker-stop (context-broker context))))
   (when (context-session context)
     (ignore-errors (enchiridion.kernel:end-session (context-session context)))
     (ignore-errors (enchiridion.memory:flush-retrieval-captures :timeout 1)))
   (when (context-store context)
+    (enchiridion.media:forget-store (context-store context))
     (ignore-errors (enchiridion.memory.store:close-store (context-store context))))
   nil)
 
@@ -942,7 +944,7 @@ else only the finished steps are written, one plain line each. The event
       (error (condition)
         (list :ok-p nil :generation previous :report (condition-line condition))))))
 
-(defun respond-in-terminal (context channel text cancel-p steer reuse)
+(defun respond-in-terminal (context channel text cancel-p steer reuse &key parts)
   "Run and print a terminal turn."
   (handler-case
       (progn
@@ -961,6 +963,7 @@ else only the finished steps are written, one plain line each. The event
                       (context-agent context) text
                       :session (context-session context) :store (context-store context)
                       :channel channel :cancel-p cancel-p :steer steer
+                      :parts parts :route (list channel :terminal)
                       :allow-silence-p (not (null reuse))
                       :reuse-p (not (null reuse))
                       :prior-work (when reuse
@@ -993,9 +996,10 @@ else only the finished steps are written, one plain line each. The event
           (setf (context-terminal-worker context) (bordeaux-threads:current-thread))
           (unwind-protect (respond-in-terminal context channel text cancel-p steer reuse)
             (setf (context-terminal-worker context) nil))))
-      (lambda (text)
+      (lambda (text &key parts)
         (setf (car cancelled) nil)
-        (respond-in-terminal context channel text (lambda () (car cancelled)) nil nil))))
+        (respond-in-terminal context channel text (lambda () (car cancelled)) nil nil
+                             :parts parts))))
 
 ;;;; Channels.
 ;;;;
@@ -1095,6 +1099,11 @@ when T, wait for the agent lock."
             (multiple-value-bind (completion proposal silent-p work)
                 (enchiridion.kernel:run-turn
                  agent text
+                 :parts (enchiridion.channel:msg-parts message)
+                 :route (list channel target (enchiridion.channel:msg-thread message)
+                              (if (eq channel :http)
+                                  (enchiridion.channel:msg-id message)
+                                  author))
                  :session (context-session context)
                  :store (context-store context)
                  :channel channel

@@ -495,11 +495,32 @@ Returns NIL when neither is provided or both are set ambiguously."
       ((stringp text) text)
       (t nil))))
 
+(defvar *turn-route* nil)
+(defvar *turn-media-bytes* 0)
+(defvar *turn-media-count* 0)
+
+(defun bounded-media-parts (parts)
+  (loop for part in parts
+        for size = (enchiridion.media:part-size part)
+        when (and (< *turn-media-count* enchiridion.media:+max-parts+)
+                  (<= (+ *turn-media-bytes* size) enchiridion.media:+max-bytes+))
+          collect (progn
+                    (incf *turn-media-count*)
+                    (incf *turn-media-bytes* size)
+                    part)))
+
+(defun media-budget-text (text parts admitted)
+  (let ((missing (- (length parts) (length admitted))))
+    (if (plusp missing)
+        (format nil "~A~%[Turn media limit: ~D attachment~:P omitted]" text missing)
+        text)))
+
 (defun execute-tool (agent call)
-  "Execute tool CALL for AGENT; return (VALUES text outcome failed-p).
+  "Execute tool CALL for AGENT; return (VALUES text outcome failed-p parts).
 Tool errors are captured as scrubbed error text (including error-detail) so
 the turn continues and the model can recover."
-  (let ((name (enchiridion.llm:tool-call-name call))
+  (let ((tool-parts nil)
+        (name (enchiridion.llm:tool-call-name call))
         (started (get-internal-real-time)))
     (handler-case
         (let* ((directory (agent-directory agent))
@@ -542,6 +563,14 @@ the turn continues and the model can recover."
                                (error 'enchiridion.errors:tool-error
                                       :tool name
                                       :detail "Mid-turn messaging is not available in this turn.")))))
+                         ((string= name "browser")
+                          (multiple-value-bind (text parts)
+                              (enchiridion.browser:invoke
+                                (com.inuoe.jzon:parse
+                                 (enchiridion.llm:tool-call-arguments call))
+                                *turn-route*)
+                            (setf tool-parts (bounded-media-parts parts))
+                            (media-budget-text text parts tool-parts)))
                          ((and (string= name "shell") directory
                                (enchiridion.memory:bootstrap-refuse-writes-p directory))
                           (error 'enchiridion.errors:tool-error :tool name
@@ -559,7 +588,7 @@ the turn continues and the model can recover."
             (setf *turn-proposal* (presence-proposal arguments)))
           (enchiridion.log:log-debug :kernel "tool ~A ok (~Dms, ~D chars)"
                                      name elapsed-ms (length text))
-          (values text (tool-outcome text) nil))
+          (values text (tool-outcome text) nil tool-parts))
       (error (condition)
         (let* ((detail (and (typep condition 'enchiridion.errors:enchiridion-error)
                             (enchiridion.errors:error-detail condition)))
@@ -570,7 +599,7 @@ the turn continues and the model can recover."
                                   internal-time-units-per-second)))
           (enchiridion.log:log-warn :kernel "tool ~A failed (~Dms): ~A"
                                     name elapsed-ms (one-line-text text))
-          (values text 0 t))))))
+          (values text 0 t nil))))))
 
 ;;;; Persistence.
 ;;;; Store write failures are counted and reported without failing the turn.
@@ -715,10 +744,27 @@ Silently ignores non-repositories, missing git identity, and clean trees."
           nil)))))
 
 (defun followup-entry (entry)
-  "Return (values TEXT SENT-AT) for a steer ENTRY, a string or (TEXT . SENT-AT)."
-  (if (consp entry)
-      (values (car entry) (cdr entry))
-      (values entry nil)))
+  "Return (values TEXT SENT-AT PARTS) for a steer ENTRY."
+  (cond
+    ((enchiridion.channel:msg-p entry)
+     (values (enchiridion.channel:msg-text entry)
+             (and (enchiridion.channel:msg-ts-known-p entry)
+                  (enchiridion.channel:msg-ts entry))
+             (enchiridion.channel:msg-parts entry)))
+    ((consp entry) (values (car entry) (cdr entry) nil))
+    (t (values entry nil nil))))
+
+(defun summarized-user-text (text parts)
+  (if parts
+      (format nil "~A~%~A" text (enchiridion.media:summary parts))
+      text))
+
+(defun persist-input (store session channel text sent-at parts)
+  (let ((row (persist-turn store session "user" (summarized-user-text text parts)
+                           :channel channel :ts sent-at)))
+    (when (and row parts)
+      (enchiridion.media:remember store *turn-route*
+                                  (enchiridion.memory.store:turn-row-id row) parts))))
 
 (defun append-followups (steer phase messages store session channel &optional draft)
   "Append new user messages to MESSAGES, or return NIL if none arrived.
@@ -728,11 +774,12 @@ prompt and in the stored turn."
     (when entries
       (let ((added
               (loop for entry in entries
-                    for (text sent-at) = (multiple-value-list (followup-entry entry))
-                    when (not (blank-text-p text))
+                    for (body sent-at parts) = (multiple-value-list (followup-entry entry))
+                    for bounded-parts = (bounded-media-parts parts)
+                    for text = (media-budget-text body parts bounded-parts)
+                    when (or (not (blank-text-p text)) bounded-parts)
                       collect (progn
-                                (persist-turn store session "user" text
-                                              :channel channel :ts sent-at)
+                                (persist-input store session channel text sent-at bounded-parts)
                                 (enchiridion.llm:user-message
                                  (enchiridion.llm.secrets:scrub
                                   (if (and (integerp sent-at) (plusp sent-at))
@@ -740,7 +787,8 @@ prompt and in the stored turn."
                                               (turn-time-line sent-at
                                                               (get-universal-time))
                                               text)
-                                      text)))))))
+                                      text))
+                                 :parts bounded-parts)))))
         (when added
           (setf *turn-proposal* nil)
           (append messages
@@ -824,21 +872,27 @@ A user row with TS is prefixed with it, so a gap between messages stays visible;
 an assistant row is replayed exactly as it was said."
   (let ((role (first entry))
         (body (enchiridion.llm.secrets:scrub (second entry)))
-        (ts (third entry)))
+        (ts (third entry))
+        (parts (and (string= (first entry) "user")
+                    *turn-store*
+                    (bounded-media-parts
+                     (enchiridion.media:recall *turn-store* *turn-route*
+                                                (fourth entry))))))
     (if (string= role "assistant")
         (enchiridion.llm:assistant-message body)
         (enchiridion.llm:user-message
          (if (and (integerp ts) (plusp ts))
              (format nil "[~A] ~A" (prompt-timestamp ts) body)
-             body)))))
+             body)
+         :parts parts))))
 
-(declaim (ftype (function (agent string t t t keyword t t t t t t t t t)
+(declaim (ftype (function (agent string t t t keyword t t t t t t t t t t t)
                           (values t t boolean t))
                 run-turn-locked))
 
 (defun run-turn-locked (agent text model session store channel cancel-p
                         pre-request allow-silence-p steer reuse-p prior-work
-                        sent-at timed-p burst)
+                        sent-at timed-p burst parts route)
   "Execute one turn on AGENT with its lock already held.
 PRE-REQUEST, if set, is called with the 0-based round index before each model
 call and may signal to enforce a soft budget cap. SENT-AT, when positive, is the
@@ -852,7 +906,10 @@ messages coalesced with TEXT into this turn."
         (*turn-last-sent* nil)
         (*turn-store* store)
         (*turn-session* session)
-        (*turn-channel* channel))
+        (*turn-channel* channel)
+        (*turn-route* route)
+        (*turn-media-bytes* 0)
+        (*turn-media-count* 0))
     (unless backend
       (error 'enchiridion.errors:configuration-error
              :key :backend
@@ -879,18 +936,24 @@ messages coalesced with TEXT into this turn."
                         (setf defs (remove "send-message" defs
                                            :key (lambda (entry) (gethash "name" entry))
                                            :test #'string=)))
+                      (when (and route (enchiridion.browser:enabled-p))
+                        (setf defs (append defs (list (enchiridion.browser:definition)))))
                       defs)))
           (prior (when (work-matches-p prior-work agent session model) prior-work))
           (work (when reuse-p
                   (make-turn-work :agent agent :session session
                                   :snapshot (agent-snapshot agent) :backend backend
                                   :broker (agent-broker agent) :model model)))
-          (scrubbed (enchiridion.llm.secrets:scrub text))
+          (user-parts (bounded-media-parts parts))
+          (input-text (media-budget-text text parts user-parts))
+          (scrubbed (enchiridion.llm.secrets:scrub input-text))
           (burst-entries
             (loop for entry in burst
-                  for (btext bsent) = (multiple-value-list (followup-entry entry))
-                  when (and (stringp btext) (not (blank-text-p btext)))
-                    collect (cons btext bsent)))
+                  for (btext bsent bparts) = (multiple-value-list (followup-entry entry))
+                  when (and (stringp btext)
+                             (or (not (blank-text-p btext)) bparts))
+                    collect (let ((accepted (bounded-media-parts bparts)))
+                              (list (media-budget-text btext bparts accepted) bsent accepted))))
           (retrieval-query
             (if burst-entries
                 (format nil "~A~{~%~A~}"
@@ -922,19 +985,18 @@ messages coalesced with TEXT into this turn."
                        :session (or (and session (session-id session)) "default")
                        :limit enchiridion.memory:*recent-turn-count*
                        :chars enchiridion.memory:*recent-window-chars*
-                       :with-time t)))
+                       :with-time t :with-id t)))
            (work-context
              (and prior
                   (prior-work-message
                    prior
                    (mapcar (lambda (entry) (cons (first entry) (second entry)))
                            history))))
+           (system-text (enchiridion.llm.secrets:scrub
+                         (turn-prompt-text agent tools channel
+                                           allow-silence-p steer (or reuse-p prior))))
+           (system-message (enchiridion.llm:system-message system-text))
            (messages (append
-                      (list (enchiridion.llm:system-message
-                             (enchiridion.llm.secrets:scrub
-                              (turn-prompt-text agent tools channel
-                                                allow-silence-p steer (or reuse-p prior)))))
-                      (mapcar #'history-message history)
                      (when work-context (list work-context))
                      (list (enchiridion.llm:user-message
                              (enchiridion.llm.secrets:scrub
@@ -943,15 +1005,17 @@ messages coalesced with TEXT into this turn."
                                   (format nil "~A~%~A"
                                           (turn-time-line sent-at turn-now)
                                           user-text)
-                                  user-text))))
-                     (loop for (btext . bsent) in burst-entries
+                                  user-text))
+                              :parts user-parts))
+                     (loop for (btext bsent bparts) in burst-entries
                            collect (enchiridion.llm:user-message
                                     (enchiridion.llm.secrets:scrub
                                      (if (and (integerp bsent) (plusp bsent))
                                          (format nil "~A~%~A"
                                                  (turn-time-line bsent turn-now)
                                                  btext)
-                                         btext))))))
+                                         btext))
+                                    :parts bparts))))
            (bootstrap-active (and (agent-directory agent) (not (eq channel :sleep))
                                   (enchiridion.memory:bootstrap-refuse-writes-p
                                    (agent-directory agent))))
@@ -968,9 +1032,9 @@ messages coalesced with TEXT into this turn."
                                 (agent-name agent) channel
                                 (or (and session (session-id session)) "default")
                                 (or model "default"))
-      (persist-turn store session "user" text :channel channel :ts sent-at)
-      (dolist (entry burst-entries)
-        (persist-turn store session "user" (car entry) :channel channel :ts (cdr entry)))
+      (persist-input store session channel input-text sent-at user-parts)
+      (loop for (body time media) in burst-entries
+            do (persist-input store session channel body time media))
       (when (and store (not (eq channel :sleep)))
         (ignore-errors (enchiridion.memory.store:mark-proactive-answered store)))
       (loop
@@ -998,7 +1062,14 @@ messages coalesced with TEXT into this turn."
                       (enchiridion.memory:retrieval-capture-database
                        (enchiridion.memory.store:store-path store)))
              :now turn-now))
-          (setf completion (complete-with-tools backend messages model tools))
+          ;; History borrows only the space left by this round's live inputs
+          (let ((*turn-media-count* *turn-media-count*)
+                (*turn-media-bytes* *turn-media-bytes*)
+                (request messages))
+            (dolist (entry (reverse history))
+              (push (history-message entry) request))
+            (push system-message request)
+            (setf completion (complete-with-tools backend request model tools)))
           (let ((reply-text (enchiridion.llm:completion-text completion))
                 (calls (enchiridion.llm:completion-tool-calls completion)))
             (cond
@@ -1065,20 +1136,24 @@ messages coalesced with TEXT into this turn."
                 (progn
                   (incf rounds)
                   (setf messages (append messages (list tool-message)))
-                  (loop for (call . later) on calls do
+                  (loop for (call . later) on calls
+                        for name = (enchiridion.llm:tool-call-name call)
+                        for browser-p = (string= name "browser") do
                     (when (and cancel-p (funcall cancel-p))
                       (error 'enchiridion.errors:turn-cancelled :turn rounds))
                     (note-progress :tool-start
-                                   :name (enchiridion.llm:tool-call-name call)
-                                   :arguments (enchiridion.llm:tool-call-arguments call))
-                    (multiple-value-bind (result outcome failed) (execute-tool agent call)
+                                   :name name
+                                   :arguments (if browser-p "{}" (enchiridion.llm:tool-call-arguments call)))
+                    (multiple-value-bind (result outcome failed tool-parts)
+                        (execute-tool agent call)
                       (declare (ignore outcome))
                       (note-progress :tool-end
-                                     :name (enchiridion.llm:tool-call-name call)
-                                     :result result
+                                     :name name
+                                     :result (if browser-p "Browser action" result)
                                      :failed failed)
-                      (persist-turn store session "tool" result :channel channel)
-                      (add-work-result work call result)
+                      (unless browser-p
+                        (persist-turn store session "tool" result :channel channel)
+                        (add-work-result work call result))
                       (setf messages
                             (append messages
                                     (list (enchiridion.llm:tool-message
@@ -1086,7 +1161,8 @@ messages coalesced with TEXT into this turn."
                                                (format nil "~A~%~%Tool rounds remaining: ~D."
                                                        result (- (agent-tool-rounds agent) rounds))
                                                result)
-                                           (enchiridion.llm:tool-call-id call))))))))))))
+                                           (enchiridion.llm:tool-call-id call)
+                                           :parts tool-parts)))))))))))
       (incf (agent-turn agent))
       (commit-agent-turn agent channel)
       (let ((summary (spend-summary (spend-since agent spend-before)))
@@ -1106,7 +1182,7 @@ messages coalesced with TEXT into this turn."
 
 (defun run-turn (agent text &key model session store (channel :cli) (cancel-p nil)
                              (pre-request nil) (block-p t) (allow-silence-p nil) steer
-                             reuse-p prior-work sent-at timed-p burst)
+                             reuse-p prior-work sent-at timed-p burst parts route)
   "Run one turn for AGENT with TEXT, executing tool calls up to the round cap.
 Serializes turns via AGENT's lock (waiting if BLOCK-P, else signalling TURN-BUSY).
 CANCEL-P and PRE-REQUEST run before each round to cancel or enforce soft caps.
@@ -1126,6 +1202,6 @@ time in the prompt even when SENT-AT is absent. BURST is a list of extra
     (unwind-protect
          (run-turn-locked agent text model session store channel cancel-p
                           pre-request allow-silence-p steer reuse-p prior-work
-                          sent-at timed-p burst)
+                          sent-at timed-p burst parts route)
       (when lock
         (bordeaux-threads:release-lock lock)))))

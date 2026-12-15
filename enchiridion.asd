@@ -44,6 +44,8 @@
        (:file "git")
        (:file "errors")
        (:file "log")
+       (:file "media")
+       (:file "media-history")
        (:module "llm"
         :serial t
         :default-component-class "cl-source-file.lsp"
@@ -148,6 +150,7 @@
          ;; and the websocket client, all of which load before this module.
          (:file "fluxer")))
        (:file "supervisor")
+       (:file "browser")
        (:file "kernel")
        ;; The bearing, the evidence checks, and the one proposal a maintenance
        ;; pass may leave. It loads after the kernel because it reads agents and

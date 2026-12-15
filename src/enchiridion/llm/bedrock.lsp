@@ -21,6 +21,7 @@
   (:key "" :type string)
   (:headers '() :type list)
   (:model "" :type string)
+  (:provider-id :bedrock :type t)
   (:max-tokens 4096 :type (integer 1 *))
   (:cache-p t :type boolean)
   (:cache-ttl nil :type (or null string))
@@ -113,6 +114,7 @@ are resolved per request."
      :key bearer
      :headers (or (provider-headers provider) '())
      :model (or (provider-model provider) (provider-default-model provider) "")
+     :provider-id (provider-id provider)
      :max-tokens (bedrock-option-integer (provider-option provider :max-tokens)
                                          4096)
      :cache-p (not (null (provider-option provider :cache-p t)))
@@ -388,6 +390,9 @@ not call the streaming endpoint)."
   "Continue MESSAGES and return a COMPLETION. BUDGET is ignored; max_tokens
 comes from CONNECTION."
   (declare (ignore budget))
+  (setf messages (prepare-message-inputs (bedrock-connection-provider-id connection)
+                                         (bedrock-model connection model) messages
+                                         (lambda (part) (anthropic-input-p part 5000000))))
   (let* ((region (bedrock-region connection))
          (model (bedrock-model connection model))
          (request (make-http-request

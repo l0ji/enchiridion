@@ -278,9 +278,22 @@ Sets :source to :config or :shipped."
 
 (defun row-model-infos (row)
   "Return ROW's static :models list as MODEL-INFO structs (used when a provider cannot list models)."
-  (loop for model in (row-list row :models)
-        when (nonempty-string-p model)
-          collect (%make-model-info :id model :name model :source :config)))
+  (loop for entry in (row-list row :models)
+        for id = (if (stringp entry) entry (catalog-string entry "id"))
+        when (nonempty-string-p id)
+          collect (model-info-from-data id entry :config)))
+
+(defun input-kinds (provider-id model-id)
+  "Return the operator's input override, catalog capabilities, or text alone."
+  (let* ((rows (operator-provider-rows (enchiridion:config)))
+         (row (find-row rows provider-id))
+         (override (find model-id (row-model-infos row) :key #'model-info-id :test #'equal))
+         (kinds (or (and override (model-info-input-kinds override))
+                    (let* ((key (provider-cache-name provider-id))
+                           (models (gethash key (catalog-model-metadata)))
+                           (model (find model-id models :key #'model-info-id :test #'equal)))
+                      (and model (model-info-input-kinds model))))))
+    (adjoin :text kinds)))
 
 (declaim (ftype (function (t) list) row-dialect-overrides))
 
@@ -732,7 +745,8 @@ the active provider, and credential-shaped vars of supported cached catalog prov
                "cost_input" (model-info-cost-input model)
                "cost_output" (model-info-cost-output model)
                "cost_cache_read" (model-info-cost-cache-read model)
-               "cost_cache_write" (model-info-cost-cache-write model)))
+               "cost_cache_write" (model-info-cost-cache-write model)
+               "input_kinds" (map 'vector #'string-downcase (model-info-input-kinds model))))
 
 (declaim (ftype (function (t list) t) write-model-cache))
 
@@ -756,6 +770,7 @@ the active provider, and credential-shaped vars of supported cached catalog prov
        (when (nonempty-string-p id)
          (%make-model-info :id id
                            :name (or (catalog-string model "name") id)
+                           :input-kinds (catalog-input-kinds model)
                            :source :provider))))
     (t nil)))
 
@@ -781,7 +796,8 @@ the active provider, and credential-shaped vars of supported cached catalog prov
           (model-info-cost-input merged) (model-info-cost-input metadata)
           (model-info-cost-output merged) (model-info-cost-output metadata)
           (model-info-cost-cache-read merged) (model-info-cost-cache-read metadata)
-          (model-info-cost-cache-write merged) (model-info-cost-cache-write metadata))
+          (model-info-cost-cache-write merged) (model-info-cost-cache-write metadata)
+          (model-info-input-kinds merged) (model-info-input-kinds metadata))
     (when (zerop (length (model-info-name merged)))
       (setf (model-info-name merged) (model-info-name metadata)))
     merged))
@@ -886,6 +902,7 @@ Never signals: on error or missing lister, logs to *ERROR-OUTPUT* and falls back
    :base-url (provider-base-url provider)
    :api-key (provider-key provider)
    :model (or (provider-model provider) (provider-default-model provider))
+   :provider-id (provider-id provider)
    :headers (provider-headers provider)
    :dialect (make-dialect-for (provider-profile provider)
                               :protocol :openai
@@ -905,6 +922,7 @@ Never signals: on error or missing lister, logs to *ERROR-OUTPUT* and falls back
    :base-url (provider-base-url provider)
    :api-key (provider-key provider)
    :model (or (provider-model provider) (provider-default-model provider))
+   :provider-id (provider-id provider)
    :max-tokens (or (provider-option provider :max-tokens) 4096)
    :betas (provider-option provider :betas)
    :cache-ttl (provider-option provider :cache-ttl)

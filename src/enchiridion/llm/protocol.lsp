@@ -1,9 +1,12 @@
 ;;;; protocol.lsp --- Backend protocol and normalized completion/message types.
 ;;;;
-;;;; Messages hold plain text; tool-call arguments are stored verbatim as JSON
+;;;; Messages hold text and optional media; tool-call arguments are stored verbatim as JSON
 ;;;; strings so the tool layer owns parsing and validation.
 
 (in-package #:enchiridion.llm)
+
+;; The catalog loads after the wire adapters
+(declaim (ftype (function (t t) list) input-kinds))
 
 ;;;; Messages.
 
@@ -12,6 +15,7 @@
 (defstruct (message (:constructor %make-message))
   (:role "" :type string)
   (:content "" :type string)
+  (:parts nil :type list)
   (:tool-call-id "" :type string)
   (:tool-calls '() :type list)
   ;; Provider reasoning for the current tool round
@@ -21,17 +25,36 @@
   "Return a message carrying instructions, which the model never replies to."
   (%make-message :role "system" :content text))
 
-(defun user-message (text)
+(defun user-message (text &key parts)
   "Return a message carrying what the operator or an agent asked."
-  (%make-message :role "user" :content text))
+  (%make-message :role "user" :content text :parts parts))
 
 (defun assistant-message (text &optional tool-calls)
   "Return a message carrying what the model said and the calls it asked for."
   (%make-message :role "assistant" :content text :tool-calls tool-calls))
 
-(defun tool-message (text id)
+(defun tool-message (text id &key parts)
   "Return a message carrying the result of tool call ID."
-  (%make-message :role "tool" :content text :tool-call-id id))
+  (%make-message :role "tool" :content text :tool-call-id id :parts parts))
+
+(defun prepare-message-inputs (provider-id model messages accepted-p)
+  "Replace unsupported inputs with a notice without changing the source messages."
+  (unless (some #'message-parts messages) (return-from prepare-message-inputs messages))
+  (let ((supported (input-kinds provider-id model)))
+    (flet ((accepted (part)
+             (and (member (enchiridion.media:part-kind part) supported)
+                  (funcall accepted-p part))))
+      (loop for message in messages
+            for parts = (message-parts message)
+            for omitted = (remove-if #'accepted parts)
+            collect (if omitted
+                        (let ((copy (copy-message message)))
+                          (setf (message-parts copy) (remove-if-not #'accepted parts)
+                                (message-content copy)
+                                (format nil "~A~%[Unsupported or oversized input omitted: ~A]"
+                                        (message-content message) (enchiridion.media:summary omitted)))
+                          copy)
+                        message)))))
 
 ;;;; Tool calls.
 

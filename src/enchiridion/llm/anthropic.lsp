@@ -16,6 +16,7 @@
   (:base-url "https://api.anthropic.com/" :type string)
   (:api-key "" :type string)
   (:model "" :type string)
+  (:provider-id :anthropic :type t)
   (:max-tokens 4096 :type (integer 1 *))
   (:cache-p t :type boolean)
   (:cache-ttl nil :type (or null string))
@@ -26,6 +27,7 @@
   (:betas '() :type list))
 
 (defun anthropic-backend (&key (base-url "https://api.anthropic.com/")
+                                (provider-id :anthropic)
                                 api-key
                                 (model nil)
                                 (max-tokens 4096)
@@ -43,6 +45,7 @@ and enables prompt-cache breakpoints when CACHE-P is true."
    :base-url (ensure-trailing-slash base-url)
    :api-key (or api-key "")
    :model (or model (primary-model))
+   :provider-id provider-id
    :max-tokens max-tokens
    :cache-ttl cache-ttl
    :cache-p (not (null cache-p))
@@ -95,13 +98,39 @@ JSON object rather than a plist that STRINGIFY would emit as an array."
                :name (tool-call-name call)
                :input (anthropic-tool-input (tool-call-arguments call))))
 
+(defun anthropic-input-p (part &optional (image-limit 10000000))
+  "Check image size after base64 expansion, before allocating the encoded string."
+  (let ((mime (enchiridion.media:part-mime part)))
+    (or (equal mime "application/pdf")
+        (and (member mime '("image/png" "image/jpeg" "image/gif" "image/webp") :test #'equal)
+             (<= (* 4 (ceiling (enchiridion.media:part-size part) 3)) image-limit)))))
+
+(declaim (ftype (function (t) hash-table) anthropic-part-block))
+
+(defun anthropic-part-block (part)
+  "Encode a supported image or document PART for Anthropic."
+  (let ((mime (enchiridion.media:part-mime part))
+        (data (cl-base64:usb8-array-to-base64-string
+               (enchiridion.media:part-bytes part))))
+    (ecase (enchiridion.media:part-kind part)
+      (:image (json-object :type "image"
+                           :source (json-object :type "base64" :media_type mime :data data)))
+      (:document (json-object :type "document"
+                             :source (json-object :type "base64" :media_type mime :data data))))))
+
 (declaim (ftype (function (message) hash-table) anthropic-tool-result-block))
 
 (defun anthropic-tool-result-block (message)
   "Return tool MESSAGE as a tool_result content block matched by tool_use_id."
-  (json-object :type "tool_result"
-               :tool_use_id (message-tool-call-id message)
-               :content (message-content message)))
+  (let ((parts (enchiridion.llm:message-parts message)))
+    (json-object :type "tool_result"
+                 :tool_use_id (message-tool-call-id message)
+                 :content (if parts
+                              (coerce (append (when (plusp (length (message-content message)))
+                                                (list (anthropic-text-block (message-content message))))
+                                              (mapcar #'anthropic-part-block parts))
+                                      'vector)
+                              (message-content message)))))
 
 (declaim (ftype (function (message) list) anthropic-message-blocks))
 
@@ -120,7 +149,10 @@ blocks, falling back to an empty text block since the API rejects empty content.
            (push (anthropic-tool-use-block call) blocks))
          (or (nreverse blocks)
              (list (anthropic-text-block "")))))
-      (t (list (anthropic-text-block (message-content message)))))))
+      (t (append (when (plusp (length (message-content message)))
+                   (list (anthropic-text-block (message-content message))))
+                 (mapcar #'anthropic-part-block
+                         (enchiridion.llm:message-parts message)))))))
 
 (declaim (ftype (function (list) list) anthropic-request-messages))
 
@@ -453,10 +485,13 @@ Applies AUTH-APPLY last so signed schemes see the final URL and body."
   "Continue MESSAGES and return a COMPLETION. BUDGET is ignored; max_tokens comes
 from the connection."
   (declare (ignore budget))
-  (send-anthropic-completion connection messages
-                             (or model (anthropic-connection-model connection))
+  (let ((model (or model (anthropic-connection-model connection))))
+    (setf messages (prepare-message-inputs (anthropic-connection-provider-id connection)
+                                           model messages #'anthropic-input-p))
+    (send-anthropic-completion connection messages
+                             model
                              :tools tools
-                             :betas (anthropic-connection-betas connection)))
+                             :betas (anthropic-connection-betas connection))))
 
 ;;;; The adapter.
 
@@ -480,6 +515,7 @@ from the connection."
   "Construct an :ANTHROPIC-MESSAGES backend from resolved PROVIDER."
   (anthropic-backend
    :base-url (provider-base-url provider)
+   :provider-id (provider-id provider)
    :api-key (provider-key provider)
    :model (or (provider-model provider) (provider-default-model provider))
    :max-tokens (or (provider-option provider :max-tokens) 4096)

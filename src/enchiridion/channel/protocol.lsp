@@ -16,10 +16,11 @@
   (:thread "" :type string)      ; thread id, empty when there is none
   (:author "" :type string)      ; who sent it
   (:text "" :type string)        ; the body
+  (:parts nil :type list)         ; validated attachments in source order
   (:ts 0 :type fixnum)           ; unix time; the sender's when known
   (:ts-known-p nil :type boolean) ; true when :ts came from the sender, not the clock
   (:reply-to "" :type string)     ; the message this one answers
-  (:burst nil :type list))        ; extra (text . sent-at) entries coalesced into this turn
+  (:burst nil :type list))        ; additional messages coalesced into this turn
 
 ;;;; Identifiers.
 
@@ -58,6 +59,7 @@ reported as a send time."
      :thread (or (getf plist :thread) "")
      :author (or (getf plist :author) "")
      :text (or (getf plist :text) "")
+     :parts (getf plist :parts)
      :ts (if ts-known-p ts (get-universal-time))
      :ts-known-p ts-known-p
      :reply-to (or (getf plist :reply-to) "")

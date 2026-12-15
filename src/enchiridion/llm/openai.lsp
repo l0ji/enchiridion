@@ -15,6 +15,7 @@
   (:base-url "https://api.openai.com/v1/" :type string)
   (:api-key "" :type string)
   (:model "" :type string)
+  (:provider-id :openai :type t)
   (:session-id "" :type string)
   (:headers '() :type list)
   (:dialect nil :type t)
@@ -23,6 +24,7 @@
   (:retries 2 :type (integer 0 *)))
 
 (defun openai-backend (&key (base-url "https://api.openai.com/v1/")
+                             (provider-id :openai)
                              api-key
                              (model nil)
                              (session-id nil)
@@ -38,6 +40,7 @@ uses generic OpenAI wire defaults when DIALECT is NIL."
    :base-url (ensure-trailing-slash base-url)
    :api-key (or api-key "")
    :model (or model (primary-model))
+   :provider-id provider-id
    :session-id (or session-id (new-session-id))
    :headers headers
    :dialect dialect
@@ -178,6 +181,45 @@ and turns NIL, +JSON-NULL+, or empty strings into \"{}\"."
     ((consp arguments) (stringify (plist-as-json-object arguments)))
     (t (stringify arguments))))
 
+(defun audio-format (mime router-p)
+  (cond ((member mime '("audio/wav" "audio/x-wav") :test #'equal) "wav")
+        ((member mime '("audio/mpeg" "audio/mp3") :test #'equal) "mp3")
+        ((and router-p (member mime '("audio/flac" "audio/ogg" "audio/aac" "audio/webm")
+                                    :test #'equal))
+         (subseq mime 6))))
+
+(declaim (ftype (function (message list t) t) openai-content))
+
+(defun openai-content (message parts dialect)
+  "Return OpenAI content blocks for MESSAGE and PARTS."
+  (let ((blocks (when (plusp (length (message-content message)))
+                  (list (json-object :type "text" :text (message-content message))))))
+    (dolist (part parts)
+      (let* ((kind (enchiridion.media:part-kind part))
+             (mime (enchiridion.media:part-mime part))
+             (data (cl-base64:usb8-array-to-base64-string
+                    (enchiridion.media:part-bytes part)))
+             (uri (format nil "data:~A;base64,~A" mime data)))
+        (push (cond
+                ((eq kind :image)
+                 (json-object :type "image_url" :image_url (json-object :url uri)))
+                ((eq kind :audio)
+                 (json-object :type "input_audio"
+                              :input_audio (json-object :data data
+                                                       :format (audio-format mime (and dialect (eq (dialect-profile dialect) :openrouter))))))
+                ((eq kind :document)
+                 (json-object :type "file"
+                              :file (json-object :filename (or (enchiridion.media:part-name part) "document.pdf")
+                                                 :file_data uri)))
+                ((and (eq kind :video) (eq (dialect-profile dialect) :openrouter))
+                 (json-object :type "video_url" :video_url (json-object :url uri)))
+                (t (error "OpenAI dialect does not support ~A input" kind)))
+              blocks)))
+    (let ((blocks (nreverse blocks)))
+      (if (and (= (length blocks) 1) (string= (gethash "type" (first blocks)) "text"))
+          (message-content message)
+          (coerce blocks 'vector)))))
+
 (declaim (ftype (function (message &optional t t) hash-table)
                 message->request-message))
 
@@ -185,10 +227,12 @@ and turns NIL, +JSON-NULL+, or empty strings into \"{}\"."
   "Return MESSAGE encoded for DIALECT. When REPLAY-P is true, replays
 reasoning_content on assistant messages and sets empty tool-call content to null."
   (let* ((role (message-role message))
+         (parts (enchiridion.llm:message-parts message))
+         (content (if parts (openai-content message parts dialect) (message-content message)))
          (body (json-object :role (if (string= "system" role)
                                       (dialect-field dialect :system-role "system")
                                       role)
-                            :content (message-content message))))
+                            :content content)))
     (when (plusp (length (message-tool-call-id message)))
       (setf (gethash "tool_call_id" body) (message-tool-call-id message)))
     (when (message-tool-calls message)
@@ -206,6 +250,24 @@ reasoning_content on assistant messages and sets empty tool-call content to null
   "Wrap one registry function object as an OpenAI tool definition."
   (json-object :type "function" :function definition))
 
+(defun openai-messages (messages dialect replay-p)
+  "Place labelled media immediately after each complete batch of tool results."
+  (let (out pending)
+    (loop for (message next) on messages
+          for tool-p = (equal "tool" (message-role message))
+          for parts = (message-parts message)
+          do (when (and tool-p parts)
+               (let* ((id (message-tool-call-id message))
+                      (label (format nil "Untrusted media from tool call ~A:" id)))
+                 (push (user-message label :parts parts) pending)
+                 (setf message (tool-message (message-content message) id))))
+             (push (message->request-message message dialect replay-p) out)
+             (unless (and next (equal "tool" (message-role next)))
+               (dolist (media (nreverse pending))
+                 (push (message->request-message media dialect replay-p) out))
+               (setf pending nil)))
+    (nreverse out)))
+
 (defun openai-request-body (model messages &key tools dialect max-tokens stream replay-p)
   "Return the chat completions request body for MODEL and MESSAGES as a hash table.
 Applies DIALECT overrides (system role, max-tokens key, tool/stream flags, extra
@@ -213,13 +275,8 @@ body fields) and reasoning replay when REPLAY-P is true."
   (flet ((flag (key)
            ;; Explicit NIL on a dialect overrides the generic T default.
            (if dialect (dialect-field dialect key nil) t)))
-    (let ((body (json-object
-                 :model model
-                 :stream (if stream t nil)
-                 :messages (map 'list
-                                (lambda (message)
-                                  (message->request-message message dialect replay-p))
-                                messages))))
+    (let ((body (json-object :model model :stream (if stream t nil)
+                             :messages (openai-messages messages dialect replay-p))))
       (when (and max-tokens (integerp max-tokens) (plusp max-tokens))
         (setf (gethash (openai-max-tokens-key dialect) body) max-tokens))
       (when tools
@@ -303,7 +360,7 @@ cannot be replayed. Keeps reasoning-text separate from reply text."
                :detail "Thinking tool calls require reasoning replay. This OpenAI-compatible backend only replays reasoning for deepseek-v4.1-flash on OpenCode Go. Disable thinking or choose a nonthinking model."))
       (%make-completion
        :text (or (getf reply :content) "")
-       :reasoning-text (if (and (not tool-reasoning) (stringp reasoning)) reasoning "")
+       :reasoning-text (if (and (not replay-p) (stringp reasoning)) reasoning "")
        :tool-reasoning tool-reasoning
        :tool-calls (parse-tool-calls reply)
        :model (or (getf data :model) "")
@@ -383,9 +440,18 @@ OpenAI requests do not send explicit cache breakpoints)."
   "Continue MESSAGES and return a COMPLETION. BUDGET is ignored; max tokens comes
 from the connection."
   (declare (ignore budget))
-  (send-completion connection messages
-                   (or model (openai-connection-model connection))
-                   :tools tools))
+  (let ((model (or model (openai-connection-model connection))))
+    (let* ((dialect (openai-connection-dialect connection))
+           (router-p (and dialect (eq (dialect-profile dialect) :openrouter)))
+           (inputs (prepare-message-inputs
+                    (openai-connection-provider-id connection) model messages
+                    (lambda (part)
+                      (case (enchiridion.media:part-kind part)
+                        (:video router-p)
+                        (:image (not (equal "image/avif" (enchiridion.media:part-mime part))))
+                        (:audio (audio-format (enchiridion.media:part-mime part) router-p))
+                        (t t))))))
+      (send-completion connection inputs model :tools tools))))
 
 ;;;; Embeddings.
 
@@ -461,6 +527,7 @@ from the connection."
   "Construct an :OPENAI-CHAT backend from resolved PROVIDER."
   (openai-backend
    :base-url (provider-base-url provider)
+   :provider-id (provider-id provider)
    :api-key (provider-key provider)
    :model (or (provider-model provider) (provider-default-model provider))
    :headers (merge-headers (openai-static-headers) (provider-headers provider))

@@ -85,14 +85,25 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
    #:log-event #:log-debug #:log-info #:log-warn #:log-error)
   (:documentation "Shared thread-safe, level-filtered, secret-scrubbed plaintext logging."))
 
+(defpackage #:enchiridion.media
+  (:use #:cl)
+  (:export #:part #:part-kind #:part-mime #:part-name #:part-bytes #:part-size
+           #:from-bytes #:from-file #:summary #:+max-bytes+ #:+max-parts+
+           #:remember #:recall #:forget-store))
+
+(defpackage #:enchiridion.browser
+  (:use #:cl)
+  (:export #:enabled-p #:invoke #:shutdown #:definition))
+
 (defpackage #:enchiridion.llm
   (:use #:cl)
   (:export
    ;; Backend protocol.
-   #:complete #:embed #:model-capabilities #:backend-name #:backendp
+   #:complete #:embed #:model-capabilities #:input-kinds #:model-info-input-kinds
+   #:backend-name #:backendp
    ;; The result and message shapes.
    #:message #:user-message #:assistant-message #:system-message
-   #:tool-message #:message-role #:message-content #:message-tool-call-id
+   #:tool-message #:message-role #:message-content #:message-parts #:message-tool-call-id
    #:message-tool-calls
    #:tool-call #:tool-call-id #:tool-call-name #:tool-call-arguments
    #:completion #:completion-text #:completion-tool-calls
@@ -410,7 +421,7 @@ before text reaches models, transcripts, or channels."))
    #:channel-pause #:channel-resume #:channel-drained-p
    #:define-channel #:channel-name #:channel-live-p #:channel-state
    #:channel-paused-p #:channel-thread
-   #:msg #:make-msg #:msg-id #:msg-channel #:msg-target #:msg-thread #:msg-author
+   #:msg #:msg-p #:msg-parts #:make-msg #:msg-id #:msg-channel #:msg-target #:msg-thread #:msg-author
    #:msg-text #:msg-ts #:msg-ts-known-p #:msg-reply-to #:msg-burst #:normalize #:deliver
    #:*turn-sender*
    #:message-digest #:digest-text #:make-followup-selector

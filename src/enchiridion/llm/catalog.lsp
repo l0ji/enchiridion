@@ -236,6 +236,27 @@ the provider index."
 
 ;;;; The trim.
 
+(declaim (ftype (function (t) list) catalog-input-kinds))
+
+(defun catalog-input-kinds (entry)
+  "Return recognized input modalities from models.dev ENTRY, or NIL when unknown."
+  (let* ((modalities (catalog-field entry "modalities"))
+         (input (or (catalog-field modalities "input")
+                     (catalog-field entry "input_kinds")
+                     (catalog-field entry "input-kinds")))
+         (values (typecase input
+                   (list input)
+                   (vector (coerce input 'list)))))
+    (loop for value in values
+          for kind = (and (or (stringp value) (keywordp value))
+                          (cond ((string-equal value "text") :text)
+                                ((string-equal value "image") :image)
+                                ((string-equal value "audio") :audio)
+                                ((string-equal value "video") :video)
+                                ((member value '("document" "pdf") :test #'string-equal)
+                                 :document)))
+          when kind collect kind)))
+
 (declaim (ftype (function (t t) hash-table) trim-model))
 
 (defun trim-model (id entry)
@@ -252,6 +273,7 @@ the provider index."
                  "cost_output" (catalog-number cost "output")
                  "cost_cache_read" (catalog-number cost "cache_read")
                  "cost_cache_write" (catalog-number cost "cache_write")
+                 "input_kinds" (map 'vector #'string-downcase (catalog-input-kinds entry))
                  "release_date" (model-release-date entry))))
 
 (declaim (ftype (function (t) t) trim-catalog))
@@ -312,6 +334,7 @@ NIL is handled before SYMBOLP so NIL never interns as :NIL."
                  #\-))
            (string-downcase (string id)))))
 
+
 (declaim (ftype (function (t t &optional t) t) model-info-from-data))
 
 (defun model-info-from-data (id entry &optional (source :catalog))
@@ -327,6 +350,7 @@ NIL is handled before SYMBOLP so NIL never interns as :NIL."
    :cost-output (catalog-number entry "cost_output")
    :cost-cache-read (catalog-number entry "cost_cache_read")
    :cost-cache-write (catalog-number entry "cost_cache_write")
+   :input-kinds (catalog-input-kinds entry)
    :source source))
 
 (declaim (ftype (function (t &optional t) list) model-info-array))

@@ -46,6 +46,7 @@
   (cost-output nil :type (or null number))
   (cost-cache-read nil :type (or null number))
   (cost-cache-write nil :type (or null number))
+  (input-kinds nil :type list)
   (source :provider))
 
 ;;; The adapter registry.

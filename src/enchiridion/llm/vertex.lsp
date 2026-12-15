@@ -35,6 +35,7 @@
   (:project "" :type string)
   (:location "" :type string)
   (:model "" :type string)
+  (:provider-id :vertex :type t)
   (:base-url nil :type (or null string))
   (:max-tokens 4096 :type (integer 1 *))
   (:cache-p t :type boolean)
@@ -54,7 +55,7 @@
              :detail detail)))
 
 ;; Omit ftype to avoid verbose keyword declarations in SBCL.
-(defun vertex-anthropic-backend (&key project location model (base-url nil)
+(defun vertex-anthropic-backend (&key project location model (provider-id :vertex) (base-url nil)
                                       (max-tokens +vertex-default-max-tokens+)
                                       (cache-p t) cache-ttl (headers '())
                                       (timeout 60) (retries 2)
@@ -74,6 +75,7 @@ regional host, and ACCESS-TOKEN-FUNCTION is called per request."
    :model (vertex-required
            model :model
            "Vertex AI needs a model: it is a path segment, so there is no request the endpoint would accept without it.")
+   :provider-id provider-id
    :base-url (gcp-nonempty base-url)
    :max-tokens max-tokens
    :cache-p (not (null cache-p))
@@ -104,6 +106,7 @@ env/secrets). Ignores provider dialect profiles since Vertex's wire shape is fix
   (vertex-anthropic-backend
    :project (vertex-project-from-provider provider)
    :location (vertex-location-from-provider provider)
+   :provider-id (provider-id provider)
    :model (or (gcp-nonempty (provider-model provider))
               (gcp-nonempty (provider-default-model provider)))
    :base-url (gcp-nonempty (provider-base-url provider))
@@ -197,6 +200,9 @@ and parse with ANTHROPIC-PARSE-COMPLETION."
   "Continue MESSAGES and return a COMPLETION. BUDGET is ignored; MODEL
 overrides CONNECTION's model in the URL path."
   (declare (ignore budget))
+  (setf messages (prepare-message-inputs (vertex-connection-provider-id connection)
+                                         (or (gcp-nonempty model) (vertex-connection-model connection))
+                                         messages #'anthropic-input-p))
   (send-vertex-completion connection messages
                           (or (gcp-nonempty model)
                               (vertex-connection-model connection))

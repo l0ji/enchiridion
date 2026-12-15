@@ -71,6 +71,22 @@
         (ok (zerop (count-rows store "SELECT COUNT(*) AS n FROM retrievals")))))))
 
 
+(deftest media-replay-follows-episode-and-route ()
+  (with-store (store directory)
+    (let* ((enchiridion.media::*history* nil)
+           (backend (make-recording-backend))
+           (agent (make-test-agent backend))
+           (session (enchiridion.kernel:make-session :agent agent))
+           (part (enchiridion.media:from-bytes #(37 80 68 70 45) "application/pdf")))
+      (flet ((turn (route &optional parts)
+               (enchiridion.kernel:run-turn agent "review this" :parts parts
+                                            :session session :store store :route route)
+               (loop for message in (recording-backend-transcript backend)
+                     append (enchiridion.llm:message-parts message))))
+        (ok (equal (list part) (turn '(:fluxer "alice") (list part))))
+        (ok (equal (list part) (turn '(:fluxer "alice"))))
+        (ng (turn '(:fluxer "bob")))))))
+
 (deftest a-later-turn-receives-a-pack-in-the-user-message-only ()
   (with-store (store directory)
     (let* ((backend (make-recording-backend))

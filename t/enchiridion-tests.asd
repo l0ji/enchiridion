@@ -73,6 +73,15 @@
      (:file "secrets-test")
      (:file "http-test")
      (:file "fluxer-test")
+     (:file "media-test")
+     (:file "media-history-test")
+     (:file "modalities-test")
+     (:file "wire-media-test")
+     (:file "cli-media-test")
+     (:file "http-media-test")
+     (:file "fluxer-media-test")
+     (:file "kernel-media-test")
+     (:file "browser-test")
      (:file "sleep-test"))))
 
   ;; Every suite rove collected is run, and the count is checked first. The

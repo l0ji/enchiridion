@@ -1,0 +1,28 @@
+(defpackage #:enchiridion-media-history-test
+  (:use #:cl)
+  (:import-from #:rove #:deftest #:ok #:ng))
+
+(in-package #:enchiridion-media-history-test)
+
+(deftest media-history-is-local-to-store-and-route ()
+  (let ((enchiridion.media::*history* nil)
+        (parts (list (enchiridion.media:from-bytes #(37 80 68 70 45) "application/pdf"))))
+    (enchiridion.media:remember :a (list :fluxer "alice") 3 parts)
+    (ok (equal parts (enchiridion.media:recall :a (list :fluxer "alice") 3)))
+    (ng (enchiridion.media:recall :b '(:fluxer "alice") 3))
+    (ng (enchiridion.media:recall :a '(:fluxer "bob") 3))
+    (ng (enchiridion.media:recall :a '(:fluxer "alice") 4))
+    (enchiridion.media:forget-store :a)
+    (ng (enchiridion.media:recall :a '(:fluxer "alice") 3))))
+
+(deftest media-history-evicts-oldest-first ()
+  (let ((enchiridion.media::*history* nil)
+        (enchiridion.media::*history-bytes* 5)
+        (parts (list (enchiridion.media:from-bytes #(37 80 68 70 45) "application/pdf"))))
+    (enchiridion.media:remember :store :cli 1 parts)
+    (enchiridion.media:remember :store :cli 2 parts)
+    (ng (enchiridion.media:recall :store :cli 1))
+    (ok (equal parts (enchiridion.media:recall :store :cli 2)))
+    (let ((enchiridion.media::*history-seconds* 0))
+      (enchiridion.media:remember :store :cli 3 parts)
+      (ng (enchiridion.media:recall :store :cli 3)))))

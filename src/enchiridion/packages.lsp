@@ -19,7 +19,7 @@
    ;; Configuration.
    #:*config* #:*config-source* #:default-config #:read-config #:config
    #:config-set #:channel-config #:channel-value #:channel-enabled-p #:model-for
-   #:agent-directory #:run-directory #:load-config #:config-digest
+   #:agent-directory #:run-directory #:load-config #:config-digest #:config-warnings
    #:control-path #:status-path #:project-root
    #:sectioned-config-p #:config-section #:config-value #:config-section-value
    #:config-with-llm-value
@@ -105,7 +105,7 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
    #:message #:user-message #:assistant-message #:system-message
    #:tool-message #:message-role #:message-content #:message-parts #:message-tool-call-id
    #:message-tool-calls
-   #:tool-call #:tool-call-id #:tool-call-name #:tool-call-arguments
+   #:tool-call #:make-tool-call #:tool-call-id #:tool-call-name #:tool-call-arguments
    #:completion #:completion-text #:completion-tool-calls
    #:completion-model #:completion-stop-reason #:completion-reasoning-text
    #:completion-input-tokens #:completion-output-tokens
@@ -136,6 +136,7 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
    #:http-request-headers #:http-request-timeout
    #:http-post #:http-get #:post-with-retries #:merge-headers
    #:*http-deadline-limit-seconds*
+   #:*completion-max-tokens* #:*completion-reasoning-effort*
    #:ensure-trailing-slash #:new-session-id #:provider-error-message
    ;; The runtime catalog and the provider table that consumes it.
    #:read-catalog-file #:refresh-catalog #:catalog-providers
@@ -236,6 +237,7 @@ before text reaches models, transcripts, or channels."))
    #:assertion-valid-to #:assertion-tx-from #:assertion-tx-to
    #:assertion-authority #:assertion-provenance #:assertion-cue-type
    #:assertion-schema-id #:assertion-run-id
+   #:assertion-belief-status #:assertion-retracted-p
    #:link #:make-link #:link-src-kind #:link-src #:link-dst-kind #:link-dst
    #:link-type #:link-weight #:link-obs #:link-updated-ts
    #:activation #:make-activation #:activation-kind #:activation-id
@@ -268,8 +270,9 @@ before text reaches models, transcripts, or channels."))
    #:candidates-for #:assertion-candidates-for #:graph-for
    #:episode-from-row
    #:episode-candidate #:item-terms
-   #:*assertion-deriver* #:*derivation-tokens* #:*derivation-cost*
-   #:make-model-assertion-deriver #:parse-assertion-json
+   #:*assertion-deriver* #:*batch-assertion-deriver* #:*batch-assertion-deriver-for*
+   #:*derivation-tokens* #:*derivation-cost*
+   #:make-model-assertion-deriver #:make-model-batch-assertion-deriver #:parse-assertion-json
    #:assertions-from-model-text
    ;; Extension layer.
    #:index-cue #:cue-index-for #:cue-index-many #:cue-index-size
@@ -288,7 +291,9 @@ before text reaches models, transcripts, or channels."))
    #:*precision-min* #:*precision-window* #:*precision-min-checked* #:*quarantine-max*
    #:*quarantine-window* #:*quarantine-min-candidates* #:*t2-interval-seconds*
    #:*t2-frozen-interval-seconds* #:*t2-enabled-p* #:*t2-episode-threshold*
-   #:*t2-max-tokens-per-pass* #:*t2-deriver-max-tokens* #:*t2-deriver-model* #:*t2-deriver-concurrency*
+   #:*t2-max-tokens-per-pass* #:*t2-deriver-max-tokens* #:*t2-deriver-reasoning-max-tokens*
+   #:*t2-deriver-reasoning-effort* #:*t2-deriver-batch-size* #:*t2-deriver-batch-chars*
+   #:*t2-deriver-model* #:*t2-deriver-concurrency*
    #:last-t2-ts #:mark-t2-pass #:new-episode-count #:t2-due-p #:t2-pass-spend
    #:t2-refusal #:run-t2-pass
    #:*memory-gate-alpha* #:*memory-tail-margin* #:*t2-max-tokens-per-episode* #:promotion-episodes
@@ -298,7 +303,8 @@ before text reaches models, transcripts, or channels."))
    #:*push-max-fraction* #:*memory-pack-chars* #:*memory-graph-limit*
    #:*memory-gate-margin* #:*memory-gate-min-n* #:*memory-writes-per-episode*
    #:apply-memory-settings #:*compaction-rebase-every* #:*compaction-rebase-turns*
-   #:*memory-canaries* #:*canary-min-families* #:*tail-rarity-fraction*
+   #:*memory-canaries* #:*canary-min-families* #:*canary-loss-budget*
+   #:mine-failure-canaries #:*tail-rarity-fraction*
    #:*tail-min-n* #:*utility-max-tasks*
    ;; Integration entry points.
    #:retrieve-for-turn #:retrieve-rows-for-turn #:record-retrieval
@@ -320,6 +326,17 @@ before text reaches models, transcripts, or channels."))
    #:*memory-embedder* #:*memory-embed-model* #:make-backend-embedder
    #:embed-pending #:hybrid-candidates #:dense-ranking
    #:encode-vector #:decode-vector
+   ;; Self-Improvement Memory (SIM).
+   #:ensure-sim-problem #:record-sim-attempt #:resolve-sim-attempt
+   #:sim-problems #:sim-attempts #:format-sim-context
+   ;; Applicability gating and progressive summary recall.
+   #:*memory-min-pack-score* #:*memory-scope-filter-p*
+   #:recall-summary-children
+   ;; Compiled procedures (SkillCompiler).
+   #:record-procedure #:compile-procedure #:matching-procedures
+   #:record-procedure-outcome
+   ;; Hash-chained transfer auditing.
+   #:record-transfer-audit #:verify-capture-chain
    ;; The bounded recent-conversation window a prompt carries.
    #:conversation-window #:*recent-turn-count* #:*recent-window-chars*)
   (:documentation "Memory blocks, seed templates, tiers, bootstrap state, and episodic log/retrieval."))
@@ -336,7 +353,8 @@ before text reaches models, transcripts, or channels."))
    #:turn-row-model #:turn-row-channel #:turn-row-ts
    #:search-sessions #:search-memories #:save-memory #:list-memories
    #:session-block #:set-session-block #:ledger-block #:set-ledger-block
-   #:record-usage #:usage-rows #:usage-since #:drop-store
+   #:constraints-block #:set-constraints-block
+   #:record-usage #:usage-rows #:usage-since #:recent-usage-rows #:drop-store
    ;; Usage ledger aggregation.
    #:usage-summary #:usage-total-since #:usage-session-total #:recent-turns
    ;; The task queue. The CLI writes it and the sleep agent drains it.
@@ -358,6 +376,8 @@ before text reaches models, transcripts, or channels."))
    ;; Registry.
    #:tool #:make-tool #:tool-name #:tool-description #:tool-schema
    #:tool-handler #:tool-self-test #:tool-generation #:tool-broker-side-p
+   #:tool-visibility #:tool-tags #:*active-lazy-tools* #:visible-tools
+   #:activate-tool #:discover-tools #:normalize-tool-name
    #:registry #:register-tool #:define-tool #:find-tool #:tool-names #:list-tools
    #:unregister-tool #:clear-registry #:registry-schema
    #:registry-tool-definitions #:dispatch
@@ -384,18 +404,21 @@ before text reaches models, transcripts, or channels."))
   (:use #:cl)
   (:export
    #:register-builtin-tools #:file-index #:file-index-forms #:shell-run
-   #:search-run #:block-ops #:memory-run #:meta-run #:presence-run
+   #:search-run #:block-ops #:memory-run #:meta-run #:discover-tools-run #:presence-run
    #:register-presence-tools #:+status-moods+ #:status-mood
    #:proactive-run #:register-proactive-tools
    #:reply-run #:register-reply-tools
-   #:web-fetch #:cap-result #:spill-path)
+   #:web-fetch #:public-ip-p #:html-to-text #:cap-result #:spill-path)
   (:documentation "Built-in tools with result capping and oversized-output spilling."))
 
 (defpackage #:enchiridion.plugin
   (:use #:cl)
   (:export
    #:define-plugin #:plugin #:plugin-name #:plugin-tool #:plugin-handler
-   #:plugin-self-test #:plugin-generation #:load-generation #:reload
+   #:plugin-self-test #:plugin-generation #:plugin-hooks #:plugin-visibility
+   #:plugin-tags #:plugin-version #:plugin-depends-on #:plugin-evolvable-p
+   #:load-generation #:reload
+   #:invoke-tool #:*invoke-tool-depth* #:*subagent-runner* #:define-subagent-plugin
    #:current-generation #:generation-history #:package-name-for-generation
    #:verify-directory #:verify-result #:verify-ok-p #:verify-report
    #:discard-generation
@@ -503,6 +526,17 @@ before text reaches models, transcripts, or channels."))
    #:status-quiesce)
   (:documentation "Supervisor process owning channels, heartbeats, and run/ control/status files."))
 
+(defpackage #:enchiridion.hooks
+  (:use #:cl)
+  (:export
+   #:+hook-stages+
+   #:hook #:make-hook #:hook-name #:hook-stage #:hook-priority
+   #:hook-enabled-p #:hook-generation #:hook-description #:hook-fn
+   #:*episode-state* #:episode-state-get #:episode-state-set
+   #:register-hook #:unregister-hook #:clear-hooks #:discard-hook-generation
+   #:list-hooks #:find-hook #:enable-hook #:disable-hook #:run-hooks)
+  (:documentation "Scoped runtime lifecycle hooks and per-turn episode state."))
+
 (defpackage #:enchiridion.kernel
   (:use #:cl)
   (:export
@@ -512,10 +546,11 @@ before text reaches models, transcripts, or channels."))
    #:agent-backend #:agent-blocks #:agent-budget #:agent-directory
    #:compile-prompt #:prompt #:prompt-text #:prompt-tokens #:snapshot-p
    #:record-spend #:spend #:spend-since #:spend-count #:spend-summary #:reset-spend
-   #:budget-exhausted-p #:spend-row
+   #:budget-exhausted-p #:spend-row #:spend-row-lineage #:classify-usage-verdicts
    #:session #:make-session #:session-id #:session-turns #:end-session
    #:heartbeat #:task-queue #:enqueue-task #:dequeue-task #:task-queue-length
-   #:sleep-agent #:run-sleep-pass
+   #:sleep-agent #:run-sleep-pass #:extract-pinned-constraints
+   #:detect-tool-friction #:detect-repeated-tool-chains
    ;; Proactive messaging during sleep passes.
    #:*proactive-sender* #:quiet-hours-p #:proactive-refusal
    #:proactive-checkin-due-p #:make-proactive-sender
@@ -524,6 +559,8 @@ before text reaches models, transcripts, or channels."))
    #:adaptation-bearing #:adaptation-begin #:adaptation-finish
    #:adaptation-apply-proposal #:adaptation-maintenance-prompt
    #:adaptation-rows #:revert-adaptation #:*adaptation-operator-channels*
+   #:apply-adaptation-settings
+   #:*adaptation-critic* #:make-model-adaptation-critic
    ;; Persistence failure reporting for health checks.
    #:*persistence-failure-reporter* #:persistence-failures
    #:last-persistence-failure)

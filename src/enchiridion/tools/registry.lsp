@@ -9,7 +9,12 @@
   (handler nil :type t)
   (self-test nil :type t)
   (generation 0 :type (integer 0 *))
-  (broker-side-p nil :type boolean))
+  (broker-side-p nil :type boolean)
+  (visibility :pinned :type keyword)
+  (tags '() :type list))
+
+(defvar *active-lazy-tools* nil
+  "Optional hash-table of lowercase lazy tool names activated for the current session/turn.")
 
 (defparameter *registry* (make-hash-table :test #'equal)
   "Map of lowercase tool name strings to TOOL structs.")
@@ -34,15 +39,21 @@
   (setf (gethash (normalize-tool-name (tool-name tool)) *registry*) tool)
   tool)
 
-(defmacro define-tool (name &key schema description handler self-test)
+(defmacro define-tool (name &key schema description handler self-test
+                                   (visibility :pinned) tags)
   "Register a tool with its schema stored as a quoted Lisp form for introspection
 and on-demand JSON conversion."
-  `(register-tool
-    (make-tool :name ,(normalize-tool-name name)
-               :description ,description
-               :schema ',schema
-               :handler ,handler
-               :self-test ,self-test)))
+  (let ((normalized-tags (if (and (consp tags) (eq (first tags) 'quote))
+                             (second tags)
+                             tags)))
+    `(register-tool
+      (make-tool :name ,(normalize-tool-name name)
+                 :description ,description
+                 :schema ',schema
+                 :handler ,handler
+                 :self-test ,self-test
+                 :visibility ,visibility
+                 :tags ',normalized-tags))))
 
 (declaim (ftype (function (t) (or null tool)) find-tool))
 
@@ -76,12 +87,64 @@ and on-demand JSON conversion."
   (clrhash *registry*)
   nil)
 
+(defun tool-visible-p (tool)
+  "Return T when TOOL is :PINNED or activated in *ACTIVE-LAZY-TOOLS*."
+  (or (not (eq (tool-visibility tool) :lazy))
+      (and (hash-table-p *active-lazy-tools*)
+           (not (null (gethash (tool-name tool) *active-lazy-tools*))))))
+
+(declaim (ftype (function () list) visible-tools))
+
+(defun visible-tools ()
+  "Return registered tools that are currently visible to the model, sorted by name."
+  (remove-if-not #'tool-visible-p (list-tools)))
+
 (declaim (ftype (function () (integer 0 *)) registry-schema-tokens))
 
 (defun registry-schema-tokens ()
-  "Return the token estimate for every registered tool schema."
-  (loop for tool in (list-tools)
+  "Return the token estimate for every visible tool schema."
+  (loop for tool in (visible-tools)
         sum (schema-tokens (tool-schema tool))))
+
+(defun activate-tool (name)
+  "Activate deferred tool NAME in *ACTIVE-LAZY-TOOLS* and return its TOOL struct, or NIL.
+Signals TOOL-ERROR without mutating *ACTIVE-LAZY-TOOLS* if activating NAME would exceed *SCHEMA-BUDGET*."
+  (let* ((key (normalize-tool-name name))
+         (tool (find-tool key)))
+    (when tool
+      (when (eq (tool-visibility tool) :lazy)
+        (unless (hash-table-p *active-lazy-tools*)
+          (return-from activate-tool nil))
+        (unless (gethash (tool-name tool) *active-lazy-tools*)
+          (let ((projected (+ (registry-schema-tokens)
+                              (schema-tokens (tool-schema tool)))))
+            (when (> projected *schema-budget*)
+              (error 'enchiridion.errors:tool-error
+                     :tool (tool-name tool)
+                     :detail (format nil "Activating ~A would exceed schema budget (~D/~D tokens)."
+                                     (tool-name tool) projected *schema-budget*))))
+          (setf (gethash (tool-name tool) *active-lazy-tools*) t)))
+      tool)))
+
+(defun discover-tools (&key query tag activate)
+  "Search registered tools by QUERY/TAG, or activate a deferred tool by name."
+  (if (and (stringp activate) (plusp (length activate)))
+      (activate-tool activate)
+      (let ((q (and (stringp query) (plusp (length query)) (string-downcase query)))
+            (tag-str (and tag (string-downcase (string tag)))))
+        (remove-if-not
+         (lambda (tool)
+           (let* ((name (string-downcase (tool-name tool)))
+                  (desc (string-downcase (or (tool-description tool) "")))
+                  (tags (mapcar (lambda (tg) (string-downcase (string tg)))
+                                (tool-tags tool))))
+             (and (or (null q)
+                      (search q name)
+                      (search q desc)
+                      (some (lambda (tg) (search q tg)) tags))
+                  (or (null tag-str)
+                      (member tag-str tags :test #'string=)))))
+         (list-tools)))))
 
 (declaim (ftype (function () list) schema-budget-report))
 
@@ -111,7 +174,7 @@ Signals BUDGET-EXCEEDED if total schema tokens exceed *SCHEMA-BUDGET*."
              :spent used
              :cap *schema-budget*
              :window :schema))
-    (loop for tool in (list-tools) collect (tool-definition tool))))
+    (loop for tool in (visible-tools) collect (tool-definition tool))))
 
 (declaim (ftype (function () string) registry-schema))
 

@@ -177,11 +177,11 @@ an actual tool result.")
   "The model's exact text for an intentional silent turn.")
 
 (defparameter +no-reply-note+
-  (format nil "You need not answer every chat message. Before using tools, you
-can stay silent by returning only ~A. Use it when a message needs no answer, or
-when a serious disclosure or uncertainty leaves you with nothing useful to add.
-A brief, genuine acknowledgment is fine. Don't use silence for a direct request,
-to hide work or a failure, or when someone may be in immediate danger."
+  (format nil "You need not answer every chat message. Immediately or after checking
+with tools, you can stay silent by returning only ~A. Use it when a message
+needs no answer, or when a serious disclosure or uncertainty leaves you with
+nothing useful to add. A brief, genuine acknowledgment is fine. Don't use
+silence to hide work or a failure, or when someone may be in immediate danger."
           +no-reply-text+))
 
 (defparameter +steer-note+
@@ -290,6 +290,7 @@ refusal and do not retry.")
   (cache-read-reported-p nil :type boolean)
   (cache-write-reported-p nil :type boolean)
   (channel :cli :type keyword)
+  (lineage "" :type string)
   (time 0 :type integer))
 
 (defparameter +spend-keep+ 1000
@@ -308,7 +309,30 @@ Returns the trimmed list and number of dropped entries."
           (setf (cdr (nthcdr (1- keep) list)) nil)
           (values list (- length keep))))))
 
-(defun record-spend (agent completion &key (channel :cli))
+(declaim (ftype (function (t t list) string) prompt-lineage-digest))
+
+(defun prompt-lineage-digest (model system-text tools)
+  "Return an 8-hex-char SHA-256 prefix identifying (MODEL, SYSTEM-TEXT, TOOLS)."
+  (let ((payload (with-output-to-string (stream)
+                   (write-string (if (stringp model)
+                                     model
+                                     (if model (princ-to-string model) ""))
+                                 stream)
+                   (write-char #\Null stream)
+                   (write-string (or system-text "") stream)
+                   (dolist (tool tools)
+                     (write-char #\Null stream)
+                     (write-string (or (gethash "name" tool) "") stream)
+                     (write-char #\Null stream)
+                     (write-string (or (gethash "description" tool) "") stream)
+                     (write-char #\Null stream)
+                     (write-string (enchiridion.llm:stringify (gethash "parameters" tool))
+                                   stream)))))
+    (subseq (ironclad:byte-array-to-hex-string
+             (ironclad:digest-sequence :sha256 (enchiridion.compat:encode-utf8 payload)))
+            0 8)))
+
+(defun record-spend (agent completion &key (channel :cli) (lineage ""))
   "Record a spend row for COMPLETION and return it.
 In-memory rows are bounded by +SPEND-KEEP+, while SPEND-COUNT stays monotonic."
   (let ((row (%make-spend-row
@@ -320,12 +344,105 @@ In-memory rows are bounded by +SPEND-KEEP+, while SPEND-COUNT stays monotonic."
               :cache-read-reported-p (enchiridion.llm:completion-cache-read-reported-p completion)
               :cache-write-reported-p (enchiridion.llm:completion-cache-write-reported-p completion)
               :channel channel
+              :lineage (or lineage "")
               :time (get-universal-time))))
     (push row (agent-spend agent))
     (multiple-value-bind (kept dropped) (keep-newest (agent-spend agent) +spend-keep+)
       (setf (agent-spend agent) kept)
       (incf (agent-spend-dropped agent) dropped))
     row))
+
+(defun usage-row-fields (entry)
+  "Extract normalized usage fields from a SPEND-ROW struct or store plist."
+  (if (spend-row-p entry)
+      (values (spend-row-model entry)
+              (spend-row-channel entry)
+              (spend-row-input entry)
+              (spend-row-output entry)
+              (spend-row-cache-read entry)
+              (spend-row-cache-write entry)
+              (spend-row-cache-read-reported-p entry)
+              (spend-row-cache-write-reported-p entry)
+              (spend-row-time entry)
+              (spend-row-lineage entry))
+      (flet ((flag (key)
+               (let ((val (getf entry key)))
+                 (and val (not (eql val 0))))))
+        (values (or (getf entry :model) "")
+                (or (getf entry :channel) "")
+                (or (getf entry :input) 0)
+                (or (getf entry :output) 0)
+                (or (getf entry :cache-read) 0)
+                (or (getf entry :cache-write) 0)
+                (flag :cache-read-reported)
+                (flag :cache-write-reported)
+                (or (getf entry :ts) 0)
+                (or (getf entry :lineage) "")))))
+
+(declaim (ftype (function (list &key (:ttl-seconds integer)) list)
+                classify-usage-verdicts))
+
+(defun classify-usage-verdicts (rows &key (ttl-seconds 300))
+  "Classify chronological usage ROWS into per-call prompt-cache verdicts.
+Accepts SPEND-ROW structs or store USAGE-ROWS plists."
+  (let ((lineage-last (make-hash-table :test #'equal))
+        (counts (make-hash-table :test #'eq))
+        (annotated '())
+        (total-input 0)
+        (total-output 0)
+        (total-read 0)
+        (total-write 0)
+        (total-denom 0)
+        (calls 0))
+    (dolist (entry rows)
+      (multiple-value-bind (model channel input output cache-read cache-write
+                            read-reported write-reported ts lineage)
+          (usage-row-fields entry)
+        (incf calls)
+        (incf total-input input)
+        (incf total-output output)
+        (incf total-read cache-read)
+        (incf total-write cache-write)
+        (incf total-denom (max input (+ cache-read cache-write)))
+        (let* ((lineage-key (if (and (stringp lineage) (plusp (length lineage)))
+                                lineage
+                                (cons model (string-downcase (string channel)))))
+               (reported-p (or read-reported write-reported
+                               (plusp cache-read) (plusp cache-write)))
+               (prior-at (gethash lineage-key lineage-last))
+               (verdict
+                 (cond
+                   ((not reported-p) :unreported)
+                   ((and (plusp cache-read) (plusp cache-write)) :hit+extend)
+                   ((plusp cache-read) :hit)
+                   ((plusp cache-write)
+                    (cond
+                      ((null prior-at) :first-write)
+                      ((> (- ts prior-at) ttl-seconds) :rewrite-expired)
+                      (t :rewrite-unexplained)))
+                   (t :empty))))
+          (when (or (plusp cache-read) (plusp cache-write))
+            (setf (gethash lineage-key lineage-last) ts))
+          (incf (gethash verdict counts 0))
+          (push (list :model model :channel channel :ts ts :verdict verdict
+                      :input input :output output
+                      :cache-read cache-read :cache-write cache-write)
+                annotated))))
+    (let ((verdict-alist
+            (loop for v in '(:hit :hit+extend :first-write :rewrite-expired
+                             :rewrite-unexplained :empty :unreported)
+                  for n = (gethash v counts 0)
+                  when (plusp n) collect (cons v n))))
+      (list :calls calls
+            :input total-input
+            :output total-output
+            :cache-read total-read
+            :cache-write total-write
+            :hit-ratio (if (plusp total-denom)
+                           (/ (float total-read) (float total-denom))
+                           0.0)
+            :verdicts verdict-alist
+            :rows (nreverse annotated)))))
 
 (declaim (ftype (function (agent) (integer 0 *)) spend-count))
 
@@ -407,7 +524,8 @@ In-memory rows are bounded by +SPEND-KEEP+, while SPEND-COUNT stays monotonic."
   (id "" :type string)
   (agent nil :type t)
   (turns '() :type list)
-  (closed-p nil :type boolean))
+  (closed-p nil :type boolean)
+  (active-tools (make-hash-table :test #'equal) :type hash-table))
 
 (declaim (ftype (function (session) session) end-session))
 
@@ -515,6 +633,15 @@ Returns NIL when neither is provided or both are set ambiguously."
         (format nil "~A~%[Turn media limit: ~D attachment~:P omitted]" text missing)
         text)))
 
+(defvar *allowed-tool-names* :unrestricted
+  "Either :UNRESTRICTED or a list of lowercase tool names permitted in the current turn.")
+
+(defvar *subagent-depth* 0
+  "Current nesting depth of DEFAULT-SUBAGENT-RUNNER invocations.")
+
+(defparameter +max-subagent-depth+ 3
+  "Maximum allowed nesting depth for DEFAULT-SUBAGENT-RUNNER.")
+
 (defun execute-tool (agent call)
   "Execute tool CALL for AGENT; return (VALUES text outcome failed-p parts).
 Tool errors are captured as scrubbed error text (including error-detail) so
@@ -527,6 +654,12 @@ the turn continues and the model can recover."
                (arguments (enchiridion.llm:parse-json
                            (enchiridion.llm:tool-call-arguments call)))
                (result (cond
+                         ((and (not (eq *allowed-tool-names* :unrestricted))
+                               (not (member (enchiridion.tools:normalize-tool-name name)
+                                            *allowed-tool-names* :test #'string=)))
+                          (error 'enchiridion.errors:tool-error
+                                 :tool name
+                                 :detail (format nil "Tool ~A is not permitted in this subagent." name)))
                          ((string= name "message-operator")
                           (let ((body (getf arguments :text)))
                             (cond
@@ -575,6 +708,8 @@ the turn continues and the model can recover."
                                (enchiridion.memory:bootstrap-refuse-writes-p directory))
                           (error 'enchiridion.errors:tool-error :tool name
                                  :detail "The built-in shell is unavailable until bootstrap handover."))
+                         ((string= name "discover-tools")
+                          (enchiridion.tools:dispatch name arguments))
                          ((agent-broker agent)
                           (enchiridion.tools.broker:broker-call
                            (agent-broker agent)
@@ -696,7 +831,7 @@ The default writes one line to *ERROR-OUTPUT* and never signals.")
                  (string-downcase (string (spend-row-channel row)))
                  (condition-summary condition)))))))
 
-(defun persist-turn (store session role body &key model (channel :cli) final-p ts)
+(defun persist-turn (store session role body &key model name (channel :cli) final-p ts)
   "Persist a non-empty turn BODY to STORE; report errors without failing the turn.
 FINAL-P is T for the final assistant reply and 0 for intermediate tool rounds.
 TS, when positive, is the sender's universal time rather than the write time."
@@ -712,6 +847,7 @@ TS, when positive, is the sender's universal time rather than the write time."
                     :role role
                     :body body
                     :model (or model "")
+                    :name (or name "")
                     :channel channel
                     :final-p final-p
                     :ts (if (and (integerp ts) (plusp ts))
@@ -886,9 +1022,35 @@ an assistant row is replayed exactly as it was said."
              body)
          :parts parts))))
 
+(defun turn-tool-definitions (agent route)
+  "Return the OpenAI tool definition list visible for AGENT and ROUTE."
+  (when (agent-tools-p agent)
+    (let ((defs (enchiridion.tools:registry-tool-definitions)))
+      (unless *proactive-sender*
+        (setf defs (remove "message-operator" defs
+                           :key (lambda (entry) (gethash "name" entry))
+                           :test #'string=)))
+      (unless (functionp enchiridion.channel:*turn-sender*)
+        (setf defs (remove "send-message" defs
+                           :key (lambda (entry) (gethash "name" entry))
+                           :test #'string=)))
+      (when (and route (enchiridion.browser:enabled-p))
+        (setf defs (append defs (list (enchiridion.browser:definition)))))
+      (unless (eq *allowed-tool-names* :unrestricted)
+        (setf defs (remove-if-not
+                    (lambda (entry)
+                      (member (enchiridion.tools:normalize-tool-name
+                               (gethash "name" entry))
+                              *allowed-tool-names* :test #'string=))
+                    defs)))
+      defs)))
+
 (declaim (ftype (function (agent string t t t keyword t t t t t t t t t t t)
                           (values t t boolean t))
                 run-turn-locked))
+
+(defvar *current-turn-agent* nil
+  "Agent executing the current turn, for scoped subagent plugins.")
 
 (defun run-turn-locked (agent text model session store channel cancel-p
                         pre-request allow-silence-p steer reuse-p prior-work
@@ -901,6 +1063,7 @@ no sender time is known. BURST is a list of extra (TEXT . SENT-AT) or TEXT
 messages coalesced with TEXT into this turn."
   (check-type text string)
   (let ((backend (agent-backend agent))
+        (*current-turn-agent* agent)
         (*turn-proposal* nil)
         (*turn-sent-count* 0)
         (*turn-last-sent* nil)
@@ -909,7 +1072,12 @@ messages coalesced with TEXT into this turn."
         (*turn-channel* channel)
         (*turn-route* route)
         (*turn-media-bytes* 0)
-        (*turn-media-count* 0))
+        (*turn-media-count* 0)
+        (enchiridion.hooks:*episode-state* (make-hash-table :test #'equal))
+        (enchiridion.tools:*active-lazy-tools*
+          (if session
+              (session-active-tools session)
+              (make-hash-table :test #'equal))))
     (unless backend
       (error 'enchiridion.errors:configuration-error
              :key :backend
@@ -926,19 +1094,7 @@ messages coalesced with TEXT into this turn."
       (enchiridion.memory:upgrade-stock-bootstrap (agent-directory agent)))
     (refresh-file-blocks agent)
     (let* ((turn-now (get-universal-time))
-           (tools (when (agent-tools-p agent)
-                    (let ((defs (enchiridion.tools:registry-tool-definitions)))
-                      (unless *proactive-sender*
-                        (setf defs (remove "message-operator" defs
-                                           :key (lambda (entry) (gethash "name" entry))
-                                           :test #'string=)))
-                      (unless (functionp enchiridion.channel:*turn-sender*)
-                        (setf defs (remove "send-message" defs
-                                           :key (lambda (entry) (gethash "name" entry))
-                                           :test #'string=)))
-                      (when (and route (enchiridion.browser:enabled-p))
-                        (setf defs (append defs (list (enchiridion.browser:definition)))))
-                      defs)))
+           (tools (turn-tool-definitions agent route))
           (prior (when (work-matches-p prior-work agent session model) prior-work))
           (work (when reuse-p
                   (make-turn-work :agent agent :session session
@@ -975,9 +1131,20 @@ messages coalesced with TEXT into this turn."
           ;; The exact scrubbed block the first backend call receives.
           (block-text (and pack (plusp (length pack))
                            (enchiridion.llm.secrets:scrub pack)))
-          (user-text (if block-text
-                         (format nil "~A~%~%~A" block-text scrubbed)
-                         scrubbed))
+          (default-user-text (if block-text
+                                 (format nil "~A~%~%~A" block-text scrubbed)
+                                 scrubbed))
+          (pre-turn-payload
+           (enchiridion.hooks:run-hooks
+            :pre-turn
+            (list :agent agent :session session :channel channel
+                  :retrieval-query retrieval-query :block-text block-text
+                  :user-text default-user-text)))
+          (block-text (multiple-value-bind (ind val)
+                          (get-properties pre-turn-payload '(:block-text))
+                        (if ind val block-text)))
+          (user-text (let ((candidate (getf pre-turn-payload :user-text)))
+                       (if (stringp candidate) candidate default-user-text)))
            ;; Order: frozen system prompt, bounded history window, current turn.
            (history (when store
                       (enchiridion.memory:conversation-window
@@ -995,6 +1162,7 @@ messages coalesced with TEXT into this turn."
            (system-text (enchiridion.llm.secrets:scrub
                          (turn-prompt-text agent tools channel
                                            allow-silence-p steer (or reuse-p prior))))
+           (lineage (prompt-lineage-digest (or model "") system-text tools))
            (system-message (enchiridion.llm:system-message system-text))
            (messages (append
                      (when work-context (list work-context))
@@ -1020,6 +1188,7 @@ messages coalesced with TEXT into this turn."
                                   (enchiridion.memory:bootstrap-refuse-writes-p
                                    (agent-directory agent))))
            (rounds 0)
+           (pre-stop-continuations 0)
            (wrapped-up nil)
            (last-words nil)
            (completion nil)
@@ -1082,7 +1251,7 @@ messages coalesced with TEXT into this turn."
                      (enchiridion.llm:completion-text completion) ""))
               ((and allow-silence-p
                     (string= +no-reply-text+ (trim-reply-text reply-text)))
-               (setf silent-p (and (zerop rounds) (not wrapped-up) (null calls))
+               (setf silent-p (and (not wrapped-up) (null calls))
                      completion (enchiridion.llm:copy-completion completion)
                      (enchiridion.llm:completion-text completion) ""))))
           (setf tool-message (enchiridion.llm:take-completion-tool-message completion))
@@ -1092,7 +1261,20 @@ messages coalesced with TEXT into this turn."
                          :text (and (enchiridion.llm:completion-tool-calls completion)
                                     (enchiridion.llm:completion-text completion))
                          :calls (length (enchiridion.llm:completion-tool-calls completion)))
-          (persist-usage store session (record-spend agent completion :channel channel))
+          (let* ((prev-row (find-if (lambda (r)
+                                      (and (string= lineage (spend-row-lineage r))
+                                           (or (plusp (spend-row-cache-read r))
+                                               (plusp (spend-row-cache-write r)))))
+                                    (agent-spend agent)))
+                 (row (record-spend agent completion :channel channel :lineage lineage)))
+            (persist-usage store session row)
+            (when (and prev-row
+                       (zerop (spend-row-cache-read row))
+                       (plusp (spend-row-cache-write row))
+                       (<= (- (spend-row-time row) (spend-row-time prev-row)) 300))
+              (enchiridion.log:log-warn
+               :kernel "cache rewrite within TTL for lineage ~A (model=~A channel=~(~A~) wrote=~D)"
+               lineage (spend-row-model row) channel (spend-row-cache-write row))))
           (when (and cancel-p (funcall cancel-p))
             (error 'enchiridion.errors:turn-cancelled :turn rounds))
           (let* ((calls (enchiridion.llm:completion-tool-calls completion))
@@ -1114,15 +1296,42 @@ messages coalesced with TEXT into this turn."
               (push final (session-turns session))
               (setf (session-turns session)
                     (keep-newest (session-turns session) +session-turns-keep+)))
-            (persist-turn store session "assistant" text
-                          :model (enchiridion.llm:completion-model final)
-                          :channel channel
-                          :final-p (if (or wrapped-up (null calls)) t 0))
             (unless (blank-text-p text)
               (setf last-words text))
             (when (or wrapped-up (null calls))
-              (setf completion final)
-              (return))
+              (let* ((pre-stop (enchiridion.hooks:run-hooks
+                                :pre-stop
+                                (list :agent agent :session session :channel channel
+                                      :rounds rounds :text text :wrapped-up wrapped-up)))
+                     (continue-prompt (getf pre-stop :continue-prompt))
+                     (continuing-p (and (stringp continue-prompt)
+                                        (plusp (length continue-prompt))
+                                        (not wrapped-up)
+                                        (< pre-stop-continuations 2)
+                                        (< rounds (agent-tool-rounds agent)))))
+                (persist-turn store session "assistant" text
+                              :model (enchiridion.llm:completion-model final)
+                              :channel channel
+                              :final-p (if continuing-p 0 t))
+                (if continuing-p
+                    (progn
+                      (incf pre-stop-continuations)
+                      (setf silent-p nil
+                            messages (append messages
+                                             (unless (blank-text-p text)
+                                               (list (enchiridion.llm:assistant-message
+                                                      (enchiridion.llm.secrets:scrub text))))
+                                             (list (enchiridion.llm:user-message
+                                                    (enchiridion.llm.secrets:scrub
+                                                     continue-prompt)))))
+                      (return-from round))
+                    (progn
+                      (setf completion final)
+                      (return)))))
+            (persist-turn store session "assistant" text
+                          :model (enchiridion.llm:completion-model final)
+                          :channel channel
+                          :final-p 0)
             ;; At the round cap, drop pending tool calls and force one wrap-up reply.
             (if (>= rounds (agent-tool-rounds agent))
                 (progn
@@ -1145,15 +1354,56 @@ messages coalesced with TEXT into this turn."
                                    :name name
                                    :arguments (if browser-p "{}" (enchiridion.llm:tool-call-arguments call)))
                     (multiple-value-bind (result outcome failed tool-parts)
-                        (execute-tool agent call)
+                        (let* ((raw-args (enchiridion.llm:tool-call-arguments call))
+                               (pre (enchiridion.hooks:run-hooks
+                                     :pre-tool
+                                     (list :name name :arguments raw-args
+                                           :agent agent :channel channel)))
+                               (blocked (getf pre :blocked-reason))
+                               (effective-call
+                                 (if (and (stringp (getf pre :arguments))
+                                          (not (string= (getf pre :arguments) raw-args)))
+                                     (enchiridion.llm:make-tool-call
+                                      :id (enchiridion.llm:tool-call-id call)
+                                      :name name
+                                      :arguments (getf pre :arguments))
+                                     call)))
+                          (if blocked
+                              (values (tool-result-text (format nil "error: ~A" blocked))
+                                      0 t nil)
+                              (multiple-value-bind (res out fail parts)
+                                  (execute-tool agent effective-call)
+                                (let* ((effective-args (enchiridion.llm:tool-call-arguments effective-call))
+                                       (post (enchiridion.hooks:run-hooks
+                                              :post-tool
+                                              (list :name name :arguments effective-args
+                                                    :result res :outcome out
+                                                    :failed fail :agent agent
+                                                    :channel channel)))
+                                       (final-res (multiple-value-bind (ind val)
+                                                      (get-properties post '(:result))
+                                                    (if (and ind (not (eq val res)))
+                                                        (tool-result-text val)
+                                                        res)))
+                                       (final-out (multiple-value-bind (ind val)
+                                                      (get-properties post '(:outcome))
+                                                    (if ind val out)))
+                                       (final-fail (multiple-value-bind (ind val)
+                                                       (get-properties post '(:failed))
+                                                     (if ind (not (null val)) fail))))
+                                  (values final-res final-out final-fail parts)))))
                       (declare (ignore outcome))
                       (note-progress :tool-end
                                      :name name
                                      :result (if browser-p "Browser action" result)
                                      :failed failed)
                       (unless browser-p
-                        (persist-turn store session "tool" result :channel channel)
+                        (persist-turn store session "tool" result :channel channel :name name)
                         (add-work-result work call result))
+                      (when (and (agent-tools-p agent)
+                                 (string= name "discover-tools"))
+                        (setf tools (turn-tool-definitions agent route)
+                              lineage (prompt-lineage-digest (or model "") system-text tools)))
                       (setf messages
                             (append messages
                                     (list (enchiridion.llm:tool-message
@@ -1205,3 +1455,42 @@ time in the prompt even when SENT-AT is absent. BURST is a list of extra
                           sent-at timed-p burst parts route)
       (when lock
         (bordeaux-threads:release-lock lock)))))
+
+(defun default-subagent-runner (system-prompt input &key tools (max-rounds 4) model)
+  "Run a scoped child turn on *CURRENT-TURN-AGENT* for DEFINE-SUBAGENT-PLUGIN."
+  (let ((parent *current-turn-agent*))
+    (unless parent
+      (error 'enchiridion.errors:tool-error
+             :tool "subagent"
+             :detail "No active parent agent for subagent invocation."))
+    (when (>= *subagent-depth* +max-subagent-depth+)
+      (error 'enchiridion.errors:tool-error
+             :tool "subagent"
+             :detail (format nil "Subagent exceeded max nesting depth (~D)."
+                             +max-subagent-depth+)))
+    (let* ((requested (and (listp tools)
+                           (mapcar #'enchiridion.tools:normalize-tool-name tools)))
+           (allowed (cond
+                      ((null requested) '())
+                      ((eq *allowed-tool-names* :unrestricted) requested)
+                      (t (intersection requested *allowed-tool-names* :test #'string=))))
+           (*allowed-tool-names* allowed)
+           (*subagent-depth* (1+ *subagent-depth*))
+           (blocks (if (and (stringp system-prompt) (plusp (length system-prompt)))
+                       (list (enchiridion.memory:make-block
+                              :label :system
+                              :text system-prompt
+                              :writable-p nil))
+                       (agent-blocks parent)))
+           (child (make-agent :name "subagent"
+                              :backend (agent-backend parent)
+                              :blocks blocks
+                              :directory (agent-directory parent)
+                              :broker (agent-broker parent)
+                              :tools-p (not (null allowed))
+                              :tool-rounds (or max-rounds 4)
+                              :store nil))
+           (completion (run-turn child (or input "") :channel :subagent :model model)))
+      (or (enchiridion.llm:completion-text completion) ""))))
+
+(setf enchiridion.plugin:*subagent-runner* #'default-subagent-runner)

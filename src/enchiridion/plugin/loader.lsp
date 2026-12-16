@@ -25,7 +25,22 @@
   (tool nil :type t)
   (handler nil :type t)
   (self-test nil :type t)
-  (generation 0 :type integer))
+  (generation 0 :type integer)
+  (hooks '() :type list)
+  (visibility :pinned :type keyword)
+  (tags '() :type list)
+  (version "" :type string)
+  (depends-on '() :type list)
+  (evolvable-p t :type boolean))
+
+(defvar *invoke-tool-depth* 0
+  "Current nesting depth of INVOKE-TOOL calls.")
+
+(defparameter +max-invoke-tool-depth+ 4
+  "Maximum allowed nesting depth for INVOKE-TOOL.")
+
+(defvar *subagent-runner* nil
+  "Optional function (SYSTEM-PROMPT INPUT &key TOOLS MAX-ROUNDS MODEL) invoked by DEFINE-SUBAGENT-PLUGIN.")
 
 (declaim (ftype (function () list) plugin-registry))
 
@@ -76,13 +91,31 @@ if DIRECTORY does not exist."
              (uiop:directory-files path))
             #'string< :key #'file-namestring))))
 
+(defun package-plugin-files (directory)
+  "Return packaged <pkg>/plugin.lsp files directly under DIRECTORY, sorted."
+  (let ((path (uiop:ensure-directory-pathname directory)))
+    (when (probe-file path)
+      (let ((found '()))
+        (dolist (subdir (uiop:subdirectories path))
+          (let* ((trimmed (string-right-trim "/" (namestring subdir)))
+                 (slash (position #\/ trimmed :from-end t))
+                 (dir-name (if slash (subseq trimmed (1+ slash)) trimmed))
+                 (entry (merge-pathnames "plugin.lsp" subdir)))
+            (when (and (plusp (length dir-name))
+                       (not (char= #\. (char dir-name 0)))
+                       (probe-file entry))
+              (push entry found))))
+        (sort found #'string< :key #'namestring)))))
+
 (declaim (ftype (function (t) list) agent-source-files))
 
 (defun agent-source-files (directory)
-  "Return agent Lisp files in stable load order: skills/ then tools/, each sorted."
+  "Return agent Lisp files in stable load order: skills/ then tools/, including <pkg>/plugin.lsp."
   (let ((root (uiop:ensure-directory-pathname directory)))
     (append (files-under (merge-pathnames "skills/" root))
-            (files-under (merge-pathnames "tools/" root)))))
+            (package-plugin-files (merge-pathnames "skills/" root))
+            (files-under (merge-pathnames "tools/" root))
+            (package-plugin-files (merge-pathnames "tools/" root)))))
 
 (declaim (ftype (function (t) list) skill-files reference-skill-files))
 
@@ -257,15 +290,47 @@ A SOURCE-SNAPSHOT lists differing files; a digest string reports a generic chang
 (declaim (ftype (function (t) t) register-plugin-tool))
 
 (defun register-plugin-tool (plugin)
-  "Normalize PLUGIN's tool, attach its handler and generation, and register it."
+  "Normalize PLUGIN's tool, attach its handler, visibility, tags, and generation, and register it."
   (let ((tool (normalize-plugin-tool (plugin-tool plugin) (plugin-name plugin))))
     (when tool
       (setf (plugin-tool plugin) tool)
-      (setf (enchiridion.tools:tool-generation tool) (plugin-generation plugin))
+      (setf (enchiridion.tools:tool-generation tool) (plugin-generation plugin)
+            (enchiridion.tools:tool-visibility tool) (plugin-visibility plugin)
+            (enchiridion.tools:tool-tags tool) (plugin-tags plugin))
       (when (plugin-handler plugin)
         (setf (enchiridion.tools:tool-handler tool) (plugin-handler plugin)))
       (enchiridion.tools:register-tool tool)
       tool)))
+
+(defun register-plugin-hooks (plugin)
+  "Register each hook spec declared on PLUGIN under its generation."
+  (let ((gen (plugin-generation plugin))
+        (pname (plugin-name plugin)))
+    (loop for spec in (plugin-hooks plugin)
+          for idx from 0
+          do (multiple-value-bind (stage fn priority name desc)
+                 (cond
+                   ((and (consp spec)
+                         (member (first spec) enchiridion.hooks:+hook-stages+ :test #'eq))
+                    (destructuring-bind (st f &key (priority 100) name (description "")) spec
+                      (values st f priority name description)))
+                   ((and (consp spec) (keywordp (first spec)))
+                    (values (getf spec :stage)
+                            (getf spec :fn)
+                            (or (getf spec :priority) 100)
+                            (getf spec :name)
+                            (or (getf spec :description) "")))
+                   ((consp spec)
+                    (destructuring-bind (st f &key (priority 100) name (description "")) spec
+                      (values st f priority name description)))
+                   (t (values nil nil 100 nil "")))
+               (when (and stage (functionp fn))
+                 (let ((hook-name (or name (format nil "~A:~(~A~):~D" pname stage idx))))
+                   (enchiridion.hooks:register-hook
+                    hook-name stage fn
+                    :priority priority
+                    :generation gen
+                    :description desc)))))))
 
 (defmacro tool (name description schema)
   "Build a tool descriptor for DEFINE-PLUGIN; SCHEMA is quoted as data."
@@ -273,18 +338,77 @@ A SOURCE-SNAPSHOT lists differing files; a digest string reports a generic chang
                                 :description ,description
                                 :schema ',schema))
 
-(defmacro define-plugin (name &key tool handler self-test)
-  "Define and register a plugin with optional TOOL, HANDLER, and SELF-TEST."
-  (let ((instance (gensym "PLUGIN")))
+(defmacro define-plugin (name &key tool handler self-test hooks
+                                   (visibility :pinned) tags (version "")
+                                   depends-on (evolvable-p t))
+  "Define and register a plugin with optional TOOL, HANDLER, HOOKS, metadata, and SELF-TEST."
+  (let ((instance (gensym "PLUGIN"))
+        (normalized-tags (if (and (consp tags) (eq (first tags) 'quote))
+                             (second tags)
+                             tags))
+        (normalized-depends (if (and (consp depends-on) (eq (first depends-on) 'quote))
+                                (second depends-on)
+                                depends-on)))
     `(let ((,instance (make-plugin
                        :name ,(string-downcase (string name))
                        :tool ,tool
                        :handler ,handler
                        :self-test ,self-test
-                       :generation (current-generation))))
+                       :generation (current-generation)
+                       :hooks ,hooks
+                       :visibility ,visibility
+                       :tags ',normalized-tags
+                       :version ,version
+                       :depends-on ',normalized-depends
+                       :evolvable-p ,evolvable-p)))
        (register-plugin-tool ,instance)
+       (register-plugin-hooks ,instance)
        (record-plugin ,instance)
        ,instance)))
+
+(defun invoke-tool (name arguments &key generation)
+  "Invoke registered tool NAME from inside another tool, enforcing +MAX-INVOKE-TOOL-DEPTH+."
+  (when (>= *invoke-tool-depth* +max-invoke-tool-depth+)
+    (error 'enchiridion.errors:tool-error
+           :tool (string name)
+           :detail (format nil "invoke-tool exceeded max nesting depth (~D)."
+                           +max-invoke-tool-depth+)))
+  (let ((*invoke-tool-depth* (1+ *invoke-tool-depth*)))
+    (enchiridion.tools:dispatch name arguments :generation generation)))
+
+(defmacro define-subagent-plugin (name &key description system-prompt tools
+                                            (max-rounds 4) model
+                                            (visibility :lazy) tags
+                                            (version "") (evolvable-p t)
+                                            self-test runner)
+  "Define a plugin wrapping a scoped subagent invocation via *SUBAGENT-RUNNER* or RUNNER."
+  (let ((desc (or description (format nil "Run scoped subagent ~A." name)))
+        (sys (or system-prompt ""))
+        (sname (string-downcase (string name)))
+        (normalized-tools (if (and (consp tools) (eq (first tools) 'quote))
+                              (second tools)
+                              tools))
+        (runner-var (gensym "RUNNER")))
+    `(let (,@(when runner `((,runner-var ,runner))))
+       (define-plugin ,name
+         :tool (tool ,sname ,desc
+                     (:object :properties ((:input :string)) :required (:input)))
+         :handler (lambda (args)
+                    (let ((fn ,(if runner `(or ,runner-var *subagent-runner*) '*subagent-runner*))
+                          (input (or (gethash "input" args) "")))
+                      (unless (functionp fn)
+                        (error 'enchiridion.errors:tool-error
+                               :tool ,sname
+                               :detail "No subagent runner is configured."))
+                      (funcall fn ,sys input
+                               :tools ',normalized-tools
+                               :max-rounds ,max-rounds
+                               :model ,model)))
+         :visibility ,visibility
+         :tags ,tags
+         :version ,version
+         :evolvable-p ,evolvable-p
+         :self-test ,self-test))))
 
 (declaim (ftype (function (hash-table) hash-table) copy-tool-registry))
 
@@ -298,13 +422,14 @@ A SOURCE-SNAPSHOT lists differing files; a digest string reports a generic chang
 (declaim (ftype (function (integer) integer) discard-generation))
 
 (defun discard-generation (generation)
-  "Unregister tools and plugins for GENERATION (> 0; builtins at 0 are preserved)."
+  "Unregister tools, hooks, and plugins for GENERATION (> 0; builtins at 0 are preserved)."
   (dolist (name (enchiridion.tools:tool-names))
     (let ((tool (enchiridion.tools:find-tool name)))
       (when (and tool
                  (plusp generation)
                  (= generation (enchiridion.tools:tool-generation tool)))
         (enchiridion.tools:unregister-tool name))))
+  (enchiridion.hooks:discard-hook-generation generation)
   (setf *plugins* (remove generation *plugins* :key #'plugin-generation))
   generation)
 
@@ -316,11 +441,13 @@ A SOURCE-SNAPSHOT lists differing files; a digest string reports a generic chang
   `(bordeaux-threads:with-lock-held (*reload-lock*)
      ,@body))
 
-(declaim (ftype (function (t t t) integer) publish-generation))
+(declaim (ftype (function (t t t t) integer) publish-generation))
 
-(defun publish-generation (registry plugins generation)
-  "Publish pre-built REGISTRY, PLUGINS, and GENERATION as live and return GENERATION.
+(defun publish-generation (registry plugins hooks generation)
+  "Publish pre-built REGISTRY, PLUGINS, HOOKS, and GENERATION as live and return GENERATION.
 Callers hold *RELOAD-LOCK*; REGISTRY is replaced atomically without mutating the old table."
+  (bordeaux-threads:with-lock-held (enchiridion.hooks::*hooks-lock*)
+    (setf enchiridion.hooks::*hooks* hooks))
   (setf enchiridion.tools::*registry* registry
         *plugins* plugins
         *generation* generation)
@@ -384,28 +511,31 @@ Callers hold *RELOAD-LOCK*; REGISTRY is replaced atomically without mutating the
 (declaim (ftype (function (t t t) t) private-generation))
 
 (defun private-generation (directory generation live)
-  "Load DIRECTORY into private copies of registry/plugins and discard LIVE in them.
-Returns (values loaded-paths private-registry private-plugins)."
+  "Load DIRECTORY into private copies of registry/plugins/hooks and discard LIVE in them.
+Returns (values loaded-paths private-registry private-plugins private-hooks)."
   (let ((enchiridion.tools::*registry*
           (copy-tool-registry (enchiridion.tools:registry)))
         (*plugins* (copy-list *plugins*))
+        (enchiridion.hooks::*hooks*
+          (bordeaux-threads:with-lock-held (enchiridion.hooks::*hooks-lock*)
+            (copy-list enchiridion.hooks::*hooks*)))
         (*generation* generation))
     (let ((loaded (load-agent-code directory :generation generation)))
       ;; Discard LIVE only in the private copy after loading the new code.
       (discard-generation live)
-      (values loaded enchiridion.tools::*registry* *plugins*))))
+      (values loaded enchiridion.tools::*registry* *plugins* enchiridion.hooks::*hooks*))))
 
 (declaim (ftype (function (t t t t t) generation-result) activate-generation))
 
 (defun activate-generation (directory generation snapshot live manifests)
   "Load GENERATION into private copies, check SNAPSHOT once more, and publish."
-  (multiple-value-bind (loaded registry plugins)
+  (multiple-value-bind (loaded registry plugins hooks)
       (private-generation directory generation live)
     (let ((refusal (source-change-refusal snapshot directory live)))
       (if refusal
           refusal
           (progn
-            (publish-generation registry plugins generation)
+            (publish-generation registry plugins hooks generation)
             (enchiridion.log:log-info :plugin "generation ~D published (~D file~:P)"
                                       generation (length loaded))
             (%make-generation-result

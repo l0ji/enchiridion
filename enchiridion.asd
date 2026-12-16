@@ -94,6 +94,8 @@
          (:file "vectors")
          (:file "cue")
          (:file "episodic-hooks")
+         (:file "sim")
+         (:file "procedures")
          (:file "generations")
          (:file "canaries")
          (:file "gates")
@@ -123,6 +125,7 @@
            (:file "reply")
            (:file "web")
            (:file "register")))))
+       (:file "hooks")
        (:module "plugin"
         :serial t
         :default-component-class "cl-source-file.lsp"

@@ -25,13 +25,20 @@
   "Return the schema form MANIFEST declares, exactly as the file wrote it."
   (getf manifest :schema))
 
-(declaim (ftype (function (t) boolean) plugin-form-p))
+(declaim (ftype (function (t) boolean) subagent-plugin-form-p plugin-form-p))
 
-(defun plugin-form-p (form)
-  "Return T when FORM is a (define-plugin ...) top-level form."
+(defun subagent-plugin-form-p (form)
+  "Return T when FORM is a (define-subagent-plugin ...) top-level form."
   (and (consp form)
        (symbolp (first form))
-       (string-equal "DEFINE-PLUGIN" (symbol-name (first form)))))
+       (string-equal "DEFINE-SUBAGENT-PLUGIN" (symbol-name (first form)))))
+
+(defun plugin-form-p (form)
+  "Return T when FORM is a (define-plugin ...) or (define-subagent-plugin ...) top-level form."
+  (and (consp form)
+       (symbolp (first form))
+       (or (string-equal "DEFINE-PLUGIN" (symbol-name (first form)))
+           (string-equal "DEFINE-SUBAGENT-PLUGIN" (symbol-name (first form))))))
 
 (declaim (ftype (function (t) string) plugin-form-name))
 
@@ -45,15 +52,64 @@
   "Return the (tool ...) form inside FORM, or NIL."
   (getf (cddr form) :tool))
 
+(declaim (ftype (function (t) t) normalize-manifest-list))
+
+(defun normalize-manifest-list (form)
+  "Unwrap a quoted list form in a manifest so both (\"a\") and '(\"a\") yield (\"a\")."
+  (if (and (consp form)
+           (symbolp (first form))
+           (string-equal "QUOTE" (symbol-name (first form)))
+           (consp (cdr form)))
+      (second form)
+      form))
+
+(declaim (ftype (function (t) (integer 0 *)) manifest-hooks-count))
+
+(defun manifest-hooks-count (hooks-form)
+  "Count hook entries declared in a data-only :HOOKS form."
+  (cond
+    ((not (consp hooks-form)) 0)
+    ((and (symbolp (first hooks-form))
+          (string-equal "QUOTE" (symbol-name (first hooks-form))))
+     (if (listp (second hooks-form)) (length (second hooks-form)) 0))
+    ((and (symbolp (first hooks-form))
+          (string-equal "LIST" (symbol-name (first hooks-form))))
+     (length (rest hooks-form)))
+    (t (length hooks-form))))
+
 (declaim (ftype (function (t) list) plugin-form-manifest))
 
 (defun plugin-form-manifest (form)
-  "Extract (:name :description :schema) plist from a (define-plugin ...) form."
-  (multiple-value-bind (name description schema)
-      (tool-form-parts (plugin-form-tool form))
-    (list :name (string-downcase (string (or name (plugin-form-name form))))
-          :description (if (stringp description) description "")
-          :schema (or schema '(:object :properties ())))))
+  "Extract (:name :description :schema ...) plist from a plugin top-level form."
+  (let ((args (cddr form)))
+    (if (subagent-plugin-form-p form)
+        (let ((description (getf args :description)))
+          (list :name (plugin-form-name form)
+                :description (if (stringp description)
+                                 description
+                                 (format nil "Run scoped subagent ~A." (second form)))
+                :schema '(:object :properties ((:input :string)) :required (:input))
+                :visibility (or (getf args :visibility) :lazy)
+                :tags (normalize-manifest-list (getf args :tags))
+                :version (or (getf args :version) "")
+                :depends-on (normalize-manifest-list (getf args :depends-on))
+                :evolvable-p (if (member :evolvable-p args :test #'eq)
+                                 (not (null (getf args :evolvable-p)))
+                                 t)
+                :hooks-count 0))
+        (multiple-value-bind (name description schema)
+            (tool-form-parts (plugin-form-tool form))
+          (list :name (string-downcase (string (or name (plugin-form-name form))))
+                :description (if (stringp description) description "")
+                :schema (or schema '(:object :properties ()))
+                :visibility (or (getf args :visibility) :pinned)
+                :tags (normalize-manifest-list (getf args :tags))
+                :version (or (getf args :version) "")
+                :depends-on (normalize-manifest-list (getf args :depends-on))
+                :evolvable-p (if (member :evolvable-p args :test #'eq)
+                                 (not (null (getf args :evolvable-p)))
+                                 t)
+                :hooks-count (manifest-hooks-count (getf args :hooks)))))))
 
 (defparameter +manifest-file-limit+ (* 256 1024)
   "Maximum agent file size in bytes for manifest reading.")

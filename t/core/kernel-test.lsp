@@ -980,3 +980,221 @@
       (enchiridion.memory.store:close-store store)
       (uiop:delete-directory-tree directory
                                   :validate t :if-does-not-exist :ignore))))
+
+(defstruct (silent-tool-backend (:constructor make-silent-tool-backend))
+  (calls 0 :type integer))
+
+(defmethod enchiridion.llm:complete ((backend silent-tool-backend) messages
+                                     &key model tools budget)
+  (declare (ignore messages model tools budget))
+  (incf (silent-tool-backend-calls backend))
+  (if (= 1 (silent-tool-backend-calls backend))
+      (enchiridion.llm::%make-completion
+       :text "" :model "silent-tool-model" :input-tokens 5 :output-tokens 2
+       :tool-calls (list (enchiridion.llm::%make-tool-call
+                          :id "chk-1" :name "check-only" :arguments "{}")))
+      (enchiridion.llm::%make-completion
+       :text enchiridion.kernel::+no-reply-text+
+       :model "silent-tool-model" :input-tokens 8 :output-tokens 1)))
+
+(defmethod enchiridion.llm:model-capabilities ((backend silent-tool-backend))
+  (declare (ignore backend))
+  '(:tools t))
+
+(defmethod enchiridion.llm:backend-name ((backend silent-tool-backend))
+  (declare (ignore backend))
+  "silent-tool")
+
+(deftest silent-turn-succeeds-after-a-tool-round-and-writes-no-final-assistant-row ()
+  (enchiridion.tools:clear-registry)
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-silent-tool-~D/"
+                              (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (store (enchiridion.memory.store:open-store
+                 :path (merge-pathnames "memory.db" directory)))
+         (backend (make-silent-tool-backend))
+         (agent (enchiridion.kernel:make-agent
+                 :backend backend
+                 :blocks (list (make-test-block "voice"))
+                 :tools-p t :tool-rounds 4))
+         (session (enchiridion.kernel:make-session :agent agent))
+         (runs 0))
+    (unwind-protect
+         (progn
+           (enchiridion.tools:define-tool "check-only"
+             :description "Check state."
+             :schema (:object)
+             :handler (lambda (arguments)
+                        (declare (ignore arguments))
+                        (incf runs)
+                        "nothing urgent"))
+           (multiple-value-bind (completion proposal silent-p)
+               (enchiridion.kernel:run-turn
+                agent "just checking"
+                :session session :store store :channel :fluxer
+                :allow-silence-p t)
+             (ng proposal)
+             (ok silent-p)
+             (ok (= 1 runs))
+             (ok (string= "" (enchiridion.llm:completion-text completion)))
+             (let ((assistant-rows
+                     (enchiridion.memory.store:query-rows
+                      store "SELECT id FROM turns WHERE role = 'assistant'")))
+               (ok (null assistant-rows)))))
+      (enchiridion.tools:clear-registry)
+      (enchiridion.memory.store:close-store store)
+      (uiop:delete-directory-tree directory
+                                  :validate t :if-does-not-exist :ignore))))
+
+(deftest classify-usage-verdicts-distinguishes-hits-expiries-and-unexplained-rewrites ()
+  (let* ((rows
+           (list
+            (enchiridion.kernel::%make-spend-row
+             :model "claude" :input 100 :output 10 :cache-read 0 :cache-write 90
+             :cache-read-reported-p t :cache-write-reported-p t
+             :channel :cli :lineage "lin-a" :time 1000)
+            (enchiridion.kernel::%make-spend-row
+             :model "claude" :input 110 :output 10 :cache-read 90 :cache-write 0
+             :cache-read-reported-p t :cache-write-reported-p t
+             :channel :cli :lineage "lin-a" :time 1060)
+            (enchiridion.kernel::%make-spend-row
+             :model "claude" :input 120 :output 10 :cache-read 90 :cache-write 20
+             :cache-read-reported-p t :cache-write-reported-p t
+             :channel :cli :lineage "lin-a" :time 1120)
+            (enchiridion.kernel::%make-spend-row
+             :model "claude" :input 120 :output 10 :cache-read 0 :cache-write 110
+             :cache-read-reported-p t :cache-write-reported-p t
+             :channel :cli :lineage "lin-a" :time 1200)
+            (enchiridion.kernel::%make-spend-row
+             :model "claude" :input 120 :output 10 :cache-read 0 :cache-write 110
+             :cache-read-reported-p t :cache-write-reported-p t
+             :channel :cli :lineage "lin-a" :time 1700)
+            (enchiridion.kernel::%make-spend-row
+             :model "claude" :input 50 :output 10 :cache-read 0 :cache-write 0
+             :cache-read-reported-p t :cache-write-reported-p t
+             :channel :cli :lineage "lin-a" :time 1750)
+            (enchiridion.kernel::%make-spend-row
+             :model "other" :input 50 :output 10 :cache-read 0 :cache-write 0
+             :cache-read-reported-p nil :cache-write-reported-p nil
+             :channel :cli :lineage "lin-b" :time 1760)))
+         (report (enchiridion.kernel:classify-usage-verdicts rows :ttl-seconds 300))
+         (verdicts (mapcar (lambda (row) (getf row :verdict))
+                           (getf report :rows))))
+    (ok (= 7 (getf report :calls)))
+    (ok (= 180 (getf report :cache-read)))
+    (ok (= 330 (getf report :cache-write)))
+    (ok (equal '(:first-write :hit :hit+extend :rewrite-unexplained
+                 :rewrite-expired :empty :unreported)
+               verdicts))
+    (ok (plusp (getf report :hit-ratio)))))
+
+(defstruct (pre-stop-backend (:constructor make-pre-stop-backend))
+  (replies '() :type list)
+  (transcripts '() :type list))
+
+(defmethod enchiridion.llm:complete ((backend pre-stop-backend) messages
+                                     &key model tools budget)
+  (declare (ignore model tools budget))
+  (push messages (pre-stop-backend-transcripts backend))
+  (or (pop (pre-stop-backend-replies backend))
+      (enchiridion.llm::%make-completion
+       :text "final" :model "pre-stop-model" :input-tokens 5 :output-tokens 2)))
+
+(defmethod enchiridion.llm:model-capabilities ((backend pre-stop-backend))
+  (declare (ignore backend))
+  '(:tools nil))
+
+(defmethod enchiridion.llm:backend-name ((backend pre-stop-backend))
+  (declare (ignore backend))
+  "pre-stop")
+
+(deftest pre-stop-continuation-preserves-assistant-turn-resets-silence-and-persists-one-final ()
+  (enchiridion.hooks:clear-hooks)
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-pre-stop-~D/"
+                              (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (store (enchiridion.memory.store:open-store
+                 :path (merge-pathnames "memory.db" directory))))
+    (unwind-protect
+         (progn
+           (testing "non-blank draft is appended as assistant before continue-prompt and only final reply has final_p=1"
+             (let ((continued nil))
+               (enchiridion.hooks:register-hook
+                "continue-once" :pre-stop
+                (lambda (payload state)
+                  (declare (ignore payload state))
+                  (unless continued
+                    (setf continued t)
+                    '(:continue-prompt "Double-check your work.")))))
+             (let* ((backend (make-pre-stop-backend
+                              :replies
+                              (list
+                               (enchiridion.llm::%make-completion
+                                :text "draft answer" :model "pre-stop-model"
+                                :input-tokens 5 :output-tokens 2)
+                               (enchiridion.llm::%make-completion
+                                :text "checked answer" :model "pre-stop-model"
+                                :input-tokens 5 :output-tokens 2))))
+                    (agent (enchiridion.kernel:make-agent
+                            :backend backend
+                            :blocks (list (make-test-block "voice"))
+                            :tools-p nil :tool-rounds 4))
+                    (session (enchiridion.kernel:make-session :agent agent)))
+               (multiple-value-bind (completion proposal silent-p)
+                   (enchiridion.kernel:run-turn agent "please check"
+                                                :session session :store store :channel :cli)
+                 (declare (ignore proposal))
+                 (ng silent-p)
+                 (ok (string= "checked answer" (enchiridion.llm:completion-text completion)))
+                 ;; Second call's transcript has assistant("draft answer") before user("Double-check your work.").
+                 (let* ((second-call (first (pre-stop-backend-transcripts backend)))
+                        (tail (last second-call 2)))
+                   (ok (= 2 (length tail)))
+                   (ok (string-equal "assistant" (string (enchiridion.llm:message-role (first tail)))))
+                   (ok (string= "draft answer" (enchiridion.llm:message-content (first tail))))
+                   (ok (string-equal "user" (string (enchiridion.llm:message-role (second tail)))))
+                   (ok (string= "Double-check your work." (enchiridion.llm:message-content (second tail)))))
+                 ;; Store has intermediate draft with final_p=0 and only one final_p=1 assistant row.
+                 (let ((rows (enchiridion.memory.store:query-rows
+                              store
+                              "SELECT body, final_p FROM episodes WHERE role = 'assistant' ORDER BY id")))
+                   (ok (= 2 (length rows)))
+                   (ok (string= "draft answer" (enchiridion.memory.store:field (first rows) "body")))
+                   (ok (= 0 (enchiridion.memory.store:field (first rows) "final_p")))
+                   (ok (string= "checked answer" (enchiridion.memory.store:field (second rows) "body")))
+                   (ok (= 1 (enchiridion.memory.store:field (second rows) "final_p")))))))
+           (enchiridion.hooks:clear-hooks)
+           (testing "pre-stop continuation after [enchiridion:no-reply] resets silent-p to NIL"
+             (let ((continued nil))
+               (enchiridion.hooks:register-hook
+                "continue-silent" :pre-stop
+                (lambda (payload state)
+                  (declare (ignore payload state))
+                  (unless continued
+                    (setf continued t)
+                    '(:continue-prompt "Actually, please answer.")))))
+             (let* ((backend (make-pre-stop-backend
+                              :replies
+                              (list
+                               (enchiridion.llm::%make-completion
+                                :text enchiridion.kernel::+no-reply-text+
+                                :model "pre-stop-model" :input-tokens 5 :output-tokens 2)
+                               (enchiridion.llm::%make-completion
+                                :text "real answer" :model "pre-stop-model"
+                                :input-tokens 5 :output-tokens 2))))
+                    (agent (enchiridion.kernel:make-agent
+                            :backend backend
+                            :blocks (list (make-test-block "voice"))
+                            :tools-p nil :tool-rounds 4)))
+               (multiple-value-bind (completion proposal silent-p)
+                   (enchiridion.kernel:run-turn agent "hello?" :channel :fluxer :allow-silence-p t)
+                 (declare (ignore proposal))
+                 (ng silent-p)
+                 (ok (string= "real answer" (enchiridion.llm:completion-text completion)))))))
+      (enchiridion.hooks:clear-hooks)
+      (enchiridion.memory.store:close-store store)
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))

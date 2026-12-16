@@ -191,7 +191,7 @@
         (ok (equal "I'll be here." (enchiridion.llm:completion-text reply)))
         (ng proposal)))))
 
-(deftest a-no-reply-marker-is-not-a-successful-silent-turn-after-tools ()
+(deftest a-no-reply-marker-succeeds-as-a-silent-turn-after-tools ()
   (let ((enchiridion.tools::*registry* (make-hash-table :test #'equal))
         (runs 0))
     (enchiridion.tools:define-tool "fixture"
@@ -207,7 +207,7 @@
       (multiple-value-bind (result proposal silent-p)
           (enchiridion.kernel:run-turn agent "go" :allow-silence-p t)
         (declare (ignore proposal))
-        (ng silent-p)
+        (ok silent-p)
         (ok (= 1 runs))
         (ok (string= "" (enchiridion.llm:completion-text result)))
         (let ((assistant (third (first (scripted-backend-transcripts backend)))))

@@ -134,6 +134,33 @@
       (t (error 'enchiridion.errors:schema-error
                 :detail (format nil "Unknown meta action ~A." action))))))
 
+(declaim (ftype (function (t) string) discover-tools-run))
+
+(defun discover-tools-run (args)
+  "Search deferred tools by query or activate one by name."
+  (let ((activate (argument args "activate"))
+        (query (argument args "query")))
+    (if (and (stringp activate) (plusp (length activate)))
+        (let ((tool (enchiridion.tools:activate-tool activate)))
+          (if tool
+              (format nil "activated ~A: ~A"
+                      (enchiridion.tools:tool-name tool)
+                      (enchiridion.tools:tool-description tool))
+              (error 'enchiridion.errors:tool-error
+                     :tool "discover-tools"
+                     :detail (format nil "Unknown tool ~A." activate))))
+        (let ((matches (enchiridion.tools:discover-tools :query query)))
+          (if (null matches)
+              "No matching tools."
+              (cap-result
+               (format nil "~{~A~^~%~}"
+                       (mapcar (lambda (tool)
+                                 (format nil "~A [~(~A~)]: ~A"
+                                         (enchiridion.tools:tool-name tool)
+                                         (enchiridion.tools:tool-visibility tool)
+                                         (enchiridion.tools:tool-description tool)))
+                               matches))))))))
+
 (defparameter +meta-tools+
   (list
    (enchiridion.tools:make-tool
@@ -143,7 +170,12 @@
               ((:action :string) (:directory :string) (:limit :integer)
                (:name :string) (:kind :string) (:text :string) (:confirm :string)
                (:step :integer) (:steps (:array :items :integer))))
-    :handler #'meta-run)))
+    :handler #'meta-run)
+   (enchiridion.tools:make-tool
+    :name "discover-tools"
+    :description "Search deferred tools by query or activate one by name."
+    :schema '(:object :properties ((:query :string) (:activate :string)))
+    :handler #'discover-tools-run)))
 
 (defun register-meta-tools ()
   "Register the meta tool. Idempotent."

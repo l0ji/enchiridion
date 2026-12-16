@@ -100,6 +100,9 @@ Refuses without compiling if SOURCE-DIGESTS does not match the current snapshot.
   (let ((enchiridion.tools::*registry*
           (copy-tool-registry (enchiridion.tools:registry)))
         (*plugins* (copy-list *plugins*))
+        (enchiridion.hooks::*hooks*
+          (bordeaux-threads:with-lock-held (enchiridion.hooks::*hooks-lock*)
+            (copy-list enchiridion.hooks::*hooks*)))
         (*generation* (or generation (1+ (current-generation)))))
     (let* ((generation *generation*)
            (sources (agent-source-files directory))

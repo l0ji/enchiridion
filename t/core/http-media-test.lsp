@@ -60,3 +60,24 @@
                      steer :before-final nil nil nil :http "stale draft")))
       (ok (= 2 (length messages)))
       (ok (search "1 attachment omitted" (enchiridion.llm:message-content (second messages)))))))
+
+(deftest text-attachment-upload-accepts-charset-parameter ()
+  (let* ((received nil)
+         (service (enchiridion.channel.http:make-http-service
+                   :token "secret" :turn (lambda (message)
+                                          (setf received message)
+                                          (list :ok-p t :reply "ok"))))
+         (bytes (enchiridion.compat:encode-utf8 "# Plan")))
+    (multiple-value-bind (status body)
+        (request service "POST" "/attachment" :authorization "Bearer secret"
+                 :content-type "text/markdown; charset=utf-8" :body-octets bytes)
+      (ok (= 201 status))
+      (let* ((id (gethash "id" (com.inuoe.jzon:parse body)))
+             (payload (enchiridion.llm:stringify
+                       (enchiridion.llm::json-object :attachments (vector id)))))
+        (ok (= 200 (request service "POST" "/message" :authorization "Bearer secret"
+                            :content-type "application/json" :body payload)))
+        (let ((part (first (enchiridion.channel:msg-parts received))))
+          (ok (eq :text (enchiridion.media:part-kind part)))
+          (ok (string= "text/markdown" (enchiridion.media:part-mime part)))
+          (ok (string= "# Plan" (enchiridion.media:part-text part))))))))

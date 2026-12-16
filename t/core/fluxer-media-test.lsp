@@ -36,3 +36,34 @@
     (ok (= 1 (length (enchiridion.channel:msg-parts message))))
     (ng (enchiridion.channel:msg-parts later))
     (ok (search "unavailable" (enchiridion.channel:msg-text later)))))
+
+(deftest markdown-and-plaintext-attachments-download-as-text-parts ()
+  (let* ((md (enchiridion.compat:encode-utf8 "# Hello\nworld"))
+         (txt (enchiridion.compat:encode-utf8 "plain text"))
+         (enchiridion.channel.fluxer::*attachment-count-left* 2)
+         (enchiridion.channel.fluxer::*attachment-bytes-left* 1024)
+         (enchiridion.channel.fluxer::*attachment-downloader*
+           (lambda (url &key &allow-other-keys)
+             (values (flex:make-in-memory-input-stream
+                      (if (search "notes.md" url) md txt))
+                     200)))
+         (data `(:id "m2" :channel_id "d" :content "read these" :author (:id "u")
+                 :attachments ((:url "https://fluxerusercontent.com/attachments/1/notes.md"
+                                :size ,(length md)
+                                :content_type "text/markdown; charset=utf-8"
+                                :filename "notes.md")
+                               (:url "https://fluxerusercontent.com/attachments/2/readme.txt"
+                                :size ,(length txt)
+                                :content_type nil
+                                :filename "readme.txt"))))
+         (message (enchiridion.channel.fluxer::message-create->msg data))
+         (parts (enchiridion.channel:msg-parts message)))
+    (ok (string= "read these" (enchiridion.channel:msg-text message)))
+    (ng (search "unavailable" (enchiridion.channel:msg-text message)))
+    (ok (= 2 (length parts)))
+    (ok (eq :text (enchiridion.media:part-kind (first parts))))
+    (ok (string= "text/markdown" (enchiridion.media:part-mime (first parts))))
+    (ok (string= "# Hello\nworld" (enchiridion.media:part-text (first parts))))
+    (ok (eq :text (enchiridion.media:part-kind (second parts))))
+    (ok (string= "text/plain" (enchiridion.media:part-mime (second parts))))
+    (ok (string= "plain text" (enchiridion.media:part-text (second parts))))))

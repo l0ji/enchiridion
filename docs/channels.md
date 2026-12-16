@@ -15,7 +15,7 @@ with `--channel http` or `--channel fluxer`.
 enchiridion ask --attach chart.png --attach notes.pdf 'Do the totals agree?'
 ```
 
-Attach up to eight files, 16 MiB total per turn, including screenshots.
+Attach up to eight files, 16 MiB total per turn (UTF-8 text files up to 256 KiB each), including screenshots.
 Claude images are limited to 10 MB after base64 encoding, or 5 MB on Bedrock.
 Fluxer accepts uploads from its attachment CDN in authorized DMs. The harness keeps file bytes in memory,
 not in the conversation database. Recent turns can reuse them on the same
@@ -30,9 +30,9 @@ receive text only. Unsupported inputs become a notice, not a download link.
 
 | Adapter | Inputs when supported by the model |
 | --- | --- |
-| OpenAI Chat | Images, PDF, WAV, MP3 |
-| OpenRouter | Images, PDF, audio, video |
-| Anthropic Messages, including Bedrock and Vertex | Images, PDF |
+| OpenAI Chat | Text, Images, PDF, WAV, MP3 |
+| OpenRouter | Text, Images, PDF, audio, video |
+| Anthropic Messages, including Bedrock and Vertex | Text, Images, PDF |
 
 See [Browser](browser.md) for web pages and screenshots.
 

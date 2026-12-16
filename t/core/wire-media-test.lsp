@@ -16,6 +16,10 @@
 (defun pdf-part ()
   (enchiridion.media:from-bytes #(37 80 68 70 45 49 46 55) "application/pdf" "report.pdf"))
 
+(defun markdown-part ()
+  (enchiridion.media:from-bytes (enchiridion.compat:encode-utf8 "# Title")
+                                "text/markdown; charset=utf-8" "notes.md"))
+
 (deftest openai-encodes-image-audio-and-pdf-content
   (testing "OpenAI image content is an inline data URL"
     (let* ((message (enchiridion.llm:user-message "look" :parts (list (image-part))))
@@ -93,9 +97,38 @@
     (ok (search "video_url" sent))
     (ok (search "data:video/mp4;base64," sent))))
 
+(deftest text-parts-encode-across-providers-including-unknown-models ()
+  (let* ((part (markdown-part))
+         (with-text (enchiridion.llm:user-message "summarize" :parts (list part)))
+         (only-part (enchiridion.llm:user-message "" :parts (list part))))
+    (testing "OpenAI encodes text parts as text blocks and preserves attachment-only messages"
+      (let* ((body (enchiridion.llm::openai-request-body "text-model" (list with-text)))
+             (content (gethash "content" (first (gethash "messages" body)))))
+        (ok (vectorp content))
+        (ok (string= "text" (gethash "type" (aref content 1))))
+        (ok (search "notes.md" (gethash "text" (aref content 1))))
+        (ok (search "# Title" (gethash "text" (aref content 1)))))
+      (let* ((body (enchiridion.llm::openai-request-body "text-model" (list only-part)))
+             (content (gethash "content" (first (gethash "messages" body)))))
+        (ok (stringp content))
+        (ok (search "# Title" content))))
+    (testing "Anthropic accepts and encodes text parts as text blocks"
+      (ok (enchiridion.llm::anthropic-input-p part))
+      (let ((block (enchiridion.llm::anthropic-part-block part)))
+        (ok (string= "text" (gethash "type" block)))
+        (ok (search "notes.md" (gethash "text" block)))
+        (ok (search "# Title" (gethash "text" block)))))
+    (testing "Unknown models still receive text attachments"
+      (let* ((enchiridion:*config* nil)
+             (prepared (enchiridion.llm::prepare-message-inputs
+                        :unknown-provider "unknown-model"
+                        (list with-text) #'enchiridion.llm::anthropic-input-p)))
+        (ok (= 1 (length (enchiridion.llm:message-parts (first prepared)))))))))
+
 (defun run ()
   (rove:run-tests '(openai-encodes-image-audio-and-pdf-content
                     anthropic-encodes-images-documents-and-tool-results
                     screenshot-follows-all-parallel-results
                     encoded-image-limits-and-mp3-alias
-                    openrouter-sends-video-only-for-capable-models)))
+                    openrouter-sends-video-only-for-capable-models
+                    text-parts-encode-across-providers-including-unknown-models)))

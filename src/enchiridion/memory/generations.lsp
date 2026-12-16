@@ -91,7 +91,12 @@ so foreign keys resolve to the new generation."
                                (declare (ignore row own))
                                (and (string= column "schema_id") value
                                     (gethash value schemas))))))
-    (copy-generation-rows store "summaries" from to)
+    (copy-generation-rows
+     store "summaries" from to
+     :remap (lambda (column row value own)
+              (declare (ignore row))
+              (and (string= column "parent_id") value
+                   (gethash value own))))
     (copy-generation-rows store "procedures" from to)
     (copy-generation-rows store "change_events" from to)
     (copy-generation-rows
@@ -293,8 +298,8 @@ SPAN-VALID-P before this function is called."
         (generation_id, subject, relation, object, polarity, episode_id,
          span_start, span_end, valid_from, valid_to, tx_from, tx_to,
          authority, authority_basis, provenance, cue_type, schema_id, run_id,
-         retired_ts)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         retired_ts, belief_status, retracted_p)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT DO NOTHING"
             (list generation-id
                   (assertion-subject assertion)
@@ -314,7 +319,9 @@ SPAN-VALID-P before this function is called."
                   (assertion-cue-type assertion)
                   (assertion-schema-id assertion)
                   (if (plusp run-id) run-id generation-id)
-                  nil)))
+                  nil
+                  (assertion-belief-status assertion)
+                  (assertion-retracted-p assertion))))
       (enchiridion.memory.store:last-row-id store))))
 
 (defun span-valid-p (assertion episode)
@@ -380,7 +387,8 @@ The table's unique pair key makes a duplicate detection a no-op."
           (enchiridion.memory.store:query-rows
            store
            "SELECT * FROM assertions
-             WHERE generation_id = ? AND subject = ? AND relation = ?
+             WHERE generation_id = ? AND LOWER(subject) = LOWER(?)
+               AND LOWER(relation) = LOWER(?)
                AND tx_to IS NULL AND retired_ts IS NULL AND id <> ?"
            (list generation-id
                  (assertion-subject assertion)
@@ -388,18 +396,48 @@ The table's unique pair key makes a duplicate detection a no-op."
                  (assertion-id assertion)))))
 
 (defun detect-candidate-conflicts (store generation-id assertion now)
-  "Detect conflicts for ASSERTION in GENERATION-ID and return (:CONFLICTS :CLOSED).
-Skips same-episode assertions and suppresses new conflict rows once 2+ live
-objects exist for (subject, relation); updates still close superseded rows."
+  "Detect conflicts and belief transitions for ASSERTION in GENERATION-ID.
+Returns (:CONFLICTS :CLOSED). Handles explicit retractions, hypothesized->supported
+promotion, and hypothesized->contradicted refutation before standard conflict detection."
   (let* ((existing (candidate-existing-assertions store generation-id assertion))
          (set-p (>= (length existing) 2))
          (others (remove (assertion-episode-id assertion) existing
                          :key #'assertion-episode-id))
          (conflicts 0)
-         (closed 0))
-    (when others
+         (closed 0)
+         (remaining '()))
+    (when (plusp (assertion-retracted-p assertion))
+      (dolist (old existing)
+        (when (zerop (assertion-retracted-p old))
+          (enchiridion.memory.store:exec
+           store
+           "UPDATE assertions SET tx_to = ?, valid_to = COALESCE(valid_to, ?), belief_status = 'stale' WHERE id = ?"
+           (list now now (assertion-id old)))
+          (incf closed)))
+      (return-from detect-candidate-conflicts (list :conflicts 0 :closed closed)))
+    (dolist (old others)
+      (cond
+        ;; Supported assertion matching an existing hypothesis promotes it.
+        ((and (string= (assertion-belief-status assertion) "supported")
+              (string= (assertion-belief-status old) "hypothesized")
+              (string-equal (assertion-object assertion) (assertion-object old))
+              (= (assertion-polarity assertion) (assertion-polarity old)))
+         (enchiridion.memory.store:exec
+          store "UPDATE assertions SET belief_status = 'supported' WHERE id = ?"
+          (list (assertion-id old))))
+        ;; Supported assertion contradicting an existing hypothesis refutes it.
+        ((and (string= (assertion-belief-status assertion) "supported")
+              (string= (assertion-belief-status old) "hypothesized")
+              (conflicting-p assertion old))
+         (enchiridion.memory.store:exec
+          store "UPDATE assertions SET belief_status = 'contradicted', tx_to = ? WHERE id = ?"
+          (list now (assertion-id old)))
+         (incf closed))
+        (t (push old remaining))))
+    (setf remaining (nreverse remaining))
+    (when remaining
       (multiple-value-bind (new-conflicts superseded)
-          (detect-conflicts assertion others
+          (detect-conflicts assertion remaining
                             :now now
                             :change-event-p (change-event-present-p
                                              store generation-id assertion)
@@ -443,53 +481,171 @@ for thread safety."
   "How many times one episode's derivation may be tried before it is skipped.
 A retry spends the same again, so admission charges every attempt.")
 
+(defun partition-deriver-chunks (items max-size max-chars)
+  "Partition vector ITEMS into chunks of indices, each holding at most MAX-SIZE
+episodes and at most MAX-CHARS total body characters (a single larger episode
+gets its own chunk)."
+  (let ((n (length items))
+        (chunks '())
+        (current '())
+        (chars 0))
+    (loop for i below n
+          for len = (length (or (episode-body (aref items i)) ""))
+          do (when (and current
+                        (or (>= (length current) max-size)
+                            (> (+ chars len) max-chars)))
+               (push (nreverse current) chunks)
+               (setf current '() chars 0))
+             (push i current)
+             (incf chars len))
+    (when current
+      (push (nreverse current) chunks))
+    (nreverse chunks)))
+
+(defun split-integer-evenly (total count)
+  "Return COUNT non-negative integers summing to TOTAL."
+  (if (<= count 1)
+      (list total)
+      (multiple-value-bind (q r) (floor total count)
+        (loop for i below count
+              collect (+ q (if (< i r) 1 0))))))
+
+(defun derive-chunk (store batch-deriver deriver chunk-episodes)
+  "Call BATCH-DERIVER on CHUNK-EPISODES (length >= 2), returning
+(values PER-EPISODE-RESULTS ERROR-PLIST). When a multi-episode reply hits the
+reply cap, any episode without a parsed entry in the batch falls back to
+single-episode DERIVER."
+  (let ((*derivation-tokens* 0)
+        (*derivation-cost* 0))
+    (handler-case
+        (multiple-value-bind (by-id truncated)
+            (funcall batch-deriver store chunk-episodes)
+          (let* ((k (length chunk-episodes))
+                 (tok-shares (split-integer-evenly *derivation-tokens* k))
+                 (cost-shares (split-integer-evenly *derivation-cost* k)))
+            (values
+             (loop for ep in chunk-episodes
+                   for tok in tok-shares
+                   for cost in cost-shares
+                   collect
+                   (multiple-value-bind (assertions present-p)
+                       (if (hash-table-p by-id)
+                           (gethash (episode-id ep) by-id)
+                           (values nil nil))
+                     (if (and truncated (not present-p))
+                         (let ((fallback (derive-one store deriver ep)))
+                           (list* :tokens (+ tok (or (getf fallback :tokens) 0))
+                                  :cost (+ cost (or (getf fallback :cost) 0))
+                                  (alexandria:remove-from-plist
+                                   fallback :tokens :cost)))
+                         (list :assertions assertions
+                               :events nil
+                               :tokens tok
+                               :cost cost
+                               :truncated (not (null truncated))))))
+             nil)))
+      (error (condition)
+        (values nil
+                (list :error (enchiridion.errors:condition-report-line condition)
+                      :timed-out (typep condition 'enchiridion.errors:http-deadline-exceeded)
+                      :tokens *derivation-tokens*
+                      :cost *derivation-cost*))))))
+
 (defun derive-concurrently (store episodes &key (deriver *assertion-deriver*)
+                                                (batch-deriver
+                                                 (and *batch-assertion-deriver*
+                                                      (eq deriver *batch-assertion-deriver-for*)
+                                                      *batch-assertion-deriver*))
+                                                (batch-size *t2-deriver-batch-size*)
+                                                (batch-chars *t2-deriver-batch-chars*)
                                                 (concurrency *t2-deriver-concurrency*)
                                                 (attempts +t2-deriver-attempts+))
-  "Run DERIVE-ONE across EPISODES with up to CONCURRENCY threads, returning
-results in input order with cumulative :TOKENS and :COST. Failures other than
-deadline expirations requeue until ATTEMPTS is reached. The breaker trips after
-2*CONCURRENCY consecutive errors, leaving untried items NIL."
+  "Run derivation across EPISODES with up to CONCURRENCY threads, returning
+(values RESULTS BREAKER-TRIPPED-P). When BATCH-DERIVER is active and
+BATCH-SIZE > 1, packs consecutive episodes into multi-episode chunks up to
+BATCH-CHARS. RESULTS is in input order with cumulative :TOKENS and :COST.
+Failures other than deadline expirations requeue until ATTEMPTS is reached.
+The breaker trips after 2*CONCURRENCY consecutive errors, leaving untried items NIL."
   (let* ((items (coerce episodes 'vector))
          (n (length items))
          (results (make-array n :initial-element nil))
-         (tries (make-array n :initial-element 0))
          (spent (make-array n :initial-element 0))
          (spent-cost (make-array n :initial-element 0))
-         (queue (loop for i below n collect i))
+         (chunks (if (and batch-deriver (> batch-size 1))
+                     (partition-deriver-chunks items batch-size batch-chars)
+                     (loop for i below n collect (list i))))
+         (chunk-vec (coerce chunks 'vector))
+         (m (length chunk-vec))
+         (tries (make-array m :initial-element 0))
+         (queue (loop for c below m collect c))
          (streak 0)
          (breaker (* 2 (max 1 concurrency)))
          (lock (bordeaux-threads:make-lock "t2-deriver-queue")))
     (flet ((work ()
              (loop
-               (let ((i (bordeaux-threads:with-lock-held (lock)
+               (let ((c (bordeaux-threads:with-lock-held (lock)
                           (unless (>= streak breaker) (pop queue)))))
-                 (unless i (return))
-                 (let ((result (derive-one store deriver (aref items i))))
-                   (bordeaux-threads:with-lock-held (lock)
-                     (incf (aref tries i))
-                     (incf (aref spent i) (or (getf result :tokens) 0))
-                     (incf (aref spent-cost i) (or (getf result :cost) 0))
-                     (setf (aref results i) result)
-                     (if (getf result :error) (incf streak) (setf streak 0))
-                     ;; The worker that puts it back is still looping, so the
-                     ;; retry is picked up even when every other worker is done.
-                     (when (and (getf result :error)
-                                (not (getf result :timed-out))
-                                (not (getf result :incomplete))
-                                (< (aref tries i) attempts))
-                       (setf queue (append queue (list i))))))))))
-      (if (or (<= concurrency 1) (<= n 1))
+                 (unless c (return))
+                 (let ((indices (aref chunk-vec c)))
+                   (if (= (length indices) 1)
+                       (let* ((i (first indices))
+                              (result (derive-one store deriver (aref items i))))
+                         (bordeaux-threads:with-lock-held (lock)
+                           (incf (aref tries c))
+                           (incf (aref spent i) (or (getf result :tokens) 0))
+                           (incf (aref spent-cost i) (or (getf result :cost) 0))
+                           (setf (aref results i) result)
+                           (if (getf result :error) (incf streak) (setf streak 0))
+                           ;; The worker that puts it back is still looping, so the
+                           ;; retry is picked up even when every other worker is done.
+                           (when (and (getf result :error)
+                                      (not (getf result :timed-out))
+                                      (not (getf result :incomplete))
+                                      (< (aref tries c) attempts))
+                             (setf queue (append queue (list c))))))
+                       (multiple-value-bind (chunk-results chunk-error)
+                           (derive-chunk store batch-deriver deriver
+                                         (mapcar (lambda (i) (aref items i)) indices))
+                         (bordeaux-threads:with-lock-held (lock)
+                           (incf (aref tries c))
+                           (if chunk-error
+                               (let* ((k (length indices))
+                                      (tok-shares (split-integer-evenly
+                                                   (or (getf chunk-error :tokens) 0) k))
+                                      (cost-shares (split-integer-evenly
+                                                    (or (getf chunk-error :cost) 0) k)))
+                                 (loop for i in indices
+                                       for tok in tok-shares
+                                       for cost in cost-shares
+                                       do (incf (aref spent i) tok)
+                                          (incf (aref spent-cost i) cost)
+                                          (setf (aref results i) chunk-error))
+                                 (incf streak)
+                                 (when (and (not (getf chunk-error :timed-out))
+                                            (< (aref tries c) attempts))
+                                   (setf queue (append queue (list c)))))
+                               (progn
+                                 (loop for i in indices
+                                       for res in chunk-results
+                                       do (incf (aref spent i) (or (getf res :tokens) 0))
+                                          (incf (aref spent-cost i) (or (getf res :cost) 0))
+                                          (setf (aref results i) res))
+                                 (if (every (lambda (r) (getf r :error)) chunk-results)
+                                     (incf streak)
+                                     (setf streak 0))))))))))))
+      (if (or (<= concurrency 1) (<= m 1))
           (work)
           (mapc #'bordeaux-threads:join-thread
-                (loop repeat (min concurrency n)
+                (loop repeat (min concurrency m)
                       collect (bordeaux-threads:make-thread #'work :name "t2-deriver")))))
-    (loop for i below n
-          for result = (aref results i)
-          collect (and result
-                       (list* :tokens (aref spent i) :cost (aref spent-cost i)
-                              (alexandria:remove-from-plist
-                               result :tokens :cost))))))
+    (values
+     (loop for i below n
+           for result = (aref results i)
+           collect (and result
+                        (list* :tokens (aref spent i) :cost (aref spent-cost i)
+                               (alexandria:remove-from-plist
+                                result :tokens :cost))))
+     (>= streak breaker))))
 
 (defun apply-derivation (store episode generation-id parser-version now
                          assertions events)
@@ -568,9 +724,12 @@ another builder holds the lease, or :NO-DERIVER if *ASSERTION-DERIVER* is NIL."
                       (tokens 0) (cost 0) (truncated 0) (derived '())
                       (failure nil) (failure-note nil) (skipped 0))
                   ;; Derive concurrently, bill tokens upfront, then apply in episode order.
-                  ;; If >50% fail (outage), stop at the first failure so untried episodes retry next tick;
-                  ;; otherwise mark individual failed episodes derived with no writes so the batch progresses.
-                  (let ((results (derive-concurrently store episodes)))
+                  ;; Untried (NIL) slots from a tripped circuit breaker are never marked derived.
+                  ;; If >50% fail or the breaker tripped (outage), stop at the first failure so
+                  ;; outage-failed and untried episodes retry next tick; otherwise mark individual
+                  ;; failed episodes derived with no writes so the batch progresses.
+                  (multiple-value-bind (results breaker-tripped)
+                      (derive-concurrently store episodes)
                     (dolist (result results)
                       (incf tokens (or (getf result :tokens) 0))
                       (incf cost (or (getf result :cost) 0))
@@ -584,27 +743,34 @@ another builder holds the lease, or :NO-DERIVER if *ASSERTION-DERIVER* is NIL."
                                cost_used = cost_used + ?
                          WHERE id = ?"
                        (list tokens cost generation-id)))
-                    (let ((outage (> (* 2 (count-if (lambda (r)
-                                                      (or (null r) (getf r :error)))
-                                                    results))
-                                     (length results))))
+                    (let* ((untried-p (some #'null results))
+                           (breaker-outage-p
+                             (or untried-p
+                                 (and breaker-tripped
+                                      (> (* 2 (max 1 *t2-deriver-concurrency*))
+                                         +t2-deriver-attempts+))))
+                           (outage (or breaker-outage-p
+                                       (> (* 2 (count-if (lambda (r)
+                                                           (or (null r) (getf r :error)))
+                                                         results))
+                                          (length results)))))
                       (when outage
-                        (enchiridion.log:log-warn :memory "T2 generation ~D deriver outage detected (>50%% failures in batch of ~D)"
-                                                  generation-id (length results)))
+                        (enchiridion.log:log-warn
+                         :memory "T2 generation ~D deriver outage detected (~:[>50%% failures~;circuit breaker tripped~] in batch of ~D)"
+                         generation-id breaker-outage-p (length results)))
                       (loop for episode in episodes
                             for result in results
-                            for error = (or (null result) (getf result :error))
+                            for error = (and result (getf result :error))
                             do (cond
                                  (failure)
+                                 ((null result)
+                                  ;; Untried because the circuit breaker tripped; leave in remaining.
+                                  (setf failure (or failure-note "deriver circuit breaker tripped")))
                                  ((and error outage (not (getf result :incomplete)))
-                                  (setf failure
-                                        (or (getf result :error)
-                                            "the deriver returned nothing")))
+                                  (setf failure error))
                                  (error
                                   (unless failure-note
-                                    (setf failure-note
-                                          (or (getf result :error)
-                                              "the deriver returned nothing")))
+                                    (setf failure-note error))
                                   (incf skipped)
                                   (when (getf (apply-derivation store episode
                                                                 generation-id

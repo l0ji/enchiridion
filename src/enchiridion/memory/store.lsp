@@ -319,8 +319,8 @@ Rejects control characters and queries with no alphanumeric terms."
 
 ;;;; Opening and closing.
 
-(defparameter +schema-version+ 13
-  "Current schema version stored in PRAGMA user_version (v13: cache usage reporting).
+(defparameter +schema-version+ 15
+  "Current schema version stored in PRAGMA user_version (v15: belief status, retraction, and summary tree).
 Bumped whenever an existing table, column, or FTS tokenizer changes so OPEN-STORE
 runs the idempotent schema/column/index migration path.")
 
@@ -333,7 +333,14 @@ runs the idempotent schema/column/index migration path.")
     ("generations" "claim_ts" "INTEGER")
     ("episodes" "final_p" "INTEGER")
     ("usage" "cache_read_reported" "INTEGER NOT NULL DEFAULT 0")
-    ("usage" "cache_write_reported" "INTEGER NOT NULL DEFAULT 0"))
+    ("usage" "cache_write_reported" "INTEGER NOT NULL DEFAULT 0")
+    ("assertions" "belief_status" "TEXT NOT NULL DEFAULT 'supported'")
+    ("assertions" "retracted_p" "INTEGER NOT NULL DEFAULT 0")
+    ("summaries" "parent_id" "INTEGER")
+    ("summaries" "depth" "INTEGER NOT NULL DEFAULT 0")
+    ("summaries" "intent" "TEXT NOT NULL DEFAULT ''")
+    ("summaries" "use_count" "INTEGER NOT NULL DEFAULT 0")
+    ("summaries" "last_used_ts" "INTEGER"))
   "Columns added to an existing table after it shipped: table, column, type.
 CREATE TABLE IF NOT EXISTS never adds one to a table that exists, so
 ADD-MISSING-COLUMNS does.")
@@ -546,7 +553,7 @@ and runs idempotent schema/migration setup if needed. Applies MODE on new files.
 kept in sync with CONTEXT-KEY-FOR in the memory layer)."
   (format nil ",~A,~A" session (string-downcase (string channel))))
 
-(defun record-turn (store &key session (role "user") (body "") model
+(defun record-turn (store &key session (role "user") (body "") model (name "")
                               (channel :cli) (ts (get-universal-time)) final-p)
   "Scrub and insert one turn into EPISODES, returning it as a TURN-ROW.
 SESSION defaults to \"default\". FINAL-P is T (1) for final replies, 0 for tool-call
@@ -559,16 +566,17 @@ rounds, or NIL when unspecified."
         (role (scrubbed (normalise-role role)))
         (body (scrubbed body))
         (model (scrubbed (or model "")))
+        (name (scrubbed (or name "")))
         (channel (normalise-channel (scrubbed (string channel)))))
     (check-type model string)
     ;; Hold the lock across INSERT and LAST-ROW-ID so concurrent inserts cannot interleave.
     (with-store-lock (store)
       (exec store
             "INSERT INTO episodes
-               (session, role, body, model, ts, channel, provenance, authority,
+               (session, role, body, model, name, ts, channel, provenance, authority,
                 cue_type, depth, span, context_key, horizon,
                 source_turn_id, source_memory_id, final_p)
-               VALUES (?, ?, ?, ?, ?, ?,
+               VALUES (?, ?, ?, ?, ?, ?, ?,
                        CASE ? WHEN 'user' THEN 'owner'
                               WHEN 'assistant' THEN 'agent'
                               ELSE 'untrusted' END,
@@ -576,7 +584,7 @@ rounds, or NIL when unspecified."
                               WHEN 'assistant' THEN 3
                               ELSE 1 END,
                        'episodic', 0, '', ?, 2592000, NULL, NULL, ?)"
-            (list session role body model ts (string-downcase (string channel))
+            (list session role body model name ts (string-downcase (string channel))
                   role
                   role
                   (turn-context-key session channel)
@@ -749,6 +757,14 @@ and write harness block LABEL."
 Scanned and limited, because the harness writes this one."
   (store-checked-block store :session text))
 
+(defun constraints-block (store)
+  "Return the pinned constraints block from STORE, or \"\"."
+  (stored-block store "constraints"))
+
+(defun set-constraints-block (store text)
+  "Replace the pinned constraints block with TEXT and return it."
+  (store-checked-block store :constraints text))
+
 (declaim (ftype (function (store) string) ledger-block))
 
 (defun ledger-block (store)
@@ -813,6 +829,17 @@ Scanned and limited, because the harness writes this one."
   "Return ledger rows at or after SINCE, a universal time, oldest first."
   (check-type since integer)
   (usage-select store "WHERE ts >= ?" (list since) limit))
+
+(declaim (ftype (function (store &key (:limit integer)) list) recent-usage-rows))
+
+(defun recent-usage-rows (store &key (limit 200))
+  "Return up to LIMIT newest usage rows ordered chronologically (oldest first)."
+  (check-type limit (integer 1 *))
+  (nreverse
+   (query-rows store
+               (format nil "SELECT ~A FROM usage ORDER BY ts DESC, id DESC LIMIT ?"
+                       +usage-columns+)
+               (list limit))))
 
 ;;;; The ledger, summed.
 

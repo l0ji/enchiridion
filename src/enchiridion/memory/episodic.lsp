@@ -132,7 +132,9 @@ and return the number of statements executed."
   (provenance "untrusted" :type string)
   (cue-type "semantic" :type string)
   (schema-id nil :type (or null integer))
-  (run-id 0 :type integer))
+  (run-id 0 :type integer)
+  (belief-status "supported" :type string)
+  (retracted-p 0 :type integer))
 
 (defstruct (link (:constructor make-link
                               (&key (src-kind "episode") (src 0)
@@ -826,7 +828,8 @@ signals SCHEMA-ERROR if CUE has no searchable terms."
 
 (defparameter +assertion-candidate-columns+
   "a.id, a.subject, a.relation, a.object, a.polarity, a.valid_from, a.valid_to,
-   a.cue_type, a.episode_id, a.tx_to, e.session, e.context_key, e.ts,
+   a.cue_type, a.episode_id, a.tx_from, a.tx_to, a.belief_status, a.retracted_p,
+   e.session, e.context_key, e.ts,
    COALESCE(act.n_enc, eact.n_enc) AS n_enc,
    COALESCE(act.last_enc, eact.last_enc) AS last_enc,
    COALESCE(act.n_ret, eact.n_ret) AS n_ret,
@@ -860,6 +863,9 @@ episode's activation row via COALESCE when an assertion has no row of its own.")
           :cue-type (enchiridion.memory.store:field row "cue_type")
           :valid-from (enchiridion.memory.store:field row "valid_from")
           :valid-to (enchiridion.memory.store:field row "valid_to")
+          :tx-from (or (enchiridion.memory.store:field row "tx_from") 0)
+          :belief-status (or (enchiridion.memory.store:field row "belief_status") "supported")
+          :retracted-p (plusp (or (enchiridion.memory.store:field row "retracted_p") 0))
           :assertion (list :subject (enchiridion.memory.store:field row "subject")
                            :relation (enchiridion.memory.store:field row "relation")
                            :object (enchiridion.memory.store:field row "object"))
@@ -906,6 +912,7 @@ FTS routes. Restricts to live rows (tx_to IS NULL) in GENERATION."
                                      ON eact.kind = 'episode' AND eact.id = e.id
                              WHERE assertions_fts MATCH ? AND a.tx_to IS NULL
                                AND a.generation_id = ?
+                               AND a.belief_status NOT IN ('contradicted', 'stale')
                              ORDER BY rank LIMIT ?"
                        +assertion-candidate-columns+)
                :claim t)
@@ -919,9 +926,36 @@ FTS routes. Restricts to live rows (tx_to IS NULL) in GENERATION."
                                      ON eact.kind = 'episode' AND eact.id = e.id
                              WHERE episodes_fts MATCH ? AND a.tx_to IS NULL
                                AND a.generation_id = ?
+                               AND a.belief_status NOT IN ('contradicted', 'stale')
                              ORDER BY rank LIMIT ?"
                        +assertion-candidate-columns+)))
-      (mapcar (lambda (id) (gethash id by-id)) (nreverse order)))))
+      (let ((raw (mapcar (lambda (id) (gethash id by-id)) (nreverse order)))
+            (retracted-latest (make-hash-table :test #'equal)))
+        (dolist (cand raw)
+          (when (getf cand :retracted-p)
+            (let* ((a (getf cand :assertion))
+                   (key (cons (string-downcase (getf a :subject))
+                              (string-downcase (getf a :relation))))
+                   (tx (or (getf cand :tx-from) 0))
+                   (id (or (getf cand :id) 0))
+                   (prev (gethash key retracted-latest)))
+              (when (or (null prev)
+                        (> tx (car prev))
+                        (and (= tx (car prev)) (> id (cdr prev))))
+                (setf (gethash key retracted-latest) (cons tx id))))))
+        (remove-if (lambda (cand)
+                     (and (not (getf cand :retracted-p))
+                          (let* ((a (getf cand :assertion))
+                                 (key (cons (string-downcase (getf a :subject))
+                                            (string-downcase (getf a :relation))))
+                                 (latest (gethash key retracted-latest)))
+                            (when latest
+                              (let ((tx (or (getf cand :tx-from) 0))
+                                    (id (or (getf cand :id) 0)))
+                                (or (< tx (car latest))
+                                    (and (= tx (car latest))
+                                         (<= id (cdr latest)))))))))
+                   raw)))))
 
 (defun graph-for (store &key (limit *memory-graph-limit*) (kinds '("episode" "assertion")))
   "Return the link graph RETRIEVE walks: a hash table of node to out-links."
@@ -1442,6 +1476,16 @@ NIL when no deriver is installed (builder must not watermark un-derived
 episodes). TRUNCATED-P is T when the model's reply was cut off at the reply
 cap.")
 
+(defparameter *batch-assertion-deriver* nil
+  "Optional function (STORE EPISODES) -> list of per-episode result plists,
+packing multiple episodes into one model call to amortize prompt and reasoning
+overhead. Used by DERIVE-CONCURRENTLY when active for the current deriver.")
+
+(defparameter *batch-assertion-deriver-for* nil
+  "The *ASSERTION-DERIVER* function that *BATCH-ASSERTION-DERIVER* pairs with,
+so rebinding *ASSERTION-DERIVER* in tests never accidentally routes through a
+stale batch deriver.")
+
 (defun assertions-for-episode (store episode)
   "Derive (values ASSERTIONS CHANGE-EVENTS TRUNCATED-P) from EPISODE via
 *ASSERTION-DERIVER*, or (values NIL NIL NIL) when NIL. Derivers must attach
@@ -1467,4 +1511,6 @@ episode-id, character span, provenance, authority, and run-id."
    :provenance (enchiridion.memory.store:field row "provenance")
    :cue-type (enchiridion.memory.store:field row "cue_type")
    :schema-id (enchiridion.memory.store:field row "schema_id")
-   :run-id (enchiridion.memory.store:field row "run_id")))
+   :run-id (enchiridion.memory.store:field row "run_id")
+   :belief-status (or (enchiridion.memory.store:field row "belief_status") "supported")
+   :retracted-p (or (enchiridion.memory.store:field row "retracted_p") 0)))

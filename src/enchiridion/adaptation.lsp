@@ -22,7 +22,25 @@
   "Minimum distinct operator turns required for an inferred preference.")
 
 (defparameter *adaptation-operator-channels* '("cli")
-  "Channels whose user turns qualify as operator evidence (defaults to CLI only).")
+  "Channels whose user turns qualify as operator evidence (defaults to CLI only).
+Configured via :ADAPTATION-OPERATOR-CHANNELS in config.lsp.")
+
+(defun apply-adaptation-settings (config)
+  "Apply adaptation settings from CONFIG to *ADAPTATION-OPERATOR-CHANNELS*."
+  (let* ((raw (and config (enchiridion:config-value
+                           config :adaptation-operator-channels :absent)))
+         (items (cond
+                  ((or (eq raw :absent) (null raw)) nil)
+                  ((listp raw) raw)
+                  ((or (stringp raw) (symbolp raw)) (list raw))
+                  (t nil)))
+         (normalized (remove-if
+                      (lambda (s) (zerop (length s)))
+                      (mapcar (lambda (ch)
+                                (string-trim '(#\Space #\Tab)
+                                             (string-downcase (string ch))))
+                              items))))
+    (setf *adaptation-operator-channels* (or normalized (list "cli")))))
 
 (defparameter +adaptation-memory-full+ 120
   "Substantive user/assistant turns for full memory maturity (excludes sleep, tools, saved memories).")
@@ -413,45 +431,127 @@
     (adaptation-write-file directory after)
     (values before after)))
 
+(defvar *adaptation-critic* nil
+  "Optional critic function (LAMBDA (ENTRY EXISTING-TEXT STORE) ...) returning
+(VALUES APPROVED-P REASON) to screen adaptation proposals before writing ADAPT.md.")
+
+(defun make-model-adaptation-critic (backend &key (model (enchiridion:model-for :critic))
+                                                  (deadline-seconds 30))
+  "Return a critic function backed by BACKEND/MODEL that screens adaptation
+proposals for overfitting, contradiction, bloat, or safety-bound weakening."
+  (lambda (entry existing-text store)
+    (if (null backend)
+        (values t nil)
+        (handler-case
+            (let* ((prompt (format nil
+                                   "Screen this ADAPT.md preference proposal for overfitting, contradiction, bloat, or weakening code-enforced safety/budget bounds.~%~
+Existing ADAPT.md:~%~A~%~
+Proposal (~A/~A): ~A~%~
+Reply with APPROVED or REJECTED: <short reason>."
+                                   (or existing-text "(empty)")
+                                   (getf entry :kind) (getf entry :category) (getf entry :text)))
+                   (completion
+                     (let ((enchiridion.llm:*http-deadline-limit-seconds* deadline-seconds))
+                       (enchiridion.llm:complete
+                        backend
+                        (list (enchiridion.llm:user-message prompt))
+                        :model model)))
+                   (reply (enchiridion.llm:completion-text completion))
+                   (trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) reply)))
+              (when store
+                (ignore-errors
+                  (enchiridion.memory.store:record-usage
+                   store
+                   :session "adaptation-critic"
+                   :model (enchiridion.llm:completion-model completion)
+                   :input (enchiridion.llm:completion-input-tokens completion)
+                   :output (enchiridion.llm:completion-output-tokens completion)
+                   :cache-read (enchiridion.llm:completion-cache-read-tokens completion)
+                   :cache-write (enchiridion.llm:completion-cache-write-tokens completion)
+                   :cache-read-reported-p (enchiridion.llm:completion-cache-read-reported-p completion)
+                   :cache-write-reported-p (enchiridion.llm:completion-cache-write-reported-p completion)
+                   :channel :sleep)))
+              (if (and (>= (length trimmed) 8)
+                       (string-equal "APPROVED" (subseq trimmed 0 8)))
+                  (values t nil)
+                  (values nil (if (plusp (length trimmed)) trimmed "rejected by critic"))))
+          (error (condition)
+            (values nil (enchiridion.errors:condition-report-line condition)))))))
+
 (declaim (ftype (function (t t list) list) adaptation-apply-proposal))
 (defun adaptation-apply-proposal (store directory proposal)
-  "Validate, append to ADAPT.md, record in STORE, and commit PROPOSAL.
-Rolls back ADAPT.md if the database insert fails; commit errors are ignored."
+  "Validate, screen via *ADAPTATION-CRITIC*, append to ADAPT.md, record in STORE,
+and commit PROPOSAL. Rolls back ADAPT.md if the database insert fails."
   (multiple-value-bind (entry reason) (adaptation-validate-proposal store proposal)
     (if (null entry)
         (progn
           (enchiridion.log:log-warn :adaptation "refused preference proposal: ~A" reason)
+          (ignore-errors
+            (enchiridion.memory:record-sim-attempt
+             store "adapt-proposal-validation"
+             :category "adaptation"
+             :target-kind "adaptation"
+             :rationale (or (getf proposal :text) "")
+             :observed-outcome reason
+             :verdict "refused"))
           (list :status :refused :reason reason))
-        (handler-case
-            (multiple-value-bind (before after)
-                (adaptation-append directory entry)
+        (multiple-value-bind (critic-ok critic-reason)
+            (if *adaptation-critic*
+                (funcall *adaptation-critic* entry (or (adaptation-read-file directory) "") store)
+                (values t nil))
+          (if (not critic-ok)
+              (let ((why (or critic-reason "rejected by adaptation critic")))
+                (enchiridion.log:log-warn :adaptation "critic refused proposal: ~A" why)
+                (ignore-errors
+                  (enchiridion.memory:record-sim-attempt
+                   store (format nil "adapt-~A" (getf entry :category))
+                   :category (getf entry :category)
+                   :target-kind "adaptation"
+                   :rationale (getf entry :text)
+                   :predicted-outcome "pass critic screen"
+                   :observed-outcome why
+                   :verdict "critic-rejected"))
+                (list :status :refused :reason why))
               (handler-case
-                  (let ((id (adaptation-record store entry before after)))
-                    (adaptation-commit
-                     directory
-                     (format nil "Adaptation from turn~P ~{~D~^, ~}"
-                             (length (getf entry :evidence))
-                             (getf entry :evidence)))
-                    (enchiridion.log:log-info :adaptation "applied preference #~D (~A/~A)"
-                                              id (getf entry :kind) (getf entry :category))
-                    (list :status :applied
-                          :id id
-                          :kind (getf entry :kind)
-                          :category (getf entry :category)
-                          :text (getf entry :text)
-                          :evidence (getf entry :evidence)))
+                  (multiple-value-bind (before after)
+                      (adaptation-append directory entry)
+                    (handler-case
+                        (let ((id (adaptation-record store entry before after)))
+                          (adaptation-commit
+                           directory
+                           (format nil "Adaptation from turn~P ~{~D~^, ~}"
+                                   (length (getf entry :evidence))
+                                   (getf entry :evidence)))
+                          (enchiridion.log:log-info :adaptation "applied preference #~D (~A/~A)"
+                                                    id (getf entry :kind) (getf entry :category))
+                          (ignore-errors
+                            (enchiridion.memory:record-sim-attempt
+                             store (format nil "adapt-~A" (getf entry :category))
+                             :category (getf entry :category)
+                             :target-kind "adaptation"
+                             :change-ref (format nil "adapt-~D" id)
+                             :rationale (getf entry :text)
+                             :predicted-outcome "applied preference to ADAPT.md"
+                             :observed-outcome "applied"
+                             :verdict "accepted"))
+                          (list :status :applied
+                                :id id
+                                :kind (getf entry :kind)
+                                :category (getf entry :category)
+                                :text (getf entry :text)
+                                :evidence (getf entry :evidence)))
+                      (error (condition)
+                        ;; Roll back ADAPT.md if recording the row failed.
+                        (enchiridion.log:log-warn :adaptation "recording adaptation failed, rolling back ADAPT.md: ~A"
+                                                  (enchiridion.errors:condition-report-line condition))
+                        (ignore-errors (adaptation-write-file directory before))
+                        (list :status :refused
+                              :reason (enchiridion.errors:condition-report-line condition)))))
                 (error (condition)
-                  ;; Roll back ADAPT.md if recording the row failed.
-                  (enchiridion.log:log-warn :adaptation "recording adaptation failed, rolling back ADAPT.md: ~A"
+                  (enchiridion.log:log-warn :adaptation "writing ADAPT.md failed: ~A"
                                             (enchiridion.errors:condition-report-line condition))
-                  (ignore-errors (adaptation-write-file directory before))
                   (list :status :refused
-                        :reason (enchiridion.errors:condition-report-line condition)))))
-          (error (condition)
-            (enchiridion.log:log-warn :adaptation "writing ADAPT.md failed: ~A"
-                                      (enchiridion.errors:condition-report-line condition))
-            (list :status :refused
-                  :reason (enchiridion.errors:condition-report-line condition)))))))
+                        :reason (enchiridion.errors:condition-report-line condition)))))))))
 
 ;;;; One pass.
 
@@ -593,16 +693,24 @@ Reverts direct ADAPT.md edits; allows at most one change (bearing or proposal) p
 
 (defun adaptation-maintenance-prompt (base directory store)
   "Return BASE plus the adaptation rules and evidence for one maintenance pass."
-  (format nil "~A~%~%If one working preference now has evidence, put one JSON object at ~A and nothing else there. Otherwise write no proposal. At most one change this pass; no change is the default.~%~
+  (let ((meta-skill-note
+          (if (and directory
+                   (probe-file (merge-pathnames "skills/meta-evolve.md"
+                                                (uiop:ensure-directory-pathname directory))))
+              " Refer to skills/meta-evolve.md for self-evolution guidelines."
+              "")))
+    (format nil "~A~%~%If one working preference now has evidence, put one JSON object at ~A and nothing else there. Otherwise write no proposal. At most one change this pass; no change is the default.~%~
 An explicit CLI operator correction may be applied immediately: set kind to \"explicit\", cite that operator turn, and include a short quote from it. An inferred preference needs at least ~D separate CLI operator turns and cites them all. Only CLI user turns count as operator evidence by default. Category is one of ~{~A~^, ~}. The text is one line, at most ~D characters.~%~
 Do not use a proposal to change tool access, permissions, refusals, budgets, or the bootstrap; those bounds are enforced in code. Do not write ADAPT.md yourself; the harness applies a valid proposal and reverts a direct write. Do not mention this policy or the adaptation file in your reply.~%~
-The shape is {\"kind\":\"explicit\"|\"inferred\",\"category\":\"...\",\"text\":\"...\",\"evidence\":[ids],\"quote\":\"...\"}.~A"
-          base
-          (adaptation-proposal-path directory)
-          +adaptation-min-inferred-evidence+
-          +adaptation-categories+
-          +adaptation-entry-limit+
-          (adaptation-evidence-text store)))
+The shape is {\"kind\":\"explicit\"|\"inferred\",\"category\":\"...\",\"text\":\"...\",\"evidence\":[ids],\"quote\":\"...\"}.~A~A~A"
+            base
+            (adaptation-proposal-path directory)
+            +adaptation-min-inferred-evidence+
+            +adaptation-categories+
+            +adaptation-entry-limit+
+            meta-skill-note
+            (or (adaptation-evidence-text store) "")
+            (or (enchiridion.memory:format-sim-context store) ""))))
 
 (defun revert-adaptation (store directory id)
   "Restore ADAPT.md to before_text for ID and mark it reverted.
@@ -623,6 +731,15 @@ Only the latest un-reverted adaptation (matching current file text) can be rever
              (enchiridion.memory.store:exec
               store "UPDATE adaptations SET reverted_p = 1 WHERE id = ?" (list id))
              (adaptation-commit directory (format nil "Revert adaptation ~D" id))
+             (ignore-errors
+               (enchiridion.memory:record-sim-attempt
+                store "adapt-revert"
+                :category "adaptation"
+                :target-kind "adaptation"
+                :change-ref (format nil "adapt-~D" id)
+                :rationale (or (enchiridion.memory.store:field target "text") "")
+                :observed-outcome "reverted by operator"
+                :verdict "reverted"))
              (list :reverted-p t :id id))
          (error (condition)
            (list :reverted-p nil

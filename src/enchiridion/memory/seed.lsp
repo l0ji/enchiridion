@@ -362,16 +362,29 @@ calls one with no arguments.\"
 "
   "The initial runtime state.")
 
+(defparameter +meta-evolve-skill+
+  "# Meta-Evolve Protocol
+
+Follow these steps whenever extending or adjusting the harness:
+1. Check Self-Improvement Memory (`SIM`) and `memory sim` before proposing changes so failed fixes are not repeated.
+2. Inspect `detect-tool-friction` and `detect-repeated-tool-chains` signals to target tools with high error rates or repeated multi-step chains worth compiling into procedures or composite tools.
+3. Prefer `:visibility :lazy` with descriptive `:tags` on specialized `define-plugin` / `define-subagent-plugin` tools so default schema tokens stay minimal; activate on demand with `discover-tools`.
+4. Author packaged plugins under `tools/<pkg>/plugin.lsp` or `skills/<pkg>/plugin.lsp` with `:self-test` and verify via `verify-directory` before `load-generation`.
+5. Keep `ADAPT.md` concise and evidence-backed; never weaken safety or budget boundaries.
+"
+  "Self-evolution protocol skill.")
+
 (defparameter *seed-templates*
-  '(("GUIDE.md"                   :kind :markdown :contents +guide+        :description "operator walkthrough")
-    ("SOUL.md"                    :kind :markdown :contents +soul+         :description "identity")
-    ("OPERATOR.md"                :kind :markdown :contents +operator+     :description "who it works for")
-    ("WORLD.md"                   :kind :markdown :contents +world+        :description "the environment")
-    ("ADAPT.md"                   :kind :markdown :contents +adapt+        :description "bearing and learned preferences")
-    ("BOOTSTRAP.md"               :kind :markdown :contents +bootstrap+    :description "first steps")
-    ("skills/example-welcome.lsp"  :kind :lisp     :contents +example-skill+ :description "example skill")
-    ("tools/example-echo.lsp"      :kind :lisp     :contents +example-tool+ :description "example tool")
-    ("state.json"                 :kind :json     :contents +initial-state+ :description "runtime state"))
+  '(("GUIDE.md"                   :kind :markdown :contents +guide+             :description "operator walkthrough")
+    ("SOUL.md"                    :kind :markdown :contents +soul+              :description "identity")
+    ("OPERATOR.md"                :kind :markdown :contents +operator+          :description "who it works for")
+    ("WORLD.md"                   :kind :markdown :contents +world+             :description "the environment")
+    ("ADAPT.md"                   :kind :markdown :contents +adapt+             :description "bearing and learned preferences")
+    ("BOOTSTRAP.md"               :kind :markdown :contents +bootstrap+         :description "first steps")
+    ("skills/example-welcome.lsp" :kind :lisp     :contents +example-skill+     :description "example skill")
+    ("skills/meta-evolve.md"      :kind :markdown :contents +meta-evolve-skill+ :description "self-evolution protocol")
+    ("tools/example-echo.lsp"     :kind :lisp     :contents +example-tool+      :description "example tool")
+    ("state.json"                 :kind :json     :contents +initial-state+     :description "runtime state"))
   "Files written by init: name, kind, template contents, and status description.")
 
 (defparameter *seed-subdirectories* '("skills" "tools")

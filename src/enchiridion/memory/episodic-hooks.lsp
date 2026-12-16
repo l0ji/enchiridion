@@ -269,12 +269,45 @@ a shorter prefix for ranking)."
                       (setf (getf item :body) body))))))))
         rows)))
 
-(defun select-pack-rows (store cue ranked)
+(defun row-scope-compatible-p (row channel)
+  "Return T when ROW is compatible with CHANNEL under applicability gating."
+  (let* ((item (getf row :item))
+         (kind (getf item :kind)))
+    (cond
+      ((null channel) t)
+      ((equal kind "assertion") t)
+      ((string= (or (getf item :role) "") "memory") t)
+      (t
+       (let ((ctx (getf item :context))
+             (chan (string-downcase (string channel))))
+         (or (null ctx)
+             (and (listp ctx) (member chan ctx :test #'string=))))))))
+
+(defun filter-applicable-rows (rows &key channel
+                                         (min-score *memory-min-pack-score*)
+                                         (scope-filter-p *memory-scope-filter-p*))
+  "Drop rows below MIN-SCORE or incompatible with CHANNEL when SCOPE-FILTER-P is set."
+  (remove-if-not
+   (lambda (row)
+     (let ((score (or (getf row :score) 0.0)))
+       (and (>= score (or min-score 0.0))
+            (or (not scope-filter-p)
+                (row-scope-compatible-p row channel)))))
+   rows))
+
+(defun select-pack-rows (store cue ranked &key channel)
   "Return final pack rows and the pre-cut reranked order."
-  (let* ((rows (rerank-rows ranked cue))
+  (let* ((filtered (filter-applicable-rows ranked :channel channel))
+         (rows (rerank-rows filtered cue))
          (k (parameter :top-k *memory-parameters*)))
     (values (refresh-pack-bodies store (pack-rows store (subseq rows 0 (min k (length rows)))))
             rows)))
+
+(defun assertion-epistemic-prefix (item)
+  "Return an explicit epistemic tag for retracted or hypothesized assertions."
+  (cond ((getf item :retracted-p) "[retracted] ")
+        ((string= (or (getf item :belief-status) "") "hypothesized") "[hypothesis] ")
+        (t "")))
 
 (defun render-pack (rows &key (budget *memory-pack-chars*) cue)
   "Render ROWS as prompt text within BUDGET characters, returning (VALUES text included-rows)
@@ -286,10 +319,13 @@ or NIL. Claims under an episode are drawn from remaining budget after primary re
            (lines '()))
       (dolist (row rows)
         (let* ((item (getf row :item))
+               (prefix (if (equal (getf item :kind) "assertion")
+                           (assertion-epistemic-prefix item)
+                           ""))
                (text (pack-line-text (or (getf item :body) "") cue-tokens))
                ;; Explicit leading newline so it is charged to the budget.
-               (line (format nil "~%[ref ~A] ~@[(~A) ~]~A"
-                             (pack-ref row) (pack-line-header item) text)))
+               (line (format nil "~%[ref ~A] ~@[(~A) ~]~A~A"
+                             (pack-ref row) (pack-line-header item) prefix text)))
           (when (> (+ used (length line)) budget)
             (return))
           (push (cons row line) lines)
@@ -299,7 +335,8 @@ or NIL. Claims under an episode are drawn from remaining budget after primary re
         (let ((subs (make-hash-table :test #'eq)))
           (dolist (entry lines)
             (dolist (claim (getf (car entry) :claims))
-              (let ((sub (format nil "~%  [ref assertion-~A] ~A" (getf claim :id)
+              (let ((sub (format nil "~%  [ref assertion-~A] ~A~A" (getf claim :id)
+                                 (assertion-epistemic-prefix claim)
                                  (pack-line-text (or (getf claim :body) "")
                                                  cue-tokens))))
                 (when (<= (+ used (length sub)) budget)
@@ -328,6 +365,45 @@ or NIL. Claims under an episode are drawn from remaining budget after primary re
                              copy)
                            row)))
                    lines)))))))
+
+(defun recall-summary-children (store node-id &key (limit 10))
+  "Return child summary nodes and source episodes for summary NODE-ID,
+incrementing use_count/last_used_ts on the node and activation.n_ret on episodes."
+  (when (and store (integerp node-id) (plusp node-id))
+    (let ((node (first (enchiridion.memory.store:query-rows
+                        store "SELECT * FROM summaries WHERE id = ?"
+                        (list node-id))))
+          (now (get-universal-time)))
+      (when node
+        (enchiridion.memory.store:exec
+         store
+         "UPDATE summaries SET use_count = use_count + 1, last_used_ts = ? WHERE id = ?"
+         (list now node-id))
+        (let* ((children (enchiridion.memory.store:query-rows
+                          store
+                          "SELECT id, depth, intent, body, use_count FROM summaries
+                            WHERE parent_id = ? ORDER BY id ASC LIMIT ?"
+                          (list node-id limit)))
+               (raw-ids (remove-if
+                         #'null
+                         (mapcar (lambda (s) (ignore-errors (parse-integer s)))
+                                 (uiop:split-string
+                                  (or (enchiridion.memory.store:field node "source_episode_ids") "")
+                                  :separator '(#\,)))))
+               (episodes (when raw-ids
+                           (enchiridion.memory.store:query-rows
+                            store
+                            (format nil "SELECT id, role, body, ts FROM episodes
+                                          WHERE id IN (~{~D~^,~}) ORDER BY id ASC LIMIT ?"
+                                    raw-ids)
+                            (list limit)))))
+          (dolist (ep episodes)
+            (enchiridion.memory.store:exec
+             store
+             "UPDATE activation SET n_ret = n_ret + 1, last_ret = ?
+               WHERE kind = 'episode' AND id = ?"
+             (list now (enchiridion.memory.store:field ep "id"))))
+          (list :node node :children children :episodes episodes))))))
 
 (defun record-retrieval (store &key cue cue-terms predicted pack-refs
                                   (generation-id 0) (ts (get-universal-time)))
@@ -480,7 +556,8 @@ GENERATION is :LIVE (default), a specific generation id, or NIL (episodes only).
                                           (parameter :rerank-pool *memory-parameters*))
                                      (parameter :top-k *memory-parameters*)))))
               (when rows
-                (multiple-value-bind (selected reranked) (select-pack-rows store text rows)
+                (multiple-value-bind (selected reranked)
+                    (select-pack-rows store text rows :channel channel)
                   (multiple-value-bind (pack included) (render-pack selected :cue text)
                     ;; Skip logging if nothing fit past the header.
                     (when pack
@@ -534,7 +611,7 @@ private path. Tests bind it to keep scratch out of the working directory.")
 (defparameter +retrieval-capture-queue-limit+ 64
   "Captures that may wait for the writer before the oldest is dropped.")
 
-(defparameter +retrieval-capture-version+ 2
+(defparameter +retrieval-capture-version+ 3
   "The record shape version written into each capture line.")
 
 (defparameter +retrieval-capture-file-max-bytes+ (* 2 1024 1024)
@@ -636,16 +713,81 @@ An existing path is checked as it is; its mode is never changed."
                (private-capture-directory-p directory))
            (error () nil))))))
 
-(defun retrieval-capture-line (text retrieval-id session channel db now ranking)
-  "Return one JSON line holding TEXT and its retrieval metadata."
+(defvar *retrieval-capture-last-hashes* (make-hash-table :test #'equal)
+  "Last entry_hash written per capture path for hash-chaining.")
+
+(defun capture-entry-digest (prev-hash event id ts text
+                             &key provenance authority session channel db)
+  "Return the SHA-256 hex digest binding PREV-HASH, EVENT, ID, TS, TEXT,
+and audit metadata (PROVENANCE, AUTHORITY, SESSION, CHANNEL, DB) when present."
+  (ironclad:byte-array-to-hex-string
+   (ironclad:digest-sequence
+    :sha256 (sb-ext:string-to-octets
+             (format nil "~A:~A:~D:~D:~A:~A:~A:~A:~A:~A"
+                     (or prev-hash "genesis")
+                     (or event "retrieval")
+                     (or id 0)
+                     (or ts 0)
+                     (or provenance "")
+                     (or authority "")
+                     (or session "")
+                     (or channel "")
+                     (or db "")
+                     (or text ""))
+             :external-format :utf-8))))
+
+(defun last-capture-hash-for-path (path)
+  "Return the last known entry_hash for PATH, reading the tail if uncached."
+  (let* ((key (namestring path))
+         (cached (gethash key *retrieval-capture-last-hashes*)))
+    (or cached
+        (let ((tail (or (car (last (capture-tail-lines path 8192)))
+                        (car (last (capture-tail-lines
+                                    path (+ +retrieval-capture-line-max-bytes+ 1024)))))))
+          (or (when tail
+                (handler-case
+                    (let ((obj (com.inuoe.jzon:parse tail)))
+                      (and (hash-table-p obj) (gethash "entry_hash" obj)))
+                  (error () nil)))
+              "genesis")))))
+
+(defun chain-capture-line (line prev-hash)
+  "Return (VALUES chained-json-line entry-hash) by adding prev_hash and entry_hash."
+  (let ((obj (com.inuoe.jzon:parse line)))
+    (if (not (hash-table-p obj))
+        (values line prev-hash)
+        (let* ((event (or (gethash "event" obj) "retrieval"))
+               (id (or (gethash "id" obj) 0))
+               (ts (or (gethash "ts" obj) 0))
+               (text (or (gethash "text" obj) ""))
+               (provenance (gethash "provenance" obj))
+               (authority (gethash "authority" obj))
+               (session (gethash "session" obj))
+               (channel (gethash "channel" obj))
+               (db (gethash "db" obj))
+               (entry-hash (capture-entry-digest
+                            prev-hash event id ts text
+                            :provenance provenance :authority authority
+                            :session session :channel channel :db db)))
+          (setf (gethash "prev_hash" obj) prev-hash
+                (gethash "entry_hash" obj) entry-hash)
+          (values (com.inuoe.jzon:stringify obj) entry-hash)))))
+
+(defun retrieval-capture-line (text retrieval-id session channel db now ranking
+                               &key (event "retrieval") (provenance "untrusted")
+                                    (authority 1))
+  "Return one JSON line holding TEXT and its retrieval/transfer metadata."
   (let ((object (make-hash-table :test #'equal)))
     (setf (gethash "version" object) +retrieval-capture-version+
+          (gethash "event" object) (or event "retrieval")
           (gethash "id" object) (or retrieval-id 0)
           (gethash "db" object) (or db "")
           (gethash "ts" object) now
           (gethash "session" object) (or session "")
           (gethash "channel" object)
           (if channel (string-downcase (string channel)) "")
+          (gethash "provenance" object) (or provenance "untrusted")
+          (gethash "authority" object) (or authority 1)
           (gethash "chars" object) (length text)
           (gethash "text" object) text)
     (when ranking (setf (gethash "ranking" object) ranking))
@@ -765,15 +907,28 @@ Return T only when the line was written."
          (key (namestring path))
          (max-entries (retrieval-capture-item-max-entries item))
          (max-bytes (retrieval-capture-item-max-bytes item))
-         (count (gethash key *retrieval-capture-counts*)))
+         (count (gethash key *retrieval-capture-counts*))
+         (prev-hash (last-capture-hash-for-path path)))
     (unless count
       (when (>= (hash-table-count *retrieval-capture-counts*)
                 +retrieval-capture-counts-limit+)
         (clrhash *retrieval-capture-counts*))
       (setf count (capture-file-line-count path max-bytes)
             (gethash key *retrieval-capture-counts*) count))
-    (unless (write-retrieval-capture-line path (retrieval-capture-item-line item))
-      (return-from store-retrieval-capture nil))
+    (multiple-value-bind (chained-line entry-hash)
+        (chain-capture-line (retrieval-capture-item-line item) prev-hash)
+      (when (> (length (enchiridion.compat:encode-utf8 chained-line))
+               +retrieval-capture-line-max-bytes+)
+        (enchiridion.log:log-debug
+         :memory "retrieval capture skipped: the chained JSON line is too large")
+        (return-from store-retrieval-capture nil))
+      (unless (write-retrieval-capture-line path chained-line)
+        (return-from store-retrieval-capture nil))
+      (when (and (not (nth-value 1 (gethash key *retrieval-capture-last-hashes*)))
+                 (>= (hash-table-count *retrieval-capture-last-hashes*)
+                     +retrieval-capture-counts-limit+))
+        (clrhash *retrieval-capture-last-hashes*))
+      (setf (gethash key *retrieval-capture-last-hashes*) entry-hash))
     (incf count)
     (when (or (> count max-entries)
               (> (or (capture-file-size path) 0) max-bytes))
@@ -804,18 +959,11 @@ Return T only when the line was written."
           (setf *retrieval-capture-writing-p* nil)
           (bordeaux-threads:condition-notify *retrieval-capture-drained*))))))
 
-(declaim (ftype (function (string &key (:retrieval-id t) (:session t)
-                                    (:channel t) (:directory t) (:db t)
-                                     (:now t) (:ranking (or null hash-table)))
-                            boolean)
-                 capture-retrieval-block))
-
-(defun capture-retrieval-block (text &key retrieval-id session channel directory
-                                        db (now (get-universal-time)) ranking)
-  "Queue TEXT, a turn's exact scrubbed retrieval block, when capture is enabled.
-Returns T when queued. Never signals and never touches a provider. Capture is
-refused as root, in a directory this process does not own, and through a
-symlink or a file that is not private."
+(defun queue-capture-entry (text &key id session channel directory db
+                                   (now (get-universal-time)) ranking
+                                   (event "retrieval") (provenance "untrusted")
+                                   (authority 1))
+  "Scrub TEXT, format a capture JSON line, and queue it for background writing."
   (when (and *retrieval-capture-p*
              (stringp text) (plusp (length text))
              (capture-allowed-p)
@@ -832,9 +980,11 @@ symlink or a file that is not private."
                  :memory "retrieval capture skipped: the block is too large")
                 nil)
               (let ((line (retrieval-capture-line
-                            safe-text retrieval-id session channel db now ranking)))
+                           safe-text id session channel db now ranking
+                           :event event :provenance provenance
+                           :authority authority)))
                 (if (> (length (enchiridion.compat:encode-utf8 line))
-                       +retrieval-capture-line-max-bytes+)
+                       (max 0 (- +retrieval-capture-line-max-bytes+ 200)))
                     (progn
                       (enchiridion.log:log-debug
                        :memory "retrieval capture skipped: the JSON line is too large")
@@ -862,6 +1012,84 @@ symlink or a file that is not private."
         (enchiridion.log:log-warn :memory "retrieval capture was not queued: ~A"
                                   condition)
         nil))))
+
+(declaim (ftype (function (string &key (:retrieval-id t) (:session t)
+                                    (:channel t) (:directory t) (:db t)
+                                     (:now t) (:ranking (or null hash-table)))
+                            boolean)
+                 capture-retrieval-block))
+
+(defun capture-retrieval-block (text &key retrieval-id session channel directory
+                                        db (now (get-universal-time)) ranking)
+  "Queue TEXT, a turn's exact scrubbed retrieval block, when capture is enabled.
+Returns T when queued. Never signals and never touches a provider. Capture is
+refused as root, in a directory this process does not own, and through a
+symlink or a file that is not private."
+  (queue-capture-entry text :id retrieval-id :session session :channel channel
+                            :directory directory :db db :now now :ranking ranking
+                            :event "retrieval" :provenance "untrusted"
+                            :authority 1))
+
+(defun record-transfer-audit (event text &key id session channel directory db
+                                         (now (get-universal-time))
+                                         (provenance "trusted")
+                                         (authority 1) ranking)
+  "Queue a hash-chained transfer audit EVENT (e.g. \"compaction\", \"memory_write\",
+\"rollback\") with scrubbed TEXT when capture is enabled."
+  (queue-capture-entry text :id id :session session :channel channel
+                            :directory directory :db db :now now :ranking ranking
+                            :event (or event "transfer")
+                            :provenance provenance :authority authority))
+
+(defun verify-capture-chain (path)
+  "Verify hash-chain integrity of v3 capture records in PATH.
+Tolerates legacy v2 lines lacking entry_hash. Returns (VALUES T COUNT) on success,
+or (VALUES NIL LINE-NUMBER-OR-REASON) on tampering or I/O error."
+  (let ((size (capture-file-size path)))
+    (unless (and size (<= size +retrieval-capture-file-max-bytes+))
+      (return-from verify-capture-chain (values nil :unreadable)))
+    (handler-case
+        (with-open-file (stream path :direction :input :external-format :utf-8
+                                     :if-does-not-exist nil)
+          (unless stream
+            (return-from verify-capture-chain (values nil :missing)))
+          (let ((expected-prev nil)
+                (verified 0))
+            (loop for line = (read-line stream nil nil)
+                  for lineno from 1
+                  while line
+                  for obj = (ignore-errors (com.inuoe.jzon:parse line))
+                  do (unless (hash-table-p obj)
+                       (return-from verify-capture-chain (values nil lineno)))
+                     (let ((version (gethash "version" obj))
+                           (prev-hash (gethash "prev_hash" obj))
+                           (entry-hash (gethash "entry_hash" obj)))
+                       (when (or (and (integerp version) (>= version 3))
+                                 entry-hash)
+                         (unless (and (stringp prev-hash)
+                                      (stringp entry-hash)
+                                      (or (null expected-prev)
+                                          (string= prev-hash expected-prev)))
+                           (return-from verify-capture-chain (values nil lineno)))
+                         (let* ((event (or (gethash "event" obj) "retrieval"))
+                                (id (or (gethash "id" obj) 0))
+                                (ts (or (gethash "ts" obj) 0))
+                                (text (or (gethash "text" obj) ""))
+                                (provenance (gethash "provenance" obj))
+                                (authority (gethash "authority" obj))
+                                (session (gethash "session" obj))
+                                (channel (gethash "channel" obj))
+                                (db (gethash "db" obj))
+                                (computed (capture-entry-digest
+                                           prev-hash event id ts text
+                                           :provenance provenance :authority authority
+                                           :session session :channel channel :db db)))
+                           (unless (string= entry-hash computed)
+                             (return-from verify-capture-chain (values nil lineno))))
+                         (setf expected-prev entry-hash)
+                         (incf verified))))
+            (values t verified)))
+      (error () (values nil :error)))))
 
 (defun flush-retrieval-captures (&key (timeout 5))
   "Wait until every queued capture is written, or TIMEOUT seconds pass.

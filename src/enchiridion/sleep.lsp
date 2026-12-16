@@ -22,11 +22,11 @@
   "Standing prompt for idle proactive check-in passes.")
 
 (defparameter +compaction-brief+
-  "You compact an agent's session memory. You are given the previous summary and the most recent turns. Answer with the new session block only: plain prose, no headings, at most four hundred characters, about what the agent is doing and what it has learned."
+  "You are compacting your own session memory. Given your previous summary and the newest turns, write the updated session block in first person from your as-of vantage: plain prose, no headings, at most four hundred characters, preserving concrete file paths, exact values, decisions, unresolved questions, and active operator asks."
   "System brief for incremental session compaction (replaces personality blocks).")
 
 (defparameter +rebase-brief+
-  "You rebuild an agent's session memory from its recent transcript alone. You are given only the raw turns, not any earlier summary. Answer with the new session block only: plain prose, no headings, at most four hundred characters, about what the agent is doing and what it has learned."
+  "You are rebuilding your own session memory from your recent transcript alone, with no earlier summary. Write the new session block in first person from your as-of vantage: plain prose, no headings, at most four hundred characters, preserving concrete file paths, exact values, decisions, unresolved questions, and active operator asks."
   "System brief for session rebase compaction (rebuilds from raw turns without prior summary).")
 
 (defparameter +characters-per-token+ 4
@@ -137,6 +137,113 @@ Shares LOCK with the operator agent to serialize store and workspace writes."
                           list)
                 run-sleep-pass))
 
+(defun tool-error-body-p (body)
+  "Return T when tool episode BODY indicates a tool or schema error."
+  (and (stringp body)
+       (let ((lower (string-downcase body)))
+         (or (search "error:" lower)
+             (search "tool-error" lower)
+             (search "schema-error" lower)))))
+
+(defun detect-tool-friction (store &key (min-failures 3) (limit 500))
+  "Scan up to LIMIT recent tool episodes in STORE for tools with >= MIN-FAILURES errors.
+Records deduplicated SIM attempts for flagged tools when new failures occur and
+returns sorted (:tool :calls :failures :rate) plists."
+  (when store
+    (let ((rows (enchiridion.memory.store:query-rows
+                 store
+                 "SELECT id, name, body FROM episodes
+                   WHERE role = 'tool' AND name <> ''
+                   ORDER BY id DESC LIMIT ?"
+                 (list limit)))
+          (stats (make-hash-table :test #'equal))
+          (flagged '()))
+      (dolist (row rows)
+        (let* ((id (or (enchiridion.memory.store:field row "id") 0))
+               (name (enchiridion.memory.store:field row "name"))
+               (body (or (enchiridion.memory.store:field row "body") ""))
+               (entry (or (gethash name stats)
+                          (setf (gethash name stats) (vector 0 0 0)))))
+          (incf (aref entry 0))
+          (when (tool-error-body-p body)
+            (incf (aref entry 1))
+            (when (> id (aref entry 2))
+              (setf (aref entry 2) id)))))
+      (maphash
+       (lambda (name counts)
+         (let ((total (aref counts 0))
+               (fails (aref counts 1))
+               (max-fail-id (aref counts 2)))
+           (when (>= fails min-failures)
+             (let* ((rate (if (plusp total) (/ (float fails) total) 0.0))
+                    (slug (format nil "tool-friction-~A" name))
+                    (rationale (format nil "Tool ~A failed ~D of ~D recent calls." name fails total))
+                    (prev (first (ignore-errors
+                                   (enchiridion.memory:sim-attempts
+                                    store :problem-slug slug :limit 1))))
+                    (prev-ref (and prev (or (enchiridion.memory.store:field prev "change_ref") "")))
+                    (prev-id (when (and (>= (length prev-ref) 8)
+                                        (string= "episode:" prev-ref :end2 8))
+                               (ignore-errors (parse-integer prev-ref :start 8))))
+                    (duplicate-p
+                      (and prev
+                           (or (and (integerp prev-id) (<= max-fail-id prev-id))
+                               (string= (or (enchiridion.memory.store:field prev "rationale") "")
+                                        rationale)))))
+               (unless duplicate-p
+                 (ignore-errors
+                   (enchiridion.memory:record-sim-attempt
+                    store slug
+                    :category "tool-friction"
+                    :target-kind "tool"
+                    :change-ref (format nil "episode:~D" max-fail-id)
+                    :rationale rationale
+                    :observed-outcome (format nil "failure rate ~,2F" rate)
+                    :verdict "observed")))
+               (push (list :tool name :calls total :failures fails :rate rate) flagged)))))
+       stats)
+      (sort flagged #'> :key (lambda (item) (getf item :failures))))))
+
+(defun detect-repeated-tool-chains (store &key (min-length 3) (min-occurrences 2) (limit 500))
+  "Scan up to LIMIT recent episodes in STORE for repeated contiguous tool-call chains
+of length MIN-LENGTH occurring >= MIN-OCCURRENCES times."
+  (when store
+    (let ((rows (enchiridion.memory.store:query-rows
+                 store
+                 "SELECT session, role, name FROM (
+                    SELECT id, session, role, name FROM episodes
+                     ORDER BY id DESC LIMIT ?
+                  ) ORDER BY session ASC, id ASC"
+                 (list limit)))
+          (counts (make-hash-table :test #'equal))
+          (run-session nil)
+          (run-names '()))
+      (flet ((flush-run ()
+               (let ((seq (nreverse run-names)))
+                 (when (>= (length seq) min-length)
+                   (loop for tail on seq
+                         while (>= (length tail) min-length)
+                         for sub = (subseq tail 0 min-length)
+                         do (incf (gethash sub counts 0))))
+                 (setf run-names '()))))
+        (dolist (row rows)
+          (let ((sess (enchiridion.memory.store:field row "session"))
+                (role (enchiridion.memory.store:field row "role"))
+                (name (enchiridion.memory.store:field row "name")))
+            (unless (equal sess run-session)
+              (flush-run)
+              (setf run-session sess))
+            (if (and (string= role "tool") (stringp name) (plusp (length name)))
+                (push name run-names)
+                (flush-run))))
+        (flush-run))
+      (let ((repeated '()))
+        (maphash (lambda (chain count)
+                   (when (>= count min-occurrences)
+                     (push (list :chain chain :count count) repeated)))
+                 counts)
+        (sort repeated #'> :key (lambda (item) (getf item :count)))))))
+
 (defun run-sleep-pass (agent store &key task (channel :sleep)
                                         (model (enchiridion:model-for :sleep))
                                         text
@@ -181,6 +288,9 @@ ADAPTATION-P controls whether maintenance passes run adaptation hooks."
                  (enchiridion.memory.store:complete-task store (enchiridion.memory.store:task-row-id task))
                  (enchiridion.log:log-info :sleep "task ~D completed"
                                            (enchiridion.memory.store:task-row-id task)))
+               (when maintenance-p
+                 (ignore-errors (enchiridion.memory:mine-failure-canaries store))
+                 (ignore-errors (detect-tool-friction store)))
                (list :ran-p t
                      :task-id (and task (enchiridion.memory.store:task-row-id task))
                      :status (if task :done :idle)
@@ -236,11 +346,95 @@ ADAPTATION-P controls whether maintenance passes run adaptation hooks."
                           (values (or null string) (or null string)))
                 compact-session))
 
+(defparameter +constraint-prefixes+
+  '("always " "never " "do not " "don't " "format:" "prefer " "constraint:" "rule:")
+  "Line-start markers identifying imperative operator constraints.")
+
+(defparameter +constraint-phrases+
+  '("you must " "must not " "must never " "must always " "please always "
+    "please never " "please do not " "please don't " "i prefer ")
+  "Mid-line imperative phrases identifying persistent operator constraints.")
+
+(defun constraint-line-p (trimmed)
+  "Return T when TRIMMED looks like an imperative operator constraint."
+  (let* ((lower (string-downcase trimmed))
+         (body (cond
+                 ((and (>= (length lower) 2)
+                       (or (string= "- " (subseq lower 0 2))
+                           (string= "* " (subseq lower 0 2))))
+                  (string-left-trim '(#\Space #\Tab) (subseq lower 2)))
+                 ((and (>= (length lower) 7)
+                       (string= "please " (subseq lower 0 7)))
+                  (string-left-trim '(#\Space #\Tab) (subseq lower 7)))
+                 (t lower))))
+    (or (some (lambda (prefix)
+                (and (>= (length body) (length prefix))
+                     (string= prefix body :end2 (length prefix))))
+              +constraint-prefixes+)
+        (some (lambda (phrase) (search phrase lower))
+              +constraint-phrases+))))
+
+(defun extract-pinned-constraints (rows &key (existing "") (limit 600))
+  "Extract explicit constraint lines from user ROWS, merge with EXISTING in
+chronological order, and cap at LIMIT."
+  (let ((lines (remove-if (lambda (s) (zerop (length s)))
+                          (uiop:split-string (or existing "") :separator '(#\Newline))))
+        (added '())
+        (seen (make-hash-table :test #'equalp)))
+    (dolist (line lines)
+      (setf (gethash (string-trim '(#\Space #\Tab) line) seen) t))
+    (dolist (row (reverse rows))
+      (when (string-equal "user" (enchiridion.memory.store:turn-row-role row))
+        (dolist (raw-line (uiop:split-string (or (enchiridion.memory.store:turn-row-body row) "")
+                                             :separator '(#\Newline)))
+          (let ((trimmed (string-trim '(#\Space #\Tab #\Return) raw-line)))
+            (when (and (plusp (length trimmed))
+                       (<= (length trimmed) 180)
+                       (constraint-line-p trimmed)
+                       (not (gethash trimmed seen)))
+              (setf (gethash trimmed seen) t)
+              (push trimmed added))))))
+    (setf lines (append lines (nreverse added)))
+    (let ((kept '())
+          (used 0))
+      (dolist (line lines)
+        (let ((cost (+ (length line) (if kept 1 0))))
+          (when (<= (+ used cost) limit)
+            (push line kept)
+            (incf used cost))))
+      (format nil "~{~A~^~%~}" (nreverse kept)))))
+
+(defun record-summary-node (store body source-ids &key (intent "") (now (get-universal-time)))
+  "Insert a summary tree node under the live generation (when one exists) and return its id, or NIL."
+  (let ((gen-id (enchiridion.memory:live-generation-id store)))
+    (when (plusp gen-id)
+      (enchiridion.memory.store:with-store-lock (store)
+        (let* ((parent (first (enchiridion.memory.store:query-rows
+                               store
+                               "SELECT id, depth FROM summaries
+                                 WHERE generation_id = ? AND retired_ts IS NULL
+                                 ORDER BY id DESC LIMIT 1"
+                               (list gen-id))))
+               (parent-id (and parent (enchiridion.memory.store:field parent "id")))
+               (depth (if parent (1+ (or (enchiridion.memory.store:field parent "depth") 0)) 0)))
+          (enchiridion.memory.store:exec
+           store
+           "INSERT INTO summaries
+              (generation_id, body, source_episode_ids, source_spans, created_ts,
+               retired_ts, run_id, parent_id, depth, intent, use_count, last_used_ts)
+              VALUES (?, ?, ?, '[]', ?, NULL, ?, ?, ?, ?, 0, NULL)"
+           (list gen-id
+                 (enchiridion.memory.store:scrubbed body)
+                 (format nil "~{~D~^,~}" source-ids)
+                 now gen-id parent-id depth
+                 (enchiridion.memory.store:scrubbed (or intent ""))))
+          (enchiridion.memory.store:last-row-id store))))))
+
 (defun compact-session (agent store &key (model (enchiridion:model-for :cheap))
                                          (rebase-p nil))
   "Rewrite the session block from recent non-sleep turns and return (values text refusal).
 When REBASE-P is true, rebuilds from *COMPACTION-REBASE-TURNS* raw turns without the prior summary.
-Records a projection row on success; returns (values NIL refusal) if the store rejects the block."
+Preserves pinned operator constraints and records a projection (and summary tree node) on success."
   (let* ((previous (if rebase-p "" (enchiridion.memory.store:session-block store)))
          (recent (enchiridion.memory.store:recent-turns
                   store
@@ -250,9 +444,12 @@ Records a projection row on success; returns (values NIL refusal) if the store r
                   :not-channel :sleep
                   ;; Fetch 1 char past limit so SHORTEN detects truncation without reading huge bodies.
                   :body-chars (1+ +recent-turn-limit+)))
-         (user (format nil "~:[Previous summary:~%~A~%~%~;~*~]Recent turns:~%~{~A~%~}"
+         (existing-constraints (ignore-errors (enchiridion.memory.store:constraints-block store)))
+         (pinned (extract-pinned-constraints recent :existing (or existing-constraints "")))
+         (user (format nil "~:[Previous summary:~%~A~%~%~;~*~]~@[Pinned constraints (preserve):~%~A~%~%~]Recent turns:~%~{~A~%~}"
                        rebase-p
                        (if (plusp (length previous)) previous "(none)")
+                       (when (plusp (length pinned)) pinned)
                        (mapcar (lambda (row)
                                  (format nil "~A: ~A"
                                          (enchiridion.memory.store:turn-row-role row)
@@ -261,14 +458,24 @@ Records a projection row on success; returns (values NIL refusal) if the store r
                                ;; RECENT-TURNS is newest first; reverse to chronological order.
                                (reverse recent))))
          (session (make-session :agent agent)))
+    (when (and (plusp (length pinned))
+               (not (string= pinned (or existing-constraints ""))))
+      (ignore-errors (enchiridion.memory.store:set-constraints-block store pinned)))
     (unwind-protect
          (let* ((completion (run-turn agent user
                                       :model model
                                       :session session
                                       :store store
                                       :channel :sleep))
-                (text (enchiridion.llm.secrets:scrub
-                       (enchiridion.llm:completion-text completion))))
+                (hooked (enchiridion.hooks:run-hooks
+                         :compaction
+                         (list :text (enchiridion.llm.secrets:scrub
+                                      (enchiridion.llm:completion-text completion))
+                               :rebase-p rebase-p
+                               :previous previous
+                               :pinned-constraints pinned
+                               :recent recent)))
+                (text (or (getf hooked :text) "")))
            (when (plusp (length text))
              ;; Rejected summaries (overflow or scan failure) are no-ops and record no projection.
              (multiple-value-bind (stored refusal)
@@ -280,14 +487,17 @@ Records a projection row on success; returns (values NIL refusal) if the store r
                (if stored
                    (progn
                      (when recent
-                       (record-projection store
-                                          :from-turn (enchiridion.memory.store:turn-row-id
-                                                      (car (last recent)))
-                                          :to-turn (enchiridion.memory.store:turn-row-id
-                                                    (first recent))
-                                          :rebase-p rebase-p
-                                          :model (enchiridion.llm:completion-model completion)
-                                          :text text))
+                       (let ((source-ids (mapcar #'enchiridion.memory.store:turn-row-id
+                                                 (reverse recent))))
+                         (ignore-errors (record-summary-node store text source-ids))
+                         (record-projection store
+                                            :from-turn (enchiridion.memory.store:turn-row-id
+                                                        (car (last recent)))
+                                            :to-turn (enchiridion.memory.store:turn-row-id
+                                                      (first recent))
+                                            :rebase-p rebase-p
+                                            :model (enchiridion.llm:completion-model completion)
+                                            :text text)))
                      (values text nil))
                    (values nil refusal)))))
       (ignore-errors (progn (end-session session) nil)))))

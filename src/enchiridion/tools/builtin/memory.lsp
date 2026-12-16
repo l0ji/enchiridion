@@ -37,6 +37,32 @@
                   :stale (argument args "stale")))
       (enchiridion.memory.store:close-store store))))
 
+(defun recall-children-run (args)
+  "Drill down into a consolidated summary node's child summaries and episodes."
+  (let ((node-id (argument args "node_id")))
+    (unless (and (integerp node-id) (plusp node-id))
+      (error 'enchiridion.errors:schema-error
+             :detail "node_id must be a positive integer."))
+    (let ((store (enchiridion.memory.store:open-store :path (memory-store-path))))
+      (unwind-protect
+           (let ((res (enchiridion.memory:recall-summary-children store node-id)))
+             (if (null res)
+                 (format nil "No summary node ~D found." node-id)
+                 (with-output-to-string (out)
+                   (format out "Summary ~D: ~A~%"
+                           node-id
+                           (enchiridion.memory.store:field (getf res :node) "body"))
+                   (dolist (c (getf res :children))
+                     (format out "  [child-summary ~D] ~A~%"
+                             (enchiridion.memory.store:field c "id")
+                             (enchiridion.memory.store:field c "body")))
+                   (dolist (e (getf res :episodes))
+                     (format out "  [episode ~D ~A] ~A~%"
+                             (enchiridion.memory.store:field e "id")
+                             (enchiridion.memory.store:field e "role")
+                             (enchiridion.memory.store:field e "body"))))))
+        (enchiridion.memory.store:close-store store)))))
+
 (defparameter +memory-tools+
   (list
    (enchiridion.tools:make-tool
@@ -51,7 +77,13 @@
     :description "Save a named memory with the text the model wants to keep."
     :schema '(:object :required (:name :text)
               :properties ((:name :string) (:text :string)))
-    :handler #'memory-run)))
+    :handler #'memory-run)
+   (enchiridion.tools:make-tool
+    :name "recall-children"
+    :description "Drill down into a summary node to inspect its child summaries and source episodes."
+    :schema '(:object :required (:node_id)
+              :properties ((:node_id :integer)))
+    :handler #'recall-children-run)))
 
 (defun register-memory-tools ()
   "Register the memory tools. Idempotent."

@@ -2075,6 +2075,169 @@ shipped schedule."
         (ok (= 40 (getf report :remaining)))
         (ok (getf report :failed))))))
 
+(deftest a-late-breaker-trip-leaves-untried-episodes-for-retry ()
+  ;; When the breaker tripped after >50% of a batch succeeded, outage was NIL
+  ;; and untried NIL slots were marked derived with no assertions.
+  (with-store (store directory)
+    (let* ((provider-down t)
+           (enchiridion.memory:*t2-deriver-concurrency* 2)
+           (enchiridion.memory:*assertion-deriver*
+             (lambda (store episode)
+               (declare (ignore store))
+               (if (and provider-down (> (enchiridion.memory:episode-id episode) 14))
+                   (error 'enchiridion.errors:transport-error :detail "provider down")
+                   (values (list (simple-assertion
+                                  episode
+                                  (format nil "item-~D" (enchiridion.memory:episode-id episode))
+                                  "is" "present"))
+                           nil)))))
+      (dotimes (i 20)
+        (write-body store (format nil "item-~D is present" (1+ i))))
+      (let ((report (enchiridion.memory:build-candidate store :limit 20)))
+        (ok (= 14 (getf report :processed)))
+        (ok (zerop (getf report :skipped)))
+        (ok (= 6 (getf report :remaining)))
+        (ok (eq :building (getf report :status)))
+        (ok (search "transport failed" (or (getf report :failed) ""))))
+      (setf provider-down nil)
+      (let ((resumed (enchiridion.memory:build-candidate store :limit 20)))
+        (ok (= 6 (getf resumed :processed)))
+        (ok (zerop (getf resumed :skipped)))
+        (ok (zerop (getf resumed :remaining)))
+        (ok (eq :candidate (getf resumed :status)))
+        (ok (= 20 (enchiridion.memory:generation-assertion-count
+                   store (getf resumed :generation-id))))))))
+
+(defstruct reasoning-cap-backend
+  (calls 0)
+  (caps '()))
+
+(defmethod enchiridion.llm:backend-name ((backend reasoning-cap-backend))
+  "reasoning-cap-test")
+
+(defmethod enchiridion.llm:model-capabilities ((backend reasoning-cap-backend))
+  '(:tools nil :streaming nil :cache nil :cache-breakpoints nil))
+
+(defmethod enchiridion.llm:complete ((backend reasoning-cap-backend) messages
+                                     &key model tools budget)
+  (declare (ignore messages tools budget))
+  (incf (reasoning-cap-backend-calls backend))
+  (let ((cap enchiridion.llm:*completion-max-tokens*))
+    (push cap (reasoning-cap-backend-caps backend))
+    (if (and (integerp cap) (>= cap 4096))
+        (enchiridion.llm::%make-completion
+         :text "[[\"alpha\",\"is\",\"beta\",0,13]]"
+         :reasoning-text "brief reasoning"
+         :model (or model "deepseek-v4.1-flash")
+         :stop-reason "stop"
+         :input-tokens 100
+         :output-tokens 200)
+        (enchiridion.llm::%make-completion
+         :text ""
+         :reasoning-text "ran out of room mid-thought"
+         :model (or model "deepseek-v4.1-flash")
+         :stop-reason "length"
+         :input-tokens 100
+         :output-tokens 1280))))
+
+(deftest a-reasoning-deriver-retries-with-headroom-and-remembers-it ()
+  (with-store (store directory)
+    (let* ((backend (make-reasoning-cap-backend))
+           (enchiridion.memory:*t2-deriver-max-tokens* 1280)
+           (enchiridion.memory:*t2-deriver-reasoning-max-tokens* 4096)
+           (enchiridion.memory:*t2-deriver-concurrency* 1)
+           (enchiridion.memory:*assertion-deriver*
+             (enchiridion.memory:make-model-assertion-deriver backend :model "deepseek-v4.1-flash")))
+      (write-body store "alpha is beta")
+      (write-body store "alpha is beta again")
+      (let ((report (enchiridion.memory:build-candidate store :limit 10)))
+        (ok (= 2 (getf report :processed)))
+        (ok (zerop (getf report :skipped)))
+        (ok (= 2 (getf report :assertions)))
+        ;; Episode 1: initial nil (1280) truncated + retry at 4096; episode 2: straight to 4096.
+        (ok (= 3 (reasoning-cap-backend-calls backend)))
+        (ok (equal '(nil 4096 4096) (nreverse (reasoning-cap-backend-caps backend))))))))
+
+(deftest reasoning-effort-serializes-per-dialect ()
+  (let* ((messages (list (enchiridion.llm:user-message "hi")))
+         (openai-json (enchiridion.llm:completion-request
+                       "deepseek-v4.1-flash" messages
+                       :dialect (enchiridion.llm:make-dialect-for :openai)
+                       :reasoning-effort "low"))
+         (ollama-json (enchiridion.llm:completion-request
+                       "llama3" messages
+                       :dialect (enchiridion.llm:make-dialect-for :ollama)
+                       :reasoning-effort "low")))
+    (ok (search "\"reasoning_effort\":\"low\"" openai-json))
+    (ng (search "reasoning_effort" ollama-json))))
+
+(defstruct batch-json-backend
+  (calls 0))
+
+(defmethod enchiridion.llm:backend-name ((backend batch-json-backend))
+  "batch-json-test")
+
+(defmethod enchiridion.llm:model-capabilities ((backend batch-json-backend))
+  '(:tools nil :streaming nil :cache nil :cache-breakpoints nil))
+
+(defmethod enchiridion.llm:complete ((backend batch-json-backend) messages
+                                     &key model tools budget)
+  (declare (ignore tools budget))
+  (incf (batch-json-backend-calls backend))
+  (let* ((prompt (enchiridion.llm:message-content (second messages)))
+         (ids (loop for match in (cl-ppcre:all-matches-as-strings "Record \\d+" prompt)
+                    collect (parse-integer (subseq match 7))))
+         (json (format nil "[~{[~D,\"item-~:*~D\",\"is\",\"present\",0,13]~^,~}]" ids)))
+    (enchiridion.llm::%make-completion
+     :text json
+     :model (or model "mimo-v2.6-flash")
+     :stop-reason "stop"
+     :input-tokens 200
+     :output-tokens 100)))
+
+(deftest multi-episode-batching-packs-records-into-fewer-calls ()
+  (with-store (store directory)
+    (let* ((backend (make-batch-json-backend))
+           (single (enchiridion.memory:make-model-assertion-deriver backend))
+           (batch (enchiridion.memory:make-model-batch-assertion-deriver backend))
+           (enchiridion.memory:*assertion-deriver* single)
+           (enchiridion.memory:*batch-assertion-deriver* batch)
+           (enchiridion.memory::*batch-assertion-deriver-for* single)
+           (enchiridion.memory:*t2-deriver-batch-size* 4)
+           (enchiridion.memory:*t2-deriver-batch-chars* 12000)
+           (enchiridion.memory:*t2-deriver-concurrency* 1))
+      (dotimes (i 6)
+        (write-body store (format nil "item-~D is present" (1+ i))))
+      (let ((report (enchiridion.memory:build-candidate store :limit 10)))
+        (ok (= 6 (getf report :processed)))
+        (ok (zerop (getf report :skipped)))
+        (ok (= 6 (getf report :assertions)))
+        (ok (eq :candidate (getf report :status)))
+        ;; 6 episodes at batch-size 4 => 2 model calls (4 + 2).
+        (ok (= 2 (batch-json-backend-calls backend)))
+        (ok (= 600 (getf report :tokens)))))))
+
+(deftest observed-t2-cost-decouples-admission-from-static-cap ()
+  (with-store (store directory)
+    (let ((enchiridion.memory:*t2-deriver-max-tokens* 8192)
+          (enchiridion.memory:*t2-max-tokens-per-pass* 20000))
+      (dotimes (i 12)
+        (write-body store (format nil "fact ~D" (1+ i))))
+      (let ((gen-id (enchiridion.memory::start-candidate store)))
+        ;; Cold start: no observed spend yet.
+        (ok (null (enchiridion.memory::t2-observed-episode-cost store)))
+        ;; Record 10 derived episodes at 2,000 cost-weighted tokens each.
+        (enchiridion.memory.store:exec
+         store
+         "UPDATE generations SET episodes_derived = 10, cost_used = 20000 WHERE id = ?"
+         (list gen-id))
+        ;; Observed estimate is 2000 * 5/4 = 2500, far below static 2*(prompt + 4*8192).
+        (let* ((observed (enchiridion.memory::t2-observed-episode-cost store))
+               (episodes (enchiridion.memory::candidate-episodes store gen-id 10)))
+          (ok (= 2500 observed))
+          (ok (= 8 (enchiridion.memory::t2-admitted-episodes
+                    episodes 20000 :observed observed))))))))
+
 (deftest episode-application-is-atomic-through-accounting-and-restart ()
   (dolist (fault '("BEFORE INSERT ON assertions WHEN NEW.subject = 'extra'"
                    "BEFORE INSERT ON change_events"
@@ -2325,3 +2488,60 @@ shipped schedule."
                         store (enchiridion.memory:live-generation-id store))
                        nil)
               (enchiridion.errors:configuration-error () t)))))))
+
+(deftest derive-chunk-partial-truncation-falls-back-for-missing-episodes ()
+  (with-store (store directory)
+    (write-body store "fact-1 is alpha")
+    (write-body store "fact-2 is beta")
+    (let* ((ep3 (write-body store "fact-3 is gamma"))
+           (ep4 (write-body store "fact-4 is delta"))
+           (fallback-ids '())
+           (single (lambda (s ep)
+                     (declare (ignore s))
+                     (push (enchiridion.memory:episode-id ep) fallback-ids)
+                     (incf enchiridion.memory::*derivation-tokens* 20)
+                     (incf enchiridion.memory::*derivation-cost* 40)
+                     (values (list (simple-assertion
+                                    ep
+                                    (format nil "fact-~D" (enchiridion.memory:episode-id ep))
+                                    "is"
+                                    "fallback"))
+                             nil)))
+           (batch (lambda (s eps)
+                    (declare (ignore s))
+                    (incf enchiridion.memory::*derivation-tokens* 100)
+                    (incf enchiridion.memory::*derivation-cost* 200)
+                    (let ((by-id (make-hash-table)))
+                      ;; Only episodes 1 and 2 parsed before reply truncation.
+                      (dolist (ep (subseq eps 0 2))
+                        (setf (gethash (enchiridion.memory:episode-id ep) by-id)
+                              (list (simple-assertion
+                                     ep
+                                     (format nil "fact-~D" (enchiridion.memory:episode-id ep))
+                                     "is"
+                                     "batched"))))
+                      (values by-id t))))
+           (enchiridion.memory:*assertion-deriver* single)
+           (enchiridion.memory:*batch-assertion-deriver* batch)
+           (enchiridion.memory::*batch-assertion-deriver-for* single)
+           (enchiridion.memory:*t2-deriver-batch-size* 4)
+           (enchiridion.memory:*t2-deriver-batch-chars* 12000)
+           (enchiridion.memory:*t2-deriver-concurrency* 1))
+      (let ((report (enchiridion.memory:build-candidate store :limit 10)))
+        (ok (= 4 (getf report :processed)))
+        (ok (= 4 (getf report :assertions)))
+        (ok (zerop (getf report :skipped)))
+        (ok (eq :candidate (getf report :status)))
+        ;; Only trailing episodes 3 and 4 fell back to single-episode derivation.
+        (ok (equal (list (enchiridion.memory:episode-id ep3)
+                         (enchiridion.memory:episode-id ep4))
+                   (sort fallback-ids #'<)))
+        (ok (= 140 (getf report :tokens))))
+      ;; Verify usage-table fallback in t2-observed-episode-cost divides by batch size.
+      (let ((enchiridion.memory:*t2-deriver-batch-size* 4))
+        (loop repeat 10 do
+          (enchiridion.memory.store:record-usage
+           store :session "t2" :model "m" :input 2000 :output 500 :channel :t2))
+        ;; Each call has cost = 2000 + 4*500 = 4000; 10 calls * 4 batch = 40 episodes =>
+        ;; 40000 / 40 * 5/4 = 1250.
+        (ok (= 1250 (enchiridion.memory::t2-observed-episode-cost store)))))))

@@ -592,6 +592,16 @@ and passing all five promotes it (unless frozen, which marks it held)."
                (record-check store generation-id kind pass-p report)
                (unless pass-p
                  (set-promotion-result store generation-id "quarantined" :reason kind)
+                 (ignore-errors
+                   (record-sim-attempt
+                    store "t2-generation-gating"
+                    :category "t2"
+                    :target-kind "t2-generation"
+                    :change-ref (format nil "gen-~D" generation-id)
+                    :rationale (format nil "T2 candidate generation ~D gating" generation-id)
+                    :predicted-outcome "pass all 5 promotion gates"
+                    :observed-outcome (format nil "quarantined at ~A: ~S" kind report)
+                    :verdict "quarantined"))
                  (return-from gate-candidate
                    (list :promoted nil :reason :quarantined :failed kind :report report))))))
       (gate "provenance" (lambda () (provenance-gate store generation-id)))
@@ -610,10 +620,30 @@ and passing all five promotes it (unless frozen, which marks it held)."
             (progn
               (set-promotion-result store generation-id "held"
                                     :reason (string-downcase (symbol-name freeze)))
+              (ignore-errors
+                (record-sim-attempt
+                 store "t2-generation-gating"
+                 :category "t2"
+                 :target-kind "t2-generation"
+                 :change-ref (format nil "gen-~D" generation-id)
+                 :rationale (format nil "T2 candidate generation ~D gating" generation-id)
+                 :predicted-outcome "pass all 5 promotion gates"
+                 :observed-outcome (format nil "held by ~(~A~) freeze" freeze)
+                 :verdict "held"))
               (list :promoted nil :reason :held :freeze freeze))
             (progn
               (promote-generation store generation-id)
               (set-promotion-result store generation-id "promoted")
+              (ignore-errors
+                (record-sim-attempt
+                 store "t2-generation-gating"
+                 :category "t2"
+                 :target-kind "t2-generation"
+                 :change-ref (format nil "gen-~D" generation-id)
+                 :rationale (format nil "T2 candidate generation ~D gating" generation-id)
+                 :predicted-outcome "pass all 5 promotion gates"
+                 :observed-outcome "all 5 gates passed; promoted"
+                 :verdict "promoted"))
               (list :promoted t :generation-id generation-id)))))))
 
 (defun check-promoted (store generation-id &key (canaries *memory-canaries*)
@@ -876,24 +906,67 @@ prompt estimate plus the reply, capped by *T2-DERIVER-MAX-TOKENS*."
   "Return the pass budget's remaining cost-weighted tokens before NOW."
   (max 0 (- *t2-max-tokens-per-pass* (t2-pass-spend store :now now))))
 
-(defun t2-admitted-episodes (episodes room)
+(defparameter +t2-observed-cost-min-episodes+ 10
+  "Minimum derived episodes (or recent :t2 calls) before admission uses
+observed per-episode spend instead of the static worst-case bound.")
+
+(defun t2-observed-episode-cost (store)
+  "Return an observed cost-weighted token estimate per episode (with 25%
+headroom) from the active generation or recent :t2 usage rows, or NIL when
+fewer than +T2-OBSERVED-COST-MIN-EPISODES+ samples exist."
+  (when store
+    (let* ((building (current-building-generation store))
+           (gen-row (and building (generation-row store building)))
+           (derived (and gen-row (enchiridion.memory.store:field gen-row "episodes_derived")))
+           (cost (and gen-row (enchiridion.memory.store:field gen-row "cost_used"))))
+      (cond
+        ((and (integerp derived) (>= derived +t2-observed-cost-min-episodes+)
+              (integerp cost) (plusp cost))
+         (ceiling (* cost 5) (* derived 4)))
+        (t
+         (let* ((row (first (enchiridion.memory.store:query-rows
+                             store
+                             "SELECT COUNT(*) AS calls,
+                                     COALESCE(SUM(input), 0) AS input,
+                                     COALESCE(SUM(output), 0) AS output
+                                FROM (SELECT input, output FROM usage
+                                       WHERE channel = 't2'
+                                       ORDER BY id DESC LIMIT 50)")))
+                (calls (and row (enchiridion.memory.store:field row "calls")))
+                (input (and row (enchiridion.memory.store:field row "input")))
+                (output (and row (enchiridion.memory.store:field row "output"))))
+           (when (and (integerp calls) (>= calls +t2-observed-cost-min-episodes+))
+             (let ((total (+ (or input 0) (* +t2-output-token-weight+ (or output 0))))
+                   (episodes (max 1 (* calls (max 1 *t2-deriver-batch-size*)))))
+               (when (plusp total)
+                 (ceiling (* total 5) (* episodes 4)))))))))))
+
+(defun t2-episode-reservation (episode &key observed)
+  "Return the cost-weighted tokens reserved for EPISODE: OBSERVED (floored at
+T2-PROMPT-TOKENS) when recent spend is known, else the static T2-EPISODE-BOUND."
+  (if (and (integerp observed) (plusp observed))
+      (max (t2-prompt-tokens episode) observed)
+      (t2-episode-bound episode)))
+
+(defun t2-admitted-episodes (episodes room &key observed)
   "Return how many of EPISODES a build may derive under ROOM, each charged
-T2-EPISODE-BOUND. The admitted episodes are a prefix of the batch order that
-ends at the first one the room cannot cover, so a day cap below one call's
+T2-EPISODE-RESERVATION. The admitted episodes are a prefix of the batch order
+that ends at the first one the room cannot cover, so a day cap below one call's
 reservation derives nothing until it has room again."
   (let ((left room)
         (admitted 0))
     (loop for episode in episodes
-          for bound = (t2-episode-bound episode)
+          for bound = (t2-episode-reservation episode :observed observed)
           while (<= bound left)
           do (decf left bound)
              (incf admitted))
     admitted))
 
-(defun t2-reservation-too-large-p (episode)
+(defun t2-reservation-too-large-p (episode &key observed)
   "Return T when one derivation of EPISODE reserves more than the whole pass
 budget, so no tick can admit it while these settings hold."
-  (and episode (> (t2-episode-bound episode) *t2-max-tokens-per-pass*)))
+  (and episode (> (t2-episode-reservation episode :observed observed)
+                  *t2-max-tokens-per-pass*)))
 
 (defun t2-episode-budget-too-small-p (store)
   "Return T when the next episode the build would derive reserves more than the
@@ -901,7 +974,8 @@ whole pass budget. A candidate waiting for its verdict is gated first, so it
 does not count."
   (and (null (complete-candidate-generation store))
        (t2-reservation-too-large-p
-        (first (candidate-episodes store (or (current-building-generation store) 0) 1)))))
+        (first (candidate-episodes store (or (current-building-generation store) 0) 1))
+        :observed (t2-observed-episode-cost store))))
 
 (defun t2-refusal (store &key (now (get-universal-time)))
   "Return why no T2 pass may run on this tick, or NIL."
@@ -976,12 +1050,14 @@ the cap, so a spent budget can hold a complete candidate back until next tick."
                                    :now now :tail tail :recovered t))))))
       (let* ((queued (candidate-episodes store (or building 0) limit))
              (room (t2-budget-room store :now (or now (get-universal-time))))
-             (admitted (t2-admitted-episodes queued room)))
+             (observed (t2-observed-episode-cost store))
+             (admitted (t2-admitted-episodes queued room :observed observed)))
         (when (and queued (zerop admitted))
           (return-from run-t2-pass
             (list :outcome :skipped
                   :reason (if (and (plusp room)
-                                   (t2-reservation-too-large-p (first queued)))
+                                   (t2-reservation-too-large-p (first queued)
+                                                               :observed observed))
                               :episode-budget-too-small
                               :pass-budget-spent))))
         (let ((build (build-candidate store :limit admitted)))

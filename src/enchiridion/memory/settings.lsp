@@ -44,6 +44,14 @@ embedder from these; nothing here makes a connection.")
       "The cue pack budget in characters. The resident blocks are charged
 separately, so this is not the whole prompt.")
 
+(defvar *memory-min-pack-score* 0.0)
+(setf (documentation '*memory-min-pack-score* 'variable)
+      "Minimum retrieval score required for an item to enter the cue pack.")
+
+(defvar *memory-scope-filter-p* nil)
+(setf (documentation '*memory-scope-filter-p* 'variable)
+      "When true, drop episodic candidates from other channels unless high-authority.")
+
 (defvar *retrieval-capture-p*)
 (setf (documentation '*retrieval-capture-p* 'variable)
       "When true, a turn's first backend call keeps its exact scrubbed
@@ -108,6 +116,10 @@ promoted; output counts four times input.")
 (setf (documentation '*canary-min-families* 'variable)
       "How many canary families must be covered before promotion can be checked.")
 
+(defvar *canary-loss-budget*)
+(setf (documentation '*canary-loss-budget* 'variable)
+      "Maximum non-safety canary failures tolerated during candidate gating (0 = strict).")
+
 (defvar *tail-rarity-fraction*)
 (setf (documentation '*tail-rarity-fraction* 'variable)
       "The share of episodes, rarest first, that the tail gate treats as rare.")
@@ -151,8 +163,26 @@ once the window has room.")
 
 (defvar *t2-deriver-max-tokens*)
 (setf (documentation '*t2-deriver-max-tokens* 'variable)
-      "The reply cap of one T2 deriver call. The deriver gets a backend of its
-own with this cap, so the chat path keeps the :llm section's :max-tokens.")
+      "The baseline reply cap of one T2 deriver call. The deriver gets a backend
+of its own with this cap, so the chat path keeps the :llm section's :max-tokens.")
+
+(defvar *t2-deriver-reasoning-max-tokens*)
+(setf (documentation '*t2-deriver-reasoning-max-tokens* 'variable)
+      "Reply cap used by the T2 deriver when the model emits reasoning tokens,
+giving thinking + JSON output room without inflating cold-start reservations.")
+
+(defvar *t2-deriver-reasoning-effort*)
+(setf (documentation '*t2-deriver-reasoning-effort* 'variable)
+      "Optional reasoning_effort hint (e.g. \"low\") sent on T2 deriver calls,
+or NIL to omit the field.")
+
+(defvar *t2-deriver-batch-size*)
+(setf (documentation '*t2-deriver-batch-size* 'variable)
+      "Maximum episodes packed into one batched T2 deriver call (1 disables batching).")
+
+(defvar *t2-deriver-batch-chars*)
+(setf (documentation '*t2-deriver-batch-chars* 'variable)
+      "Maximum total record characters packed into one batched T2 deriver call.")
 
 (defvar *t2-deriver-deadline-seconds*)
 (setf (documentation '*t2-deriver-deadline-seconds* 'variable)
@@ -244,6 +274,8 @@ key by key to the shipped defaults. Return NIL."
           *memory-maintenance-batch* (setting :maintenance-batch)
           *memory-t2-episodes-per-tick* (setting :t2-max-episodes-per-tick)
           *memory-pack-chars* (setting :pack-chars)
+          *memory-min-pack-score* (float (setting :min-pack-score))
+          *memory-scope-filter-p* (not (null (setting :scope-filter)))
           *recent-turn-count* (max 0 (setting :recent-turns))
           *recent-window-chars* (max 0 (setting :recent-window-chars))
           *retrieval-capture-p*
@@ -265,6 +297,7 @@ key by key to the shipped defaults. Return NIL."
           *gate-pack-chars* (or (setting :gate-pack-chars) *memory-pack-chars*)
           *t2-max-tokens-per-episode* (setting :t2-max-tokens-per-episode)
           *canary-min-families* (setting :canary-min-families)
+          *canary-loss-budget* (max 0 (setting :canary-loss-budget))
           *tail-rarity-fraction* (setting :tail-rarity-fraction)
           *tail-min-n* (setting :tail-min-n)
           *utility-max-tasks* (setting :utility-max-tasks)
@@ -278,6 +311,11 @@ key by key to the shipped defaults. Return NIL."
           *t2-episode-threshold* (setting :t2-episode-threshold)
           *t2-max-tokens-per-pass* (setting :t2-max-tokens-per-pass)
           *t2-deriver-max-tokens* (setting :t2-deriver-max-tokens)
+          *t2-deriver-reasoning-max-tokens* (setting :t2-deriver-reasoning-max-tokens)
+          *t2-deriver-reasoning-effort* (let ((effort (setting :t2-deriver-reasoning-effort)))
+                                          (and (stringp effort) (plusp (length effort)) effort))
+          *t2-deriver-batch-size* (max 1 (setting :t2-deriver-batch-size))
+          *t2-deriver-batch-chars* (max 1000 (setting :t2-deriver-batch-chars))
           *t2-deriver-concurrency* (max 1 (setting :t2-deriver-concurrency))
           *t2-deriver-model* (let ((own (setting :t2-deriver-model)))
                                (and (stringp own) (plusp (length own)) own))

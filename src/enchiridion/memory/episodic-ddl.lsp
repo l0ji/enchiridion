@@ -11,7 +11,8 @@
 DROP-STORE drops these before the tables they read.")
 
 (defparameter *episodic-tables*
-  '("derivation_cache" "generation_checks" "generation_derivations" "conflict_resolutions"
+  '("sim_attempts" "sim_problems"
+    "derivation_cache" "generation_checks" "generation_derivations" "conflict_resolutions"
     "conflicts" "assertions_fts" "assertions" "change_events" "summaries" "procedures"
     "schemas" "canary_proposals" "episodes_fts" "episode_vectors" "episodes" "cue_index" "activation" "links"
     "retrievals" "calibration" "canary" "gate_log" "change_proposals"
@@ -270,6 +271,8 @@ content tables, children before parents, because foreign keys are enabled).")
       schema_id       INTEGER REFERENCES schemas(id) DEFERRABLE INITIALLY DEFERRED,
       run_id          INTEGER NOT NULL,
       retired_ts      INTEGER,
+      belief_status   TEXT    NOT NULL DEFAULT 'supported',
+      retracted_p     INTEGER NOT NULL DEFAULT 0,
       UNIQUE (generation_id, episode_id, span_start, span_end,
               subject, relation, object, run_id))"
    "CREATE INDEX IF NOT EXISTS assertions_key
@@ -315,14 +318,19 @@ content tables, children before parents, because foreign keys are enabled).")
       run_id          INTEGER NOT NULL)"
 
    "CREATE TABLE IF NOT EXISTS summaries (
-      id              INTEGER PRIMARY KEY AUTOINCREMENT,
-      generation_id   INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
-      body            TEXT    NOT NULL,
-      source_episode_ids TEXT NOT NULL DEFAULT '',
-      source_spans    TEXT    NOT NULL DEFAULT '[]',
-      created_ts      INTEGER NOT NULL,
-      retired_ts      INTEGER,
-      run_id          INTEGER NOT NULL)"
+      id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+      generation_id      INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+      body               TEXT    NOT NULL,
+      source_episode_ids TEXT    NOT NULL DEFAULT '',
+      source_spans       TEXT    NOT NULL DEFAULT '[]',
+      created_ts         INTEGER NOT NULL,
+      retired_ts         INTEGER,
+      run_id             INTEGER NOT NULL,
+      parent_id          INTEGER REFERENCES summaries(id) ON DELETE SET NULL,
+      depth              INTEGER NOT NULL DEFAULT 0,
+      intent             TEXT    NOT NULL DEFAULT '',
+      use_count          INTEGER NOT NULL DEFAULT 0,
+      last_used_ts       INTEGER)"
 
    "CREATE TABLE IF NOT EXISTS procedures (
       id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -431,6 +439,35 @@ content tables, children before parents, because foreign keys are enabled).")
       decided_ts    INTEGER,
       operator_note TEXT    NOT NULL DEFAULT '',
       task_id       INTEGER)"
+
+   ;; ---- 5b. Self-Improvement Memory (SIM) ----------------------------
+   "CREATE TABLE IF NOT EXISTS sim_problems (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug       TEXT    NOT NULL UNIQUE,
+      category   TEXT    NOT NULL DEFAULT '',
+      summary    TEXT    NOT NULL DEFAULT '',
+      status     TEXT    NOT NULL DEFAULT 'open',
+      created_ts INTEGER NOT NULL,
+      updated_ts INTEGER NOT NULL)"
+   "CREATE INDEX IF NOT EXISTS sim_problems_status
+      ON sim_problems(status, updated_ts)"
+
+   "CREATE TABLE IF NOT EXISTS sim_attempts (
+      id                INTEGER PRIMARY KEY AUTOINCREMENT,
+      problem_id        INTEGER NOT NULL REFERENCES sim_problems(id) ON DELETE CASCADE,
+      target_kind       TEXT    NOT NULL,
+      change_ref        TEXT    NOT NULL DEFAULT '',
+      rationale         TEXT    NOT NULL DEFAULT '',
+      predicted_outcome TEXT    NOT NULL DEFAULT '',
+      observed_outcome  TEXT    NOT NULL DEFAULT '',
+      verdict           TEXT    NOT NULL DEFAULT 'pending',
+      model             TEXT    NOT NULL DEFAULT '',
+      channel           TEXT    NOT NULL DEFAULT '',
+      config_hash       TEXT    NOT NULL DEFAULT '',
+      created_ts        INTEGER NOT NULL,
+      evaluated_ts      INTEGER)"
+   "CREATE INDEX IF NOT EXISTS sim_attempts_problem
+      ON sim_attempts(problem_id, id)"
 
    ;; ---- 6. Live views ------------------------------------------------
    "CREATE VIEW IF NOT EXISTS live_assertions AS

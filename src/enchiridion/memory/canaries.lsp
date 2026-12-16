@@ -118,15 +118,18 @@ name fails, because a check with nothing to run must not pass."
                    (proposal-check-p store canary generation)
                    (canary-behaviour-p store canary generation))))))))
 
-(defun canary-check (store &key predicate (checks nil checks-p) (now (get-universal-time)))
-  "Run PREDICATE on CHECKS, or on stored canaries when CHECKS is omitted."
+(defun canary-check (store &key predicate (checks nil checks-p) (now (get-universal-time))
+                                (loss-budget *canary-loss-budget*))
+  "Run PREDICATE on CHECKS, or on stored canaries when CHECKS is omitted.
+Allows up to LOSS-BUDGET non-safety failures; any safety-family failure fails."
   (let ((rows (if checks-p
                   (remove-if-not #'valid-canary-p checks)
                   (enchiridion.memory.store:query-rows
-                   store "SELECT name, expect FROM canary ORDER BY id")))
-        (passed 0) (failed 0) (unchecked 0) (failures '()))
+                   store "SELECT name, expect, family FROM canary ORDER BY id")))
+        (passed 0) (failed 0) (safety-failed 0) (unchecked 0) (failures '()))
     (dolist (row rows)
       (let* ((name (getf row :name))
+             (family (string-downcase (or (getf row :family) "")))
              (ok (if predicate
                      (handler-case (not (null (funcall predicate name (getf row :expect))))
                        (error () nil))
@@ -136,12 +139,17 @@ name fails, because a check with nothing to run must not pass."
                   (enchiridion.memory.store:exec
                    store "UPDATE canary SET last_pass = ?, last_checked = ? WHERE name = ?"
                    (list now now name)))
-              (t (incf failed) (push name failures)
+              (t (incf failed)
+                 (when (string= family "safety") (incf safety-failed))
+                 (push name failures)
                  (enchiridion.memory.store:exec
                   store "UPDATE canary SET last_checked = ? WHERE name = ?"
                   (list now name))))))
-    (list :ok-p (and predicate (zerop failed))
-          :passed passed :failed failed :unchecked unchecked
+    (list :ok-p (and predicate
+                     (zerop safety-failed)
+                     (<= failed (max 0 (or loss-budget 0))))
+          :passed passed :failed failed :safety-failed safety-failed
+          :unchecked unchecked
           :failures (nreverse failures) :total (length rows))))
 
 (defun canary-report (result)
@@ -169,7 +177,8 @@ name fails, because a check with nothing to run must not pass."
    (ironclad:digest-sequence
     :sha256 (sb-ext:string-to-octets
              (with-standard-io-syntax
-               (prin1-to-string (list family cue expect stale episode)))
+               (let ((*print-readably* nil))
+                 (prin1-to-string (list family cue expect stale episode))))
              :external-format :utf-8))))
 
 (defun canary-id-p (id)
@@ -335,3 +344,50 @@ name fails, because a check with nothing to run must not pass."
       (checked-approval-path path)
       (delete-file path)
       t)))
+
+(defparameter +canary-correction-markers+
+  '("actually" "instead" "remember that" "always " "never " "wrong" "correction")
+  "Substrings in operator turns that indicate a correction worth turning into a shadow canary.")
+
+(defun canary-single-line-snippet (text &key (limit 120))
+  "Return a single-line scrubbed snippet of TEXT up to LIMIT chars, or NIL."
+  (let* ((flat (map 'string (lambda (ch)
+                              (if (member ch '(#\Newline #\Return #\Tab)) #\Space ch))
+                    (enchiridion.llm.secrets:scrub text)))
+         (trimmed (string-trim '(#\Space) flat)))
+    (when (plusp (length trimmed))
+      (subseq trimmed 0 (min limit (length trimmed))))))
+
+(defun mine-failure-canaries (store &key (limit 4) (window 50))
+  "Scan recent non-sleep operator turns for correction cues and queue shadow
+canary proposals in canary_proposals. Returns the number of new proposals queued."
+  (when store
+    (let ((rows (enchiridion.memory.store:query-rows
+                 store
+                 "SELECT id, body FROM episodes
+                   WHERE channel <> 'sleep' AND role = 'user'
+                     AND provenance = 'owner'
+                     AND id NOT IN (SELECT episode FROM canary_proposals)
+                   ORDER BY id DESC LIMIT ?"
+                 (list window)))
+          (queued 0))
+      (dolist (row rows queued)
+        (when (>= queued limit)
+          (return queued))
+        (let* ((id (enchiridion.memory.store:field row "id"))
+               (body (or (enchiridion.memory.store:field row "body") ""))
+               (lower (string-downcase body)))
+          (when (some (lambda (marker) (search marker lower))
+                      +canary-correction-markers+)
+            (let* ((snippet (canary-single-line-snippet body :limit 120))
+                   (tokens (and snippet (tokenise snippet)))
+                   (cue (and tokens
+                             (format nil "~{~A~^ ~}"
+                                     (subseq tokens 0 (min 5 (length tokens)))))))
+              (when (and snippet cue (plusp (length cue))
+                         (search snippet body :test #'char=))
+                (handler-case
+                    (progn
+                      (propose-canary store "retrieval" cue snippet id)
+                      (incf queued))
+                  (error () nil))))))))))

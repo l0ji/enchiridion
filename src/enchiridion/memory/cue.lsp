@@ -116,29 +116,69 @@ terms all appear in STATE (case-insensitive)."
         unless (zerop (length piece)) collect piece
         while end))
 
+(defun learned-state-row-compatible-p (row channel context-key scope-filter-p)
+  "Return T when assertion ROW matches CONTEXT-KEY or CHANNEL (when SCOPE-FILTER-P)."
+  (let ((row-ctx (or (enchiridion.memory.store:field row "context_key") ""))
+        (row-ch (or (enchiridion.memory.store:field row "channel") "")))
+    (cond
+      ((and (stringp context-key) (plusp (length context-key)))
+       (or (zerop (length row-ctx))
+           (string-equal row-ctx context-key)))
+      ((and scope-filter-p channel)
+       (let ((want (string-downcase (string channel))))
+         (or (zerop (length row-ch))
+             (string-equal row-ch want))))
+      (t t))))
+
 (defun learned-state-block (store &key (limit 12) (char-budget 1200)
                                       (now (get-universal-time))
-                                      (generation (live-generation-id store)))
+                                      (generation (live-generation-id store))
+                                      channel context-key
+                                      (scope-filter-p *memory-scope-filter-p*))
   "Return a bulleted string of the highest-importance live assertions in GENERATION,
-capped at CHAR-BUDGET. Never signals."
-  (let ((rows (handler-case
-                  (enchiridion.memory.store:query-rows
-                   store
-                   "SELECT a.subject, a.relation, a.object, a.polarity
-                      FROM assertions a
-                      JOIN activation v ON v.kind = 'assertion' AND v.id = a.id
-                     WHERE a.generation_id = ?
-                       AND (a.valid_to IS NULL OR a.valid_to > ?)
-                     ORDER BY v.imp DESC, a.valid_from DESC
-                     LIMIT ?"
-                   (list generation now limit))
-                (error () nil))))
+filtered by EBM status/retraction and optional CONTEXT-KEY/CHANNEL, capped at CHAR-BUDGET.
+Never signals."
+  (let* ((filter-p (or (and (stringp context-key) (plusp (length context-key)))
+                       (and scope-filter-p channel)))
+         (fetch-limit (if filter-p (* (max 1 limit) 4) limit))
+         (rows (handler-case
+                   (enchiridion.memory.store:query-rows
+                    store
+                    "SELECT a.subject, a.relation, a.object, a.polarity,
+                            a.belief_status, a.retracted_p,
+                            e.channel, e.context_key
+                       FROM assertions a
+                       JOIN activation v ON v.kind = 'assertion' AND v.id = a.id
+                       LEFT JOIN episodes e ON e.id = a.episode_id
+                      WHERE a.generation_id = ?
+                        AND a.tx_to IS NULL
+                        AND COALESCE(a.retracted_p, 0) = 0
+                        AND COALESCE(a.belief_status, 'supported') NOT IN ('contradicted', 'stale')
+                        AND (a.valid_to IS NULL OR a.valid_to > ?)
+                      ORDER BY v.imp DESC, a.valid_from DESC
+                      LIMIT ?"
+                    (list generation now fetch-limit))
+                 (error () nil)))
+         (compatible (if filter-p
+                         (remove-if-not
+                          (lambda (row)
+                            (learned-state-row-compatible-p
+                             row channel context-key scope-filter-p))
+                          rows)
+                         rows))
+         (selected (subseq compatible 0 (min limit (length compatible)))))
     (with-output-to-string (s)
       (let ((used 0))
-        (dolist (row rows)
+        (dolist (row selected)
           (when (< used char-budget)
             (let* ((pol (enchiridion.memory.store:field row "polarity"))
-                   (line (format nil "- ~A ~A ~A~A~%"
+                   (status (or (enchiridion.memory.store:field row "belief_status")
+                               "supported"))
+                   (prefix (if (string-equal status "hypothesized")
+                               "[hypothesis] "
+                               ""))
+                   (line (format nil "- ~A~A ~A ~A~A~%"
+                                 prefix
                                  (enchiridion.memory.store:field row "subject")
                                  (enchiridion.memory.store:field row "relation")
                                  (if (and pol (eql pol 0)) "not " "")
@@ -171,7 +211,9 @@ capped at CHAR-BUDGET. Never signals."
                           :body (enchiridion.memory.store:field row "text")))))
 
 (defun push-pack (store cue &key (state nil) (limit 4) (char-budget 1200)
-                                (now (get-universal-time)))
+                                (now (get-universal-time))
+                                channel context-key
+                                (scope-filter-p *memory-scope-filter-p*))
   "Assemble pushed context for CUE within CHAR-BUDGET in priority order:
 cue index, applicable procedures, pending intentions, then learned-state block."
   (declare (ignore now))
@@ -201,7 +243,10 @@ cue index, applicable procedures, pending intentions, then learned-state block."
       (dolist (i (fire-intentions store state :limit limit))
         (add (format nil "[intention] ~A" (getf i :body))))
       ;; Channel 4: the learned-state block, last.
-      (let ((block (learned-state-block store :limit 6 :char-budget 400)))
+      (let ((block (learned-state-block store :limit 6 :char-budget 400
+                                              :channel channel
+                                              :context-key context-key
+                                              :scope-filter-p scope-filter-p)))
         (when (plusp (length block)) (add block))))
     (with-output-to-string (s)
       (dolist (line (nreverse lines))

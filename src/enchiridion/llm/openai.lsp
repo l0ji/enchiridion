@@ -195,29 +195,31 @@ and turns NIL, +JSON-NULL+, or empty strings into \"{}\"."
   (let ((blocks (when (plusp (length (message-content message)))
                   (list (json-object :type "text" :text (message-content message))))))
     (dolist (part parts)
-      (let* ((kind (enchiridion.media:part-kind part))
-             (mime (enchiridion.media:part-mime part))
-             (data (cl-base64:usb8-array-to-base64-string
-                    (enchiridion.media:part-bytes part)))
-             (uri (format nil "data:~A;base64,~A" mime data)))
-        (push (cond
-                ((eq kind :image)
-                 (json-object :type "image_url" :image_url (json-object :url uri)))
-                ((eq kind :audio)
-                 (json-object :type "input_audio"
-                              :input_audio (json-object :data data
-                                                       :format (audio-format mime (and dialect (eq (dialect-profile dialect) :openrouter))))))
-                ((eq kind :document)
-                 (json-object :type "file"
-                              :file (json-object :filename (or (enchiridion.media:part-name part) "document.pdf")
-                                                 :file_data uri)))
-                ((and (eq kind :video) (eq (dialect-profile dialect) :openrouter))
-                 (json-object :type "video_url" :video_url (json-object :url uri)))
-                (t (error "OpenAI dialect does not support ~A input" kind)))
-              blocks)))
+      (let ((kind (enchiridion.media:part-kind part)))
+        (if (eq kind :text)
+            (push (json-object :type "text" :text (text-part-content part)) blocks)
+            (let* ((mime (enchiridion.media:part-mime part))
+                   (data (cl-base64:usb8-array-to-base64-string
+                          (enchiridion.media:part-bytes part)))
+                   (uri (format nil "data:~A;base64,~A" mime data)))
+              (push (cond
+                      ((eq kind :image)
+                       (json-object :type "image_url" :image_url (json-object :url uri)))
+                      ((eq kind :audio)
+                       (json-object :type "input_audio"
+                                    :input_audio (json-object :data data
+                                                             :format (audio-format mime (and dialect (eq (dialect-profile dialect) :openrouter))))))
+                      ((eq kind :document)
+                       (json-object :type "file"
+                                    :file (json-object :filename (or (enchiridion.media:part-name part) "document.pdf")
+                                                       :file_data uri)))
+                      ((and (eq kind :video) (eq (dialect-profile dialect) :openrouter))
+                       (json-object :type "video_url" :video_url (json-object :url uri)))
+                      (t (error "OpenAI dialect does not support ~A input" kind)))
+                    blocks)))))
     (let ((blocks (nreverse blocks)))
       (if (and (= (length blocks) 1) (string= (gethash "type" (first blocks)) "text"))
-          (message-content message)
+          (gethash "text" (first blocks))
           (coerce blocks 'vector)))))
 
 (declaim (ftype (function (message &optional t t) hash-table)

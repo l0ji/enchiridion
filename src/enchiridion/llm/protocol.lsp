@@ -37,6 +37,20 @@
   "Return a message carrying the result of tool call ID."
   (%make-message :role "tool" :content text :tool-call-id id :parts parts))
 
+(declaim (ftype (function (t) string) text-part-content))
+
+(defun text-part-content (part)
+  "Return a labeled, secret-scrubbed text representation of a :TEXT media PART."
+  (let* ((raw-name (enchiridion.media:part-name part))
+         (name (when (and (stringp raw-name) (plusp (length raw-name)))
+                 (substitute #\Space #\Newline
+                             (substitute #\Space #\Return raw-name))))
+         (mime (enchiridion.media:part-mime part))
+         (text (enchiridion.llm.secrets:scrub (enchiridion.media:part-text part))))
+    (if name
+        (format nil "[Attachment: ~A (~A)]~%~A" name mime text)
+        (format nil "[Attachment (~A)]~%~A" mime text))))
+
 (defun prepare-message-inputs (provider-id model messages accepted-p)
   "Replace unsupported inputs with a notice without changing the source messages."
   (unless (some #'message-parts messages) (return-from prepare-message-inputs messages))

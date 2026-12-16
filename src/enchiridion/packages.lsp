@@ -88,7 +88,8 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
 (defpackage #:enchiridion.media
   (:use #:cl)
   (:export #:part #:part-kind #:part-mime #:part-name #:part-bytes #:part-size
-           #:from-bytes #:from-file #:summary #:+max-bytes+ #:+max-parts+
+           #:part-text #:from-bytes #:from-file #:summary
+           #:+max-bytes+ #:+max-text-bytes+ #:+max-parts+
            #:remember #:recall #:forget-store))
 
 (defpackage #:enchiridion.browser

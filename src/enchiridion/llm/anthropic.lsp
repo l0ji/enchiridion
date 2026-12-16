@@ -101,22 +101,25 @@ JSON object rather than a plist that STRINGIFY would emit as an array."
 (defun anthropic-input-p (part &optional (image-limit 10000000))
   "Check image size after base64 expansion, before allocating the encoded string."
   (let ((mime (enchiridion.media:part-mime part)))
-    (or (equal mime "application/pdf")
+    (or (eq (enchiridion.media:part-kind part) :text)
+        (equal mime "application/pdf")
         (and (member mime '("image/png" "image/jpeg" "image/gif" "image/webp") :test #'equal)
              (<= (* 4 (ceiling (enchiridion.media:part-size part) 3)) image-limit)))))
 
 (declaim (ftype (function (t) hash-table) anthropic-part-block))
 
 (defun anthropic-part-block (part)
-  "Encode a supported image or document PART for Anthropic."
-  (let ((mime (enchiridion.media:part-mime part))
-        (data (cl-base64:usb8-array-to-base64-string
-               (enchiridion.media:part-bytes part))))
-    (ecase (enchiridion.media:part-kind part)
-      (:image (json-object :type "image"
-                           :source (json-object :type "base64" :media_type mime :data data)))
-      (:document (json-object :type "document"
-                             :source (json-object :type "base64" :media_type mime :data data))))))
+  "Encode a supported text, image, or document PART for Anthropic."
+  (if (eq (enchiridion.media:part-kind part) :text)
+      (anthropic-text-block (text-part-content part))
+      (let ((mime (enchiridion.media:part-mime part))
+            (data (cl-base64:usb8-array-to-base64-string
+                   (enchiridion.media:part-bytes part))))
+        (ecase (enchiridion.media:part-kind part)
+          (:image (json-object :type "image"
+                               :source (json-object :type "base64" :media_type mime :data data)))
+          (:document (json-object :type "document"
+                                 :source (json-object :type "base64" :media_type mime :data data)))))))
 
 (declaim (ftype (function (message) hash-table) anthropic-tool-result-block))
 

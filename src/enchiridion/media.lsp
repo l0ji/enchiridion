@@ -3,6 +3,7 @@
 (in-package #:enchiridion.media)
 
 (defparameter +max-bytes+ (* 16 1024 1024))
+(defparameter +max-text-bytes+ (* 256 1024))
 (defparameter +max-parts+ 8)
 
 (defparameter +mime-kinds+
@@ -15,7 +16,11 @@
     ("audio/opus" . :audio) ("audio/webm" . :audio)
     ("video/mp4" . :video) ("video/webm" . :video)
     ("video/quicktime" . :video) ("video/mpeg" . :video)
-    ("application/pdf" . :document)))
+    ("application/pdf" . :document)
+    ("application/json" . :text) ("application/x-ndjson" . :text)
+    ("application/xml" . :text) ("application/yaml" . :text)
+    ("application/x-yaml" . :text) ("application/toml" . :text)
+    ("application/javascript" . :text)))
 
 (defclass part ()
   ((kind :initarg :kind :reader part-kind)
@@ -31,14 +36,47 @@
   "Return PART's byte count without copying its contents."
   (length (stored-bytes part)))
 
+(defun part-text (part)
+  "Return PART's validated UTF-8 text."
+  (unless (eq (part-kind part) :text)
+    (error "Media part ~A is not text" part))
+  (let ((text (enchiridion.compat:decode-utf8 (stored-bytes part))))
+    (if (and (plusp (length text)) (char= (char text 0) (code-char #xFEFF)))
+        (subseq text 1)
+        text)))
+
 (defmethod print-object ((part part) stream)
   (print-unreadable-object (part stream :type t :identity nil)
     (format stream "~A ~A ~D bytes" (part-kind part) (part-mime part)
             (length (stored-bytes part)))))
 
+(defun normalize-mime (mime)
+  (when (stringp mime)
+    (let* ((semi (position #\; mime))
+           (base (if semi (subseq mime 0 semi) mime))
+           (trimmed (string-downcase (string-trim '(#\Space #\Tab) base))))
+      (when (plusp (length trimmed))
+        trimmed))))
+
+(defun valid-text-subtype-p (subtype)
+  (and (plusp (length subtype))
+       (notany (lambda (ch)
+                 (or (char<= ch #\Space) (find ch "/;")))
+               subtype)))
+
 (defun mime-kind (mime)
-  (cdr (assoc (string-downcase (string-trim '(#\Space #\Tab) mime))
-              +mime-kinds+ :test #'string=)))
+  (let ((normalized (normalize-mime mime)))
+    (when normalized
+      (or (cdr (assoc normalized +mime-kinds+ :test #'string=))
+          (when (and (uiop:string-prefix-p "text/" normalized)
+                     (valid-text-subtype-p (subseq normalized 5)))
+            :text)))))
+
+(defun valid-utf8-p (bytes)
+  (and (not (find 0 bytes))
+       (handler-case
+           (progn (enchiridion.compat:decode-utf8 bytes) t)
+         (error () nil))))
 
 (defun prefix-p (bytes prefix)
   (and (>= (length bytes) (length prefix))
@@ -80,28 +118,9 @@
     ((string= mime "video/mpeg")
      (and (>= (length bytes) 4) (= (aref bytes 0) 0) (= (aref bytes 1) 0)
           (= (aref bytes 2) 1) (member (aref bytes 3) '(176 179 184))))
+    ((eq (mime-kind mime) :text)
+     (valid-utf8-p bytes))
     (t nil)))
-
-(defun make-validated-part (bytes mime name)
-  (unless (and (stringp mime) (mime-kind mime))
-    (error "Unsupported media MIME type: ~S" mime))
-  (unless (and (vectorp bytes) (not (stringp bytes))
-               (every (lambda (byte) (typep byte '(unsigned-byte 8))) bytes))
-    (error "Media bytes must be a vector of octets"))
-  (unless (<= 1 (length bytes) +max-bytes+)
-    (error "Media size must be between 1 and ~D bytes" +max-bytes+))
-  (setf bytes (make-array (length bytes) :element-type '(unsigned-byte 8)
-                          :initial-contents bytes))
-  (let ((normalized (string-downcase (string-trim '(#\Space #\Tab) mime))))
-    (unless (valid-signature-p bytes normalized)
-      (error "Media bytes do not match MIME type ~A" normalized))
-    (make-instance 'part :kind (mime-kind normalized) :mime normalized
-                   :name (and name (princ-to-string name))
-                   :bytes bytes)))
-
-(defun from-bytes (bytes mime &optional name)
-  "Build a validated media part from octets and a supported MIME type."
-  (make-validated-part bytes mime name))
 
 (defun extension-mime (path)
   (let ((dot (position #\. (namestring path) :from-end t)))
@@ -113,7 +132,59 @@
                     ("aac" . "audio/aac") ("flac" . "audio/flac") ("ogg" . "audio/ogg")
                     ("opus" . "audio/opus") ("mp4" . "video/mp4") ("webm" . "video/webm")
                     ("mov" . "video/quicktime") ("mpeg" . "video/mpeg") ("mpg" . "video/mpeg")
-                    ("pdf" . "application/pdf")) :test #'string=)))))
+                    ("pdf" . "application/pdf")
+                    ("txt" . "text/plain") ("log" . "text/plain")
+                    ("md" . "text/markdown") ("markdown" . "text/markdown")
+                    ("csv" . "text/csv") ("tsv" . "text/tab-separated-values")
+                    ("json" . "application/json") ("jsonl" . "application/x-ndjson")
+                    ("ndjson" . "application/x-ndjson")
+                    ("yaml" . "application/yaml") ("yml" . "application/yaml")
+                    ("toml" . "application/toml") ("xml" . "application/xml")
+                    ("html" . "text/html") ("htm" . "text/html")
+                    ("css" . "text/css")
+                    ("js" . "text/javascript") ("mjs" . "text/javascript") ("cjs" . "text/javascript")
+                    ("ts" . "text/plain") ("tsx" . "text/plain") ("jsx" . "text/plain")
+                    ("py" . "text/plain") ("rb" . "text/plain") ("rs" . "text/plain")
+                    ("go" . "text/plain") ("c" . "text/plain") ("h" . "text/plain")
+                    ("cc" . "text/plain") ("cpp" . "text/plain") ("hpp" . "text/plain")
+                    ("java" . "text/plain") ("sh" . "text/plain") ("bash" . "text/plain")
+                    ("zsh" . "text/plain") ("sql" . "text/plain")
+                    ("lsp" . "text/plain") ("lisp" . "text/plain") ("cl" . "text/plain")
+                    ("asd" . "text/plain") ("el" . "text/plain") ("scm" . "text/plain")
+                    ("clj" . "text/plain") ("ini" . "text/plain") ("cfg" . "text/plain")
+                    ("conf" . "text/plain") ("diff" . "text/plain") ("patch" . "text/plain")
+                    ("org" . "text/plain") ("rst" . "text/plain") ("tex" . "text/plain"))
+                  :test #'string=)))))
+
+(defun resolve-mime (mime name)
+  (let ((normalized (normalize-mime mime)))
+    (if (and normalized (not (string= normalized "application/octet-stream")))
+        normalized
+        (when (and (stringp name) (plusp (length name)))
+          (extension-mime name)))))
+
+(defun make-validated-part (bytes mime name)
+  (let* ((normalized (resolve-mime mime name))
+         (kind (and normalized (mime-kind normalized))))
+    (unless kind
+      (error "Unsupported media MIME type: ~S" mime))
+    (unless (and (vectorp bytes) (not (stringp bytes))
+                 (every (lambda (byte) (typep byte '(unsigned-byte 8))) bytes))
+      (error "Media bytes must be a vector of octets"))
+    (let ((limit (if (eq kind :text) +max-text-bytes+ +max-bytes+)))
+      (unless (<= 1 (length bytes) limit)
+        (error "Media size must be between 1 and ~D bytes" limit)))
+    (setf bytes (make-array (length bytes) :element-type '(unsigned-byte 8)
+                            :initial-contents bytes))
+    (unless (valid-signature-p bytes normalized)
+      (error "Media bytes do not match MIME type ~A" normalized))
+    (make-instance 'part :kind kind :mime normalized
+                   :name (and name (princ-to-string name))
+                   :bytes bytes)))
+
+(defun from-bytes (bytes mime &optional name)
+  "Build a validated media part from octets and a supported MIME type."
+  (make-validated-part bytes mime name))
 
 (defun detected-mime (bytes fallback)
   (cond ((prefix-p bytes #(137 80 78 71 13 10 26 10)) "image/png")

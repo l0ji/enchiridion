@@ -947,10 +947,13 @@ before websocket-driver discards it."))
          :documentation "Injected turn handler (lambda (msg) ...) returning a result plist.")
    (handling-p :accessor fluxer-channel-handling-p :initform nil :type boolean)
    (room-turn :reader fluxer-channel-room-turn :initarg :room-turn :initform nil)
+   (room-judge :reader fluxer-channel-room-judge :initarg :room-judge :initform nil :type t)
    (room-pending :accessor fluxer-channel-room-pending :initform nil)
    (room-ready :accessor fluxer-channel-room-ready :initform nil)
    (room-seen :accessor fluxer-channel-room-seen :initform nil)
    (room-wake-time :accessor fluxer-channel-room-wake-time :initform nil)
+   (room-ambient-chars :accessor fluxer-channel-room-ambient-chars :initform 0 :type integer)
+   (room-flood-muted-p :accessor fluxer-channel-room-flood-muted-p :initform nil :type boolean)
    (reuse :reader fluxer-channel-reuse :initform (enchiridion.channel:make-turn-reuse))
    (followups-p :reader fluxer-channel-followups-p :initarg :followups-p :initform nil
                 :type boolean)
@@ -1063,14 +1066,16 @@ before websocket-driver discards it."))
   (:documentation
    "Fluxer DM and optional room channel with separate turn and reaction workers."))
 
-(declaim (ftype (function (&key (:turn t) (:room-turn t) (:config t) (:followups-p boolean))
+(declaim (ftype (function (&key (:turn t) (:room-turn t) (:room-judge t)
+                                (:config t) (:followups-p boolean))
                            (values fluxer-channel &rest t))
                 make-fluxer-channel))
 
-(defun make-fluxer-channel (&key turn room-turn config (followups-p nil))
+(defun make-fluxer-channel (&key turn room-turn room-judge config (followups-p nil))
   "Return a stopped channel with separate callbacks for DMs and room batches."
   (make-instance 'fluxer-channel :name "fluxer" :turn turn :config config
-                 :room-turn room-turn :followups-p followups-p))
+                 :room-turn room-turn :room-judge room-judge
+                 :followups-p followups-p))
 
 ;;;; What the configuration says.
 
@@ -2208,7 +2213,7 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
 (defconstant +room-text-limit+ 500)
 (defconstant +room-seen-limit+ 128)
 
-(defstruct room-batch target anchor messages first-at last-at)
+(defstruct room-batch target anchor messages first-at last-at (mentioned-p nil :type boolean))
 
 (declaim (ftype (function (list) (or null integer)) room-debounce-seconds))
 
@@ -2522,13 +2527,33 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
 
 (defun handle-room-batch (channel batch)
   "Reply to the platform route without entering the DM turn or reaction paths."
+  (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
+    (cond
+      ((room-batch-mentioned-p batch)
+       (setf (fluxer-channel-room-ambient-chars channel) 0
+             (fluxer-channel-room-flood-muted-p channel) nil))
+      ((not (fluxer-channel-room-flood-muted-p channel))
+       (setf (fluxer-channel-room-ambient-chars channel) 0))))
   (handler-case
-      (let ((reply (enchiridion.compat:with-deadline
-                       (30 :on-timeout (progn (note "the room model deadline expired.") nil))
-                     (funcall (fluxer-channel-room-turn channel) (room-batch-messages batch)))))
-        (when (non-blank-string reply)
-          (send-reply channel (room-batch-target batch) reply
-                      :reply-to (room-batch-anchor batch) :suppress-mentions-p t)))
+      (let* ((judge (fluxer-channel-room-judge channel))
+             (speak-p
+               (or (room-batch-mentioned-p batch)
+                   (not (functionp judge))
+                   (handler-case
+                       (enchiridion.compat:with-deadline
+                           (15 :on-timeout
+                               (progn (note "the room judge deadline expired.") t))
+                         (not (null (funcall judge (room-batch-messages batch)))))
+                     (error (condition)
+                       (note "the room judge failed (~A)." (type-of condition))
+                       t)))))
+        (when speak-p
+          (let ((reply (enchiridion.compat:with-deadline
+                           (30 :on-timeout (progn (note "the room model deadline expired.") nil))
+                         (funcall (fluxer-channel-room-turn channel) (room-batch-messages batch)))))
+            (when (non-blank-string reply)
+              (send-reply channel (room-batch-target batch) reply
+                          :reply-to (room-batch-anchor batch) :suppress-mentions-p t)))))
     (error (condition) (note "the room turn failed (~A)." (type-of condition))))
   nil)
 
@@ -2551,6 +2576,8 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
   (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
     (setf (enchiridion.channel:channel-paused-p channel) t
           (fluxer-channel-room-pending channel) nil
+          (fluxer-channel-room-ambient-chars channel) 0
+          (fluxer-channel-room-flood-muted-p channel) nil
           (fluxer-channel-typing channel) nil))
   (values "" t))
 
@@ -2587,6 +2614,8 @@ messages :FAILED. Must run before STOP-REACTION-WORKER so failure markers can be
             (fluxer-channel-pending channel) nil
             (fluxer-channel-room-pending channel) nil
             (fluxer-channel-room-ready channel) nil
+            (fluxer-channel-room-ambient-chars channel) 0
+            (fluxer-channel-room-flood-muted-p channel) nil
             (fluxer-channel-handling-p channel) nil
             (fluxer-channel-active-route channel) nil
             (fluxer-channel-typing channel) nil))
@@ -2717,21 +2746,37 @@ Does not reset reconnect attempts (handled by NEXT-ATTEMPT after +RECONNECT-STAB
             (push id (fluxer-channel-room-seen channel))
             (let ((tail (nthcdr (1- +room-seen-limit+) (fluxer-channel-room-seen channel))))
               (when tail (setf (cdr tail) nil)))
-            (let ((batch (or (fluxer-channel-room-pending channel)
-                             (setf (fluxer-channel-room-pending channel)
-                                   (make-room-batch :target target :first-at now)))))
-              (setf (room-batch-anchor batch) id (room-batch-last-at batch) now)
-              (push (subseq text 0 (min +room-text-limit+ (length text)))
-                    (room-batch-messages batch))
-              (let ((tail (nthcdr (1- +room-message-limit+) (room-batch-messages batch))))
-                (when tail (setf (cdr tail) nil))))
-            (let ((last (fluxer-channel-room-wake-time channel)))
-              (when (and (null (fluxer-channel-room-ready channel))
-                         (or (null last) (>= (- now last) +room-wake-spacing+))
-                         (directly-mentioned-p data self))
-                (setf (fluxer-channel-room-ready channel) (take-room-batch channel now))))
-            (when (or (fluxer-channel-room-ready channel) (room-debounce-seconds options))
-              (bordeaux-threads:condition-notify (fluxer-channel-pending-ready channel))))))))
+            (let ((mentioned-p (directly-mentioned-p data self))
+                  (ambient-limit (getf options :room-ambient-char-limit)))
+              (if mentioned-p
+                  (setf (fluxer-channel-room-ambient-chars channel) 0
+                        (fluxer-channel-room-flood-muted-p channel) nil)
+                  (progn
+                    (incf (fluxer-channel-room-ambient-chars channel) (length text))
+                    (when (and (integerp ambient-limit)
+                               (plusp ambient-limit)
+                               (> (fluxer-channel-room-ambient-chars channel) ambient-limit))
+                      (unless (fluxer-channel-room-flood-muted-p channel)
+                        (setf (fluxer-channel-room-flood-muted-p channel) t)
+                        (note "room ambient flood cap reached; waiting for direct mention."))
+                      (return-from offer-room-message nil))))
+              (let ((batch (or (fluxer-channel-room-pending channel)
+                               (setf (fluxer-channel-room-pending channel)
+                                     (make-room-batch :target target :first-at now)))))
+                (setf (room-batch-anchor batch) id (room-batch-last-at batch) now)
+                (when mentioned-p
+                  (setf (room-batch-mentioned-p batch) t))
+                (push (subseq text 0 (min +room-text-limit+ (length text)))
+                      (room-batch-messages batch))
+                (let ((tail (nthcdr (1- +room-message-limit+) (room-batch-messages batch))))
+                  (when tail (setf (cdr tail) nil))))
+              (let ((last (fluxer-channel-room-wake-time channel)))
+                (when (and (null (fluxer-channel-room-ready channel))
+                           (or (null last) (>= (- now last) +room-wake-spacing+))
+                           mentioned-p)
+                  (setf (fluxer-channel-room-ready channel) (take-room-batch channel now))))
+              (when (or (fluxer-channel-room-ready channel) (room-debounce-seconds options))
+                (bordeaux-threads:condition-notify (fluxer-channel-pending-ready channel)))))))))
   nil)
 
 (declaim (ftype (function (fluxer-channel t) null) observe-room-probe))

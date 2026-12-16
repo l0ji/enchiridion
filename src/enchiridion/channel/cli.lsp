@@ -378,7 +378,8 @@ here: their handlers own that refusal."
      ("skills show <n>" "Print the Nth skill file."))
     ("tools"
      ("tools [list]" "List registered tools with schema token estimates (default).")
-     ("tools show <name>" "Print one tool's JSON schema."))
+     ("tools show <name>" "Print one tool's JSON schema.")
+     ("tools hooks [stage]" "List registered runtime lifecycle hooks, optionally filtered by stage."))
     ("blocks"
      ("blocks [show]" "Show memory blocks with character counts and limits (default).")
      ("blocks edit <n>" "Print the path of the Nth memory block file."))
@@ -394,6 +395,7 @@ here: their handlers own that refusal."
     ("memory"
      ("memory <query...>" "Full-text search over saved memories and past turns.")
      ("memory status" "Show episode counts, live generation, and retrieval switches.")
+     ("memory sim" "List recent Self-Improvement Memory (SIM) problems and attempts.")
      ("memory trace [id [--show-pack]]" "List recent retrievals or show references; --show-pack prints the exact captured block.")
      ("memory preflight" "Check T2 promotion readiness without building a candidate.")
      ("memory candidates" "List all generations and their gate verdicts.")
@@ -1356,7 +1358,9 @@ belongs in the listing the operator reads."
            (say "~A" (enchiridion.tools:schema-json-string
                       (enchiridion.tools:tool-schema tool)))
            0)))
-      (t (say "tools takes list or show NAME.") 2))))
+      ((string= action "hooks")
+       (cmd-hooks (rest arguments)))
+      (t (say "tools takes list, show NAME, or hooks [STAGE].") 2))))
 
 (defparameter +block-files+
   '(("soul" . "SOUL.md")
@@ -1423,6 +1427,31 @@ file a block is backed by."
   (show-or-edit arguments "operator" "OPERATOR.md"))
 
 (declaim (ftype (function (list) integer) cmd-world))
+
+(defun cmd-hooks (arguments)
+  "List registered lifecycle hooks, optionally filtered by STAGE."
+  (let* ((stage-arg (first arguments))
+         (stage (when stage-arg
+                  (find stage-arg enchiridion.hooks:+hook-stages+
+                        :key #'symbol-name
+                        :test #'string-equal))))
+    (when (and stage-arg (null stage))
+      (say "Unknown hook stage ~A. Valid stages: ~{~(~A~)~^, ~}."
+           stage-arg enchiridion.hooks:+hook-stages+)
+      (return-from cmd-hooks 2))
+    (let ((hooks (enchiridion.hooks:list-hooks :stage stage)))
+      (if (null hooks)
+          (say "no hooks registered~@[ for ~(~A~)~]." stage)
+          (dolist (hook hooks)
+            (say "~(~A~)  prio=~D  gen=~D  ~:[off~;on ~]  ~A~@[ — ~A~]"
+                 (enchiridion.hooks:hook-stage hook)
+                 (enchiridion.hooks:hook-priority hook)
+                 (enchiridion.hooks:hook-generation hook)
+                 (enchiridion.hooks:hook-enabled-p hook)
+                 (enchiridion.hooks:hook-name hook)
+                 (let ((d (enchiridion.hooks:hook-description hook)))
+                   (and (plusp (length d)) d))))))
+    0))
 
 (defun cmd-world (arguments)
   "Show or point at WORLD.md, the agent's environment."
@@ -1688,6 +1717,18 @@ Anything else is a search query, so the common call keeps working."
                               :cue-index :canaries))
                  (say "~(~A~): ~A" key (getf status key))))
              0)
+            ((string= action "sim")
+             (let ((attempts (enchiridion.memory:sim-attempts store :limit 20)))
+               (if (null attempts)
+                   (say "no SIM entries yet.")
+                   (dolist (row attempts)
+                     (flet ((f (name) (enchiridion.memory.store:field row name)))
+                       (say "~D [~A] ~A (~A) ~A~@[ -> ~A~]"
+                            (f "id") (f "problem_slug") (f "target_kind")
+                            (f "verdict") (f "rationale")
+                            (let ((o (f "observed_outcome")))
+                              (and o (plusp (length o)) o)))))))
+             0)
             ((string= action "preflight")
              (print-t2-preflight store)
              0)
@@ -1871,6 +1912,23 @@ Anything else is a search query, so the common call keeps working."
 
 (declaim (ftype (function (list) integer) cmd-usage))
 
+(defun print-usage-verdicts (store)
+  "Print prompt-cache verdict summary for the most recent 200 ledger rows."
+  (let* ((rows (handler-case (enchiridion.memory.store:recent-usage-rows store :limit 200)
+                 (error () '())))
+         (report (and rows (enchiridion.kernel:classify-usage-verdicts rows))))
+    (say "cache verdicts")
+    (if (and report (plusp (getf report :calls)))
+        (let ((pct (round (* 100.0 (getf report :hit-ratio))))
+              (verdicts (getf report :verdicts)))
+          (say "  ~D call~:P, ~D% cache hit (~{~(~A~) ~D~^, ~})"
+               (getf report :calls)
+               pct
+               (loop for (kind . count) in verdicts
+                     collect kind collect count)))
+        (say "  the ledger is empty."))
+    nil))
+
 (defun cmd-usage (arguments)
   "Print the token ledger grouped by model, channel, and day."
   (declare (ignore arguments))
@@ -1881,6 +1939,7 @@ Anything else is a search query, so the common call keeps working."
           (print-usage-group store :model "model" "by model")
           (print-usage-group store :channel "channel" "by channel")
           (print-usage-group store :day "day" "by day")
+          (print-usage-verdicts store)
           0))))
 
 (declaim (ftype (function (t) string) one-line))
@@ -2441,7 +2500,7 @@ Each row is (name min-args max-args handler summary requirements)."
           '(:default ()))
    (list "skills" 0 2 #'cmd-skills "List or show agent skills"
          '(:default (:directory)))
-   (list "tools" 0 2 #'cmd-tools "List tools or show a JSON schema"
+   (list "tools" 0 2 #'cmd-tools "List tools, hooks, or show a JSON schema"
          '(:default ()))
    (list "blocks" 0 2 #'cmd-blocks "Show memory block sizes and limits"
          '(:default (:config :directory)

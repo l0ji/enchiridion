@@ -412,3 +412,22 @@
                   (ok (equal "trusted"
                              (enchiridion:config-value
                               (enchiridion:read-config) :model-primary))))))))))))
+
+(deftest config-warnings-spot-typos-without-leaking-values ()
+  (ok (null (enchiridion:config-warnings (enchiridion:default-config))))
+  (progv '(enchiridion.user:*enchiridion-config*) '(nil)
+    (load (merge-pathnames "../config.example.lsp"
+                           (asdf:system-source-directory "enchiridion-tests"))
+          :verbose nil :print nil)
+    (ok (null (enchiridion:config-warnings
+               (symbol-value 'enchiridion.user:*enchiridion-config*)))))
+  (let* ((bad '(:llm (:max-token 4096) (:api-key-env "sk-secret-value")
+                :chanels (:cli (:enabled t))
+                :channels (:fluxer (:room-debonce-seconds 5))))
+         (warnings (enchiridion:config-warnings bad))
+         (joined (format nil "~{~A~^~%~}" warnings)))
+    (ok (= 3 (length warnings)))
+    (ok (search ":MAX-TOKENS" joined))
+    (ok (search ":CHANNELS" joined))
+    (ok (search ":ROOM-DEBOUNCE-SECONDS" joined))
+    (ok (null (search "sk-secret-value" joined)))))

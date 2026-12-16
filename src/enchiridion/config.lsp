@@ -98,6 +98,7 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:model-primary nil)
     (:model-cheap nil)
     (:model-sleep nil)
+    (:model-critic nil)
     ;; NIL defers to the selected provider's api-key-env.
     (:api-key-env nil)
     ;; Per-reply cap (required by Anthropic Messages API; ignored by OpenAI wire).
@@ -127,6 +128,7 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     ;; Runtime provider catalog and daily cache TTLs.
     (:providers-url "https://models.dev/api.json")
     (:providers-ttl-seconds 86400)
+    (:adaptation-operator-channels ("cli"))
     (:models-ttl-seconds 86400)
     ;; T disables startup network fetches (explicit refresh still works).
     (:offline nil)
@@ -142,6 +144,7 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
            (:token-env "ENCHIRIDION_HTTP_TOKEN") (:max-body-bytes 65536))
     (:fluxer (:enabled nil) (:allowed-users nil) (:token-env "FLUXER_BOT_TOKEN")
              (:room-probe nil) (:room-gate nil) (:room-debounce-seconds nil)
+             (:room-judge nil) (:room-ambient-char-limit 20000)
              (:dm-debounce-seconds 2)
              (:typing-wait-seconds 8)
              (:outbound-typing t)
@@ -158,6 +161,7 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     :sandbox
     (:agent-uid 1000)
     (:agent-gid 1000)
+    (:allow-private-network nil)
 
     :memory
     (:db nil)
@@ -175,6 +179,8 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:push nil)
     (:record-sleep t)
     (:pack-chars 4450)
+    (:min-pack-score 0.0)
+    (:scope-filter nil)
     (:push-max-fraction 0.5)
     (:maintenance-batch 200)
     ;; Dense embeddings and model reranker (off by default).
@@ -190,8 +196,12 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:t2-episode-threshold 200)
     (:t2-max-episodes-per-tick 25)
     (:t2-max-tokens-per-pass 125000)
-    ;; Extraction keeps a small independent reply budget
+    ;; Extraction keeps a small independent reply budget, with headroom for reasoning models
     (:t2-deriver-max-tokens 1280)
+    (:t2-deriver-reasoning-max-tokens 4096)
+    (:t2-deriver-reasoning-effort nil)
+    (:t2-deriver-batch-size 4)
+    (:t2-deriver-batch-chars 12000)
     (:t2-deriver-deadline-seconds 15)
     (:t2-deriver-concurrency 4)
     ;; T2 deriver model; NIL falls back to :llm :model-cheap.
@@ -200,6 +210,7 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:t2-writes-per-episode 8)
     (:canaries :built-in)
     (:canary-min-families 3)
+    (:canary-loss-budget 0)
     (:gate-margin 0.05)
     (:gate-min-n 100)
     ;; Max Q&A pairs scored per utility run, newest first.
@@ -337,11 +348,12 @@ so the secret loader and scrubber share one authoritative list."
 (declaim (ftype (function (keyword) t) model-for))
 
 (defun model-for (tier)
-  "Return the configured model name for TIER: :PRIMARY, :CHEAP or :SLEEP."
+  "Return the configured model name for TIER: :PRIMARY, :CHEAP, :SLEEP, or :CRITIC."
   (config-lookup (ecase tier
                    (:primary :model-primary)
                    (:cheap :model-cheap)
-                   (:sleep :model-sleep))))
+                   (:sleep :model-sleep)
+                   (:critic :model-critic))))
 
 ;;;; Paths (ENCHIRIDION_HOME overrides current working directory).
 
@@ -473,3 +485,86 @@ Falls back to DEFAULT-CONFIG when no file is found."
           do (setf hash (mod (+ (* hash 33) (char-code character))
                              (expt 2 32))))
     (format nil "~8,'0X" hash)))
+
+(defparameter +extra-llm-keys+
+  '(:cache-p :cache-ttl :betas :timeout :retries :headers :query-params :profile :models)
+  "Optional :LLM keys accepted by provider adapters beyond DEFAULT-CONFIG.")
+
+(defun edit-distance (a b)
+  "Return the Levenshtein edit distance between strings A and B."
+  (let* ((m (length a))
+         (n (length b))
+         (prev (make-array (1+ n)))
+         (curr (make-array (1+ n))))
+    (loop for j from 0 to n do (setf (aref prev j) j))
+    (loop for i from 1 to m
+          for ca = (char a (1- i))
+          do (setf (aref curr 0) i)
+             (loop for j from 1 to n
+                   for cb = (char b (1- j))
+                   for cost = (if (char-equal ca cb) 0 1)
+                   do (setf (aref curr j)
+                            (min (1+ (aref curr (1- j)))
+                                 (1+ (aref prev j))
+                                 (+ (aref prev (1- j)) cost))))
+             (rotatef prev curr))
+    (aref prev n)))
+
+(defun nearest-keyword (needle candidates max-distance)
+  "Return the closest keyword in CANDIDATES within MAX-DISTANCE, or NIL."
+  (let ((target (string-downcase (symbol-name needle)))
+        (best nil)
+        (best-dist (1+ max-distance)))
+    (dolist (candidate candidates best)
+      (let ((distance (edit-distance target (string-downcase (symbol-name candidate)))))
+        (when (< distance best-dist)
+          (setf best candidate
+                best-dist distance))))))
+
+(declaim (ftype (function (t) list) config-warnings))
+
+(defun config-warnings (config)
+  "Return warning strings for unrecognized sections, channels, or keys in CONFIG.
+Never includes configured values so secrets are never echoed."
+  (when (and (consp config) (keywordp (first config)) (consp (second config)))
+    (let* ((shipped (default-config))
+           (warnings '())
+           (current-section nil)
+           (known-channels (mapcar #'first (config-section shipped :channels))))
+      (labels ((note-unknown (unknown kind context candidates max-dist)
+                 (let ((near (nearest-keyword unknown candidates max-dist)))
+                   (push (format nil "unknown ~A ~S~@[ in ~S~]~@[ (did you mean ~S?)~]"
+                                 kind unknown context near)
+                         warnings)))
+               (section-known-keys (section)
+                 (let ((base (mapcar #'first (config-section shipped section))))
+                   (if (eq section :llm)
+                       (append base +extra-llm-keys+)
+                       base))))
+        (dolist (item config)
+          (cond
+            ((keywordp item)
+             (setf current-section item)
+             (unless (member item +config-sections+ :test #'eq)
+               (note-unknown item "section" nil +config-sections+ 2)))
+            ((and (consp item) (keywordp (first item)) current-section)
+             (cond
+               ((not (member current-section +config-sections+ :test #'eq))
+                nil)
+               ((eq current-section :channels)
+                (let ((channel (first item)))
+                  (if (member channel known-channels :test #'eq)
+                      (let ((known-opts (mapcar #'first
+                                                (rest (assoc channel
+                                                             (config-section shipped :channels)
+                                                             :test #'eq)))))
+                        (dolist (opt (rest item))
+                          (when (and (consp opt) (keywordp (first opt))
+                                     (not (member (first opt) known-opts :test #'eq)))
+                            (note-unknown (first opt) "channel option" channel known-opts 3))))
+                      (note-unknown channel "channel" :channels known-channels 2))))
+               (t
+                (let ((known (section-known-keys current-section)))
+                  (unless (member (first item) known :test #'eq)
+                    (note-unknown (first item) "key" current-section known 3)))))))))
+      (nreverse warnings))))

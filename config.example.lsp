@@ -14,6 +14,7 @@
     (:model-sleep nil)               ; background work
     (:max-tokens 4096)               ; reply token cap
     (:providers-ttl-seconds 86400)   ; catalog cache lifetime, seconds
+    (:adaptation-operator-channels ("cli"))   ; add "fluxer" so DMs count as ADAPT.md evidence
 
     :channels
     ;; HTTP and Fluxer are off until enabled here or with --channel

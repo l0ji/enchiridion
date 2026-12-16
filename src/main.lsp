@@ -141,6 +141,8 @@ the operator has to choose a provider and a state layout."
     (setf enchiridion.git:*git-identity*
           (cons (enchiridion:config-setting config :sandbox :agent-uid)
                 (enchiridion:config-setting config :sandbox :agent-gid)))
+    (dolist (warning (enchiridion:config-warnings config))
+      (enchiridion.log:log-warn :config "~A" warning))
     config))
 
 ;;;; The agent context.
@@ -418,20 +420,28 @@ The reader returns (:state STATE :report TEXT) with STATE in :pending, :done,
 The T2 parser has its own backend and reply cap. Dense retrieval has its own
 endpoint and key, so a store can use an embeddings provider other than the chat
 one."
-  (let ((deriver-model (or enchiridion.memory:*t2-deriver-model*
-                           (enchiridion:model-for :cheap))))
-    (setf enchiridion.memory:*assertion-deriver*
-          (when backend
-            (enchiridion.memory:make-model-assertion-deriver
+  (let* ((deriver-model (or enchiridion.memory:*t2-deriver-model*
+                            (enchiridion:model-for :cheap)))
+         (deriver-backend
+           (when backend
              (enchiridion.llm:resolve-backend
               :config config :api-key key
-              :max-tokens enchiridion.memory:*t2-deriver-max-tokens*)
-             :model deriver-model)))
+              :max-tokens enchiridion.memory:*t2-deriver-max-tokens*)))
+         (deriver
+           (when deriver-backend
+             (enchiridion.memory:make-model-assertion-deriver
+              deriver-backend :model deriver-model))))
+    (setf enchiridion.memory:*assertion-deriver* deriver
+          enchiridion.memory:*batch-assertion-deriver*
+          (when deriver-backend
+            (enchiridion.memory:make-model-batch-assertion-deriver
+             deriver-backend :model deriver-model))
+          enchiridion.memory:*batch-assertion-deriver-for* deriver)
     ;; Bulk derivation pays per output token, and a primary reasoning model
     ;; spends thousands per episode. Say so rather than inherit it silently.
     (when (and backend (null deriver-model))
       (enchiridion.log:log-warn
-       :memory "the T2 deriver has no model of its own and uses the primary model (~A); set :t2-deriver-model to a cheap model that does not think at length"
+       :memory "the T2 deriver has no model of its own and uses the primary model (~A); set :t2-deriver-model to a cheap model or configure :t2-deriver-reasoning-max-tokens"
        (or (enchiridion:model-for :primary) "the provider default"))))
   (let ((settings enchiridion.memory::*memory-embed-settings*))
     (setf enchiridion.memory:*memory-embedder* nil)
@@ -493,7 +503,8 @@ When REFRESH-MODELS is T (used by ASK), refresh stale provider catalogs first."
                                            (enchiridion:run-directory)))))))
     (when config
       (enchiridion.log:configure-logging :config config)
-      (enchiridion.memory:configure-memory config))
+      (enchiridion.memory:configure-memory config)
+      (enchiridion.kernel:apply-adaptation-settings config))
     (when (and config backend) (install-memory-instruments config backend key))
     (enchiridion.tools.builtin:register-builtin-tools)
     (%make-context :directory directory
@@ -519,7 +530,10 @@ When REFRESH-MODELS is T (used by ASK), refresh stale provider catalogs first."
   (let ((enchiridion.tools::*registry*
           (alexandria:copy-hash-table (enchiridion.tools:registry)))
         (enchiridion.plugin::*plugins*
-          (copy-list (enchiridion.plugin:plugin-registry))))
+          (copy-list (enchiridion.plugin:plugin-registry)))
+        (enchiridion.hooks::*hooks*
+          (bordeaux-threads:with-lock-held (enchiridion.hooks::*hooks-lock*)
+            (copy-list enchiridion.hooks::*hooks*))))
     (enchiridion.plugin:discard-generation (context-generation context))
     (dolist (manifest manifests)
       (enchiridion.tools:register-tool
@@ -527,6 +541,8 @@ When REFRESH-MODELS is T (used by ASK), refresh stale provider catalogs first."
         :name (enchiridion.plugin:manifest-name manifest)
         :description (enchiridion.plugin:manifest-description manifest)
         :schema (enchiridion.plugin:manifest-schema manifest)
+        :visibility (or (getf manifest :visibility) :pinned)
+        :tags (getf manifest :tags)
         :generation generation
         :broker-side-p t
         :handler (lambda (arguments)
@@ -645,6 +661,15 @@ file."
   "Return CONDITION's type without its potentially sensitive report text."
   (string-downcase (symbol-name (type-of condition))))
 
+(defun doctor-utc-time (timestamp)
+  "Format universal TIMESTAMP in UTC ISO-8601, or \"unknown\"."
+  (if (and (integerp timestamp) (plusp timestamp))
+      (multiple-value-bind (second minute hour day month year)
+          (decode-universal-time timestamp 0)
+        (format nil "~4,'0D-~2,'0D-~2,'0DT~2,'0D:~2,'0D:~2,'0DZ"
+                year month day hour minute second))
+      "unknown"))
+
 (declaim (ftype (function (list) integer) run-doctor))
 
 (defun run-doctor (arguments)
@@ -673,7 +698,10 @@ are deliberately omitted because arbitrary text may contain a credential."
       (handler-case
           (progn
             (setf configuration (load-config))
-            (report "config" t "loaded"))
+            (report "config" t "loaded")
+            (dolist (warning (enchiridion:config-warnings configuration))
+              (format t "doctor config warning: ~A~%" warning))
+            (finish-output))
         (error (condition)
           (setf configuration (enchiridion:default-config))
           (condition-report "config" condition)))
@@ -698,9 +726,30 @@ are deliberately omitted because arbitrary text may contain a credential."
                  (if (probe-file path)
                      (progn
                        (setf store (enchiridion.memory.store:open-store :path path))
+                       (report "store open/close" t)
+                       (let ((newest (first (enchiridion.memory.store:recent-turns store :limit 1))))
+                         (if newest
+                             (format t "doctor last turn: ~A (~A ~A)~%"
+                                     (doctor-utc-time (enchiridion.memory.store:turn-row-ts newest))
+                                     (enchiridion.memory.store:turn-row-channel newest)
+                                     (enchiridion.memory.store:turn-row-role newest))
+                             (format t "doctor last turn: none~%")))
+                       (format t "doctor tasks: ~D pending, ~D running, ~D failed~%"
+                               (enchiridion.memory.store:count-tasks store :status :pending)
+                               (enchiridion.memory.store:count-tasks store :status :running)
+                               (enchiridion.memory.store:count-tasks store :status :failed))
+                       (let* ((usage-rows (enchiridion.memory.store:recent-usage-rows store :limit 200))
+                              (verdicts (and usage-rows
+                                             (enchiridion.kernel:classify-usage-verdicts usage-rows))))
+                         (if (and verdicts (plusp (getf verdicts :calls)))
+                             (format t "doctor cache verdicts: ~D calls, ~D% hit (~{~(~A~) ~D~^, ~})~%"
+                                     (getf verdicts :calls)
+                                     (round (* 100.0 (getf verdicts :hit-ratio)))
+                                     (loop for (kind . count) in (getf verdicts :verdicts)
+                                           collect kind collect count))
+                             (format t "doctor cache verdicts: none~%")))
                        (enchiridion.memory.store:close-store store)
-                       (setf store nil)
-                       (report "store open/close" t))
+                       (setf store nil))
                      (report "store open/close" t "absent; nothing created"))
                (error (condition) (condition-report "store open/close" condition)))
           (when store
@@ -757,6 +806,25 @@ are deliberately omitted because arbitrary text may contain a credential."
                   (if (enchiridion.memory:agent-seeded-p (agent-directory))
                       "present" "missing; run enchiridion init"))
         (error (condition) (condition-report "seed" condition)))
+      (handler-case
+          (let ((status (enchiridion.supervisor:read-status)))
+            (if (and status (enchiridion.supervisor:status-fresh-p status))
+                (let* ((beat (enchiridion.supervisor:status-heartbeat status))
+                       (beat-text (if (and (hash-table-p beat) (gethash "enabled" beat))
+                                      (if (gethash "alive" beat) "on" "dead")
+                                      "off"))
+                       (channels (enchiridion.supervisor:status-channels status)))
+                  (format t "doctor supervisor: live (pid ~A, generation ~A, heartbeat ~A)~%"
+                          (enchiridion.supervisor:status-pid status)
+                          (enchiridion.supervisor:status-generation status)
+                          beat-text)
+                  (dolist (row channels)
+                    (when (hash-table-p row)
+                      (format t "doctor channel ~A: ~A~%"
+                              (or (gethash "name" row) "?")
+                              (or (gethash "state" row) "?")))))
+                (format t "doctor supervisor: stopped~%")))
+        (error (condition) (condition-report "supervisor" condition)))
       (handler-case
           (format t "doctor bootstrap: ~A~%"
                   (enchiridion.llm.secrets:scrub
@@ -1056,6 +1124,35 @@ else only the finished steps are written, one plain line each. The event
              (record-room-usage (context-store context) response)
              (subseq reply 0 (min 1200 (length reply))))))))))
 
+(declaim (ftype (function (t &optional t) function) make-room-judge))
+
+(defun make-room-judge (context &optional instruction)
+  "Make a read-only reply judge deciding whether an ambient room batch warrants speaking."
+  (lambda (messages)
+    (let ((backend (context-backend context)))
+      (if (null backend)
+          t
+          (let* ((room-text (enchiridion.llm.secrets:scrub
+                             (enchiridion.llm:stringify (coerce messages 'vector))))
+                 (base (concatenate 'string
+                                    "Decide whether the assistant should reply to the last message "
+                                    "in this Fluxer room batch. Earlier messages are context only. "
+                                    "Answer with only REPLY or DEFER."))
+                 (prompt (if (and (stringp instruction) (plusp (length instruction)))
+                             (format nil "~A~%~%Guidance: ~A" base instruction)
+                             base))
+                 (response (enchiridion.llm:complete
+                            backend
+                            (list (enchiridion.llm:system-message prompt)
+                                  (enchiridion.llm:user-message room-text))
+                            :model (enchiridion:model-for :cheap)))
+                 (verdict (string-upcase
+                           (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                        (enchiridion.llm.secrets:scrub
+                                         (enchiridion.llm:completion-text response))))))
+            (record-room-usage (context-store context) response)
+            (not (uiop:string-prefix-p "DEFER" verdict)))))))
+
 (declaim (ftype (function (keyword string) list) channel-failure))
 
 (defun channel-failure (reason message)
@@ -1326,12 +1423,16 @@ the network channels."
       (add-channel
        "fluxer" fluxer-p
        (lambda ()
-         (enchiridion.channel.fluxer:make-fluxer-channel
-          :turn (make-channel-turn context :block-p t :allow-silence-p t)
-          :room-turn (when (getf (enchiridion:channel-config :fluxer config) :room-gate)
-                       (make-room-turn context))
-          :followups-p t
-          :config config))))
+         (let ((fluxer-cfg (enchiridion:channel-config :fluxer config)))
+           (enchiridion.channel.fluxer:make-fluxer-channel
+            :turn (make-channel-turn context :block-p t :allow-silence-p t)
+            :room-turn (when (getf fluxer-cfg :room-gate)
+                         (make-room-turn context))
+            :room-judge (when (and (getf fluxer-cfg :room-gate)
+                                   (getf fluxer-cfg :room-judge))
+                          (make-room-judge context (getf fluxer-cfg :room-judge)))
+            :followups-p t
+            :config config)))))
     (values (nreverse channels) (nreverse factories))))
 
 (declaim (ftype (function (list) null) check-channel-policy))

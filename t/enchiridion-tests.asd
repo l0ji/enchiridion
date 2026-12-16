@@ -82,7 +82,13 @@
      (:file "fluxer-media-test")
      (:file "kernel-media-test")
      (:file "browser-test")
-     (:file "sleep-test"))))
+     (:file "sleep-test")
+     (:file "sim-test")
+     (:file "hooks-test")
+     (:file "belief-canary-test")
+     (:file "compaction-tree-test")
+     (:file "critic-procedures-audit-test")
+     (:file "extensibility-test"))))
 
   ;; Every suite rove collected is run, and the count is checked first. The
   ;; obvious implementation, (rove:run "enchiridion-tests"), finds nothing

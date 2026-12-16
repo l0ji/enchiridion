@@ -2304,3 +2304,121 @@ message: the frame tests do that once, at the edge.")
       (let ((reactions (enchiridion.channel.fluxer::fluxer-channel-reaction-pending channel)))
         (ok (eq :delivered (gethash "d-1/m-1" reactions)))
         (ok (eq :delivered (gethash "d-1/m-2" reactions)))))))
+
+(deftest room-judge-defers-ambient-batches-and-bypasses-direct-mentions ()
+  (let* ((judge-verdict nil)
+         (judge-calls 0)
+         (turn-calls 0)
+         (sent '())
+         (channel (enchiridion.channel.fluxer:make-fluxer-channel
+                   :config '(:room-gate ("g-1" "c-1") :allowed-users ("u-1")
+                             :room-debounce-seconds 5)
+                   :room-judge (lambda (messages)
+                                 (declare (ignore messages))
+                                 (incf judge-calls)
+                                 judge-verdict)
+                   :room-turn (lambda (messages)
+                                (declare (ignore messages))
+                                (incf turn-calls)
+                                "reply text"))))
+    (setf (enchiridion.channel.fluxer::fluxer-channel-self-id channel) "u-self"
+          (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
+    (let ((enchiridion.llm::*http-request-function*
+            (lambda (url &rest options)
+              (declare (ignore url))
+              (push (getf options :content) sent)
+              "{\"id\":\"reply-1\"}")))
+      (testing "ambient batch deferred by judge skips room-turn and sends nothing"
+        (enchiridion.channel.fluxer::offer-room-message
+         channel '(:guild_id "g-1" :channel_id "c-1" :id "m-1" :content "chatter"
+                   :author (:id "u-1"))
+         :now 10)
+        (let ((batch (enchiridion.channel.fluxer::claim-inkbound
+                      channel :clock (constantly 16))))
+          (ok (enchiridion.channel.fluxer::room-batch-p batch))
+          (enchiridion.channel.fluxer::handle-room-batch channel batch))
+        (ok (= 1 judge-calls))
+        (ok (= 0 turn-calls))
+        (ok (null sent)))
+      (testing "direct mention bypasses judge and invokes room-turn"
+        (enchiridion.channel.fluxer::offer-room-message
+         channel '(:guild_id "g-1" :channel_id "c-1" :id "m-2" :content "hey bot"
+                   :author (:id "u-1") :mentions ((:id "u-self")))
+         :now 35)
+        (let ((batch (enchiridion.channel.fluxer::claim-inkbound
+                      channel :clock (constantly 35))))
+          (ok (enchiridion.channel.fluxer::room-batch-p batch))
+          (enchiridion.channel.fluxer::handle-room-batch channel batch))
+        (ok (= 1 judge-calls))
+        (ok (= 1 turn-calls))
+        (ok (= 1 (length sent)))))))
+
+(deftest room-ambient-flood-gc-drops-excess-chatter-until-mention-resets ()
+  (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel
+                  :config '(:room-gate ("g-1" "c-1") :allowed-users ("u-1")
+                            :room-debounce-seconds 5 :room-ambient-char-limit 15)
+                  :room-turn (constantly nil))))
+    (setf (enchiridion.channel.fluxer::fluxer-channel-self-id channel) "u-self")
+    (enchiridion.channel.fluxer::offer-room-message
+     channel '(:guild_id "g-1" :channel_id "c-1" :id "m-1" :content "1234567890"
+               :author (:id "u-1"))
+     :now 10)
+    (enchiridion.channel.fluxer::offer-room-message
+     channel '(:guild_id "g-1" :channel_id "c-1" :id "m-2" :content "overflow!"
+               :author (:id "u-1"))
+     :now 11)
+    (ok (enchiridion.channel.fluxer::fluxer-channel-room-flood-muted-p channel))
+    (enchiridion.channel.fluxer::offer-room-message
+     channel '(:guild_id "g-1" :channel_id "c-1" :id "m-3" :content "still muted"
+               :author (:id "u-1"))
+     :now 12)
+    (enchiridion.channel.fluxer::offer-room-message
+     channel '(:guild_id "g-1" :channel_id "c-1" :id "m-4" :content "wake up"
+               :author (:id "u-1") :mentions ((:id "u-self")))
+     :now 13)
+    (ng (enchiridion.channel.fluxer::fluxer-channel-room-flood-muted-p channel))
+    (let ((batch (enchiridion.channel.fluxer::claim-inkbound
+                  channel :clock (constantly 13))))
+      (ok (equal '("1234567890" "wake up")
+                 (enchiridion.channel.fluxer::room-batch-messages batch))))))
+
+(deftest room-flood-mute-survives-unmentioned-pending-batch-and-clears-on-mention-or-pause ()
+  (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel
+                  :config '(:room-gate ("g-1" "c-1") :allowed-users ("u-1")
+                            :room-debounce-seconds 5 :room-ambient-char-limit 15)
+                  :room-turn (constantly nil))))
+    (setf (enchiridion.channel.fluxer::fluxer-channel-self-id channel) "u-self")
+    (enchiridion.channel.fluxer::offer-room-message
+     channel '(:guild_id "g-1" :channel_id "c-1" :id "m-1" :content "1234567890"
+               :author (:id "u-1"))
+     :now 10)
+    (enchiridion.channel.fluxer::offer-room-message
+     channel '(:guild_id "g-1" :channel_id "c-1" :id "m-2" :content "overflow!"
+               :author (:id "u-1"))
+     :now 11)
+    (ok (enchiridion.channel.fluxer::fluxer-channel-room-flood-muted-p channel))
+    (let ((batch (enchiridion.channel.fluxer::claim-inkbound
+                  channel :clock (constantly 20))))
+      (ok (enchiridion.channel.fluxer::room-batch-p batch))
+      (ng (enchiridion.channel.fluxer::room-batch-mentioned-p batch))
+      (enchiridion.channel.fluxer::handle-room-batch channel batch))
+    (testing "unmentioned pre-cap batch does not clear flood mute"
+      (ok (enchiridion.channel.fluxer::fluxer-channel-room-flood-muted-p channel))
+      (enchiridion.channel.fluxer::offer-room-message
+       channel '(:guild_id "g-1" :channel_id "c-1" :id "m-3" :content "still muted"
+                 :author (:id "u-1"))
+       :now 21)
+      (ok (null (enchiridion.channel.fluxer::fluxer-channel-room-pending channel))))
+    (testing "direct mention clears flood mute and ambient counter"
+      (enchiridion.channel.fluxer::offer-room-message
+       channel '(:guild_id "g-1" :channel_id "c-1" :id "m-4" :content "wake up"
+                 :author (:id "u-1") :mentions ((:id "u-self")))
+       :now 40)
+      (ng (enchiridion.channel.fluxer::fluxer-channel-room-flood-muted-p channel))
+      (ok (zerop (enchiridion.channel.fluxer::fluxer-channel-room-ambient-chars channel))))
+    (testing "channel-pause resets ambient flood state"
+      (setf (enchiridion.channel.fluxer::fluxer-channel-room-ambient-chars channel) 99
+            (enchiridion.channel.fluxer::fluxer-channel-room-flood-muted-p channel) t)
+      (enchiridion.channel:channel-pause channel)
+      (ng (enchiridion.channel.fluxer::fluxer-channel-room-flood-muted-p channel))
+      (ok (zerop (enchiridion.channel.fluxer::fluxer-channel-room-ambient-chars channel))))))

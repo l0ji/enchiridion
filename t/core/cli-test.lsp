@@ -1063,10 +1063,12 @@ here the way the operator would see it."
                  (testing "every grouping is printed"
                    (ok (search "by model" text))
                    (ok (search "by channel" text))
-                   (ok (search "by day" text)))
+                   (ok (search "by day" text))
+                   (ok (search "cache verdicts" text)))
                  (testing "and the sums are the sums"
                    (ok (search "30" text))
-                   (ok (search "9" text))))))
+                   (ok (search "9" text))
+                   (ok (search "cache hit" text))))))
         (ignore-errors (enchiridion.memory.store:close-store store))))))
 
 (deftest tasks-can-be-listed-by-status ()

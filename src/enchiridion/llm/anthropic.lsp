@@ -208,6 +208,36 @@ When CACHE-P is true, attaches cache_control to the final tool definition."
                      (anthropic-cache-control cache-ttl))
           collect entry)))
 
+(declaim (ftype (function (t) boolean) cacheable-anthropic-block-p))
+
+(defun cacheable-anthropic-block-p (block)
+  "Return T when BLOCK is a content block that can carry cache_control.
+Anthropic rejects cache_control on empty or whitespace-only text blocks."
+  (and (hash-table-p block)
+       (let ((type (gethash "type" block)))
+         (if (and (stringp type) (string= type "text"))
+             (let ((text (gethash "text" block)))
+               (and (stringp text)
+                    (plusp (length (string-trim '(#\Space #\Tab #\Newline #\Return) text)))))
+             t))))
+
+(declaim (ftype (function (list (or null string)) list)
+                attach-history-cache-breakpoint))
+
+(defun attach-history-cache-breakpoint (wire-messages cache-ttl)
+  "Attach cache_control to the last cacheable block of the penultimate wire
+message when at least two messages exist, caching prior history while leaving
+the newest user message uncached."
+  (when (>= (length wire-messages) 2)
+    (let* ((target (nth (- (length wire-messages) 2) wire-messages))
+           (content (and (hash-table-p target) (gethash "content" target)))
+           (block (when (or (listp content) (vectorp content))
+                    (find-if #'cacheable-anthropic-block-p content :from-end t))))
+      (when block
+        (setf (gethash "cache_control" block)
+              (anthropic-cache-control cache-ttl)))))
+  wire-messages)
+
 (defun anthropic-request-body (messages &key model tools max-tokens
                                             (cache-p t) cache-ttl
                                             (model-in-body-p t model-in-body-p-p)
@@ -222,10 +252,13 @@ the body (e.g. Bedrock/Vertex) and whether cache_control TTL is supported."
                                 model-in-body-p
                                 (flag :model-in-body-p)))
            (cache-ttl (if (flag :cache-ttl-supported-p) cache-ttl nil))
-           (body (json-object
-                  :max_tokens (or max-tokens 4096)
-                  :messages (coerce (anthropic-request-messages messages)
-                                    'vector)))
+           (wire-messages (anthropic-request-messages messages))
+           (body (progn
+                   (when cache-p
+                     (attach-history-cache-breakpoint wire-messages cache-ttl))
+                   (json-object
+                    :max_tokens (or max-tokens 4096)
+                    :messages (coerce wire-messages 'vector))))
            (system (anthropic-system-blocks messages cache-p cache-ttl)))
       (when (eq (dialect-field dialect :version-location :header) :body)
         (setf (gethash "anthropic_version" body)
@@ -252,7 +285,8 @@ Coerces messages to a vector so an empty list serializes as [] rather than false
               messages
               :model (or model (anthropic-connection-model connection))
               :tools tools
-              :max-tokens (anthropic-connection-max-tokens connection)
+              :max-tokens (or *completion-max-tokens*
+                              (anthropic-connection-max-tokens connection))
               :cache-p (anthropic-connection-cache-p connection)
               :cache-ttl (anthropic-connection-cache-ttl connection)
               :dialect (anthropic-connection-dialect connection)

@@ -19,6 +19,32 @@
 
 (in-package #:enchiridion-anthropic-test)
 
+(defmacro with-shipped-providers (&body body)
+  "Run BODY with no provider key in the environment and no cached catalog.
+
+These tests are about which key selects which provider and which model a
+shipped row names. The gate can run on a machine that has ANTHROPIC_API_KEY
+exported, and a cached run/providers.json changes step five of detection, so
+without this wrapper the suite reports on the shell that started it. The
+previous values are always put back."
+  (let ((names '("OPENAI_API_KEY" "OPENCODE_API_KEY" "ANTHROPIC_API_KEY"))
+        (previous (gensym "PREVIOUS-"))
+        (name (gensym "NAME-"))
+        (pair (gensym "PAIR-")))
+    `(let ((,previous (loop for ,name in ',names
+                            collect (cons ,name (enchiridion.compat:environment-value ,name))))
+           (enchiridion.llm::*catalog* nil)
+           (enchiridion.llm::*catalog-path* #p"/nonexistent/enchiridion-providers.json"))
+       (unwind-protect
+            (progn
+              (dolist (,name ',names)
+                (enchiridion.compat:unset-environment-variable ,name))
+              ,@body)
+         (dolist (,pair ,previous)
+           (if (cdr ,pair)
+               (enchiridion.compat:set-environment-variable (car ,pair) (cdr ,pair))
+               (enchiridion.compat:unset-environment-variable (car ,pair))))))))
+
 ;;;; Fixtures.
 
 (defparameter *text-reply*
@@ -307,6 +333,38 @@
          (block (aref (gethash "system" (wire body)) 0)))
     (ok (string= "1h" (gethash "ttl" (gethash "cache_control" block))))))
 
+(deftest history-cache-breakpoint-skips-empty-penultimate-text-blocks ()
+  (testing "an empty assistant penultimate message does not receive cache_control"
+    (let* ((body (request-body (list (enchiridion.llm:user-message "hi")
+                                     (enchiridion.llm:assistant-message "")
+                                     (enchiridion.llm:user-message "hello again"))))
+           (data (wire body))
+           (messages (gethash "messages" data))
+           (penultimate (aref messages 1))
+           (block (aref (gethash "content" penultimate) 0)))
+      (multiple-value-bind (value present) (gethash "cache_control" block)
+        (declare (ignore value))
+        (ng present))
+      (ok (zerop (cache-breakpoints body)))))
+  (testing "a whitespace-only assistant penultimate message does not receive cache_control"
+    (let* ((body (request-body (list (enchiridion.llm:user-message "hi")
+                                     (enchiridion.llm:assistant-message "   ")
+                                     (enchiridion.llm:user-message "hello again"))))
+           (data (wire body))
+           (penultimate (aref (gethash "messages" data) 1))
+           (block (aref (gethash "content" penultimate) 0)))
+      (multiple-value-bind (value present) (gethash "cache_control" block)
+        (declare (ignore value))
+        (ng present))))
+  (testing "a non-empty penultimate message still receives cache_control"
+    (let* ((body (request-body (list (enchiridion.llm:user-message "hi")
+                                     (enchiridion.llm:assistant-message "reply")
+                                     (enchiridion.llm:user-message "next"))))
+           (data (wire body))
+           (penultimate (aref (gethash "messages" data) 1))
+           (block (aref (gethash "content" penultimate) 0)))
+      (ok (hash-table-p (gethash "cache_control" block))))))
+
 ;;;; The reply.
 
 (deftest a-text-reply-parses-into-a-completion-with-a-folded-input-count ()
@@ -525,36 +583,39 @@
 ;;;; Provider selection.
 
 (deftest an-anthropic-backend-is-the-one-the-config-selects ()
-  (enchiridion.llm.secrets:clear-secrets)
-  (let ((backend (enchiridion.llm:resolve-backend
-                  :config '(:backend :anthropic) :api-key "k")))
-    (ok (enchiridion.llm:backendp backend))
-    (ok (search "api.anthropic.com" (enchiridion.llm:backend-name backend)))
-    (testing "from the anthropic row in the provider table"
-      (ok (string= "claude-sonnet-5-5"
-                   (enchiridion.llm::anthropic-connection-model backend))))))
+  (with-shipped-providers
+    (enchiridion.llm.secrets:clear-secrets)
+    (let ((backend (enchiridion.llm:resolve-backend
+                    :config '(:backend :anthropic) :api-key "k")))
+      (ok (enchiridion.llm:backendp backend))
+      (ok (search "api.anthropic.com" (enchiridion.llm:backend-name backend)))
+      (testing "from the anthropic row in the provider table"
+        (ok (string= "claude-sonnet-5-5"
+                     (enchiridion.llm::anthropic-connection-model backend)))))))
 
 (deftest provider-anthropic-implies-the-anthropic-backend ()
-  (enchiridion.llm.secrets:clear-secrets)
-  (let ((backend (enchiridion.llm:resolve-backend
-                  :config '(:llm (:provider :anthropic)) :api-key "k")))
-    (ok (search "api.anthropic.com" (enchiridion.llm:backend-name backend)))
-    (ok (string= "claude-sonnet-5-5"
-                 (enchiridion.llm::anthropic-connection-model backend)))))
+  (with-shipped-providers
+    (enchiridion.llm.secrets:clear-secrets)
+    (let ((backend (enchiridion.llm:resolve-backend
+                    :config '(:llm (:provider :anthropic)) :api-key "k")))
+      (ok (search "api.anthropic.com" (enchiridion.llm:backend-name backend)))
+      (ok (string= "claude-sonnet-5-5"
+                   (enchiridion.llm::anthropic-connection-model backend))))))
 
 (deftest a-key-for-another-provider-does-not-change-the-backend ()
   ;; :BACKEND :ANTHROPIC chooses the row and the request shape together, so an
   ;; OpenAI key lying in the environment cannot pair the Messages request with
   ;; the OpenAI endpoint.
-  (enchiridion.llm.secrets:clear-secrets)
-  (enchiridion.llm.secrets:register-secret "OPENAI_API_KEY"
-                                           "fake-openai-key-123456")
-  (unwind-protect
-       (let ((backend (enchiridion.llm:resolve-backend
-                       :config '(:backend :anthropic) :api-key "k")))
-         (ok (search "api.anthropic.com"
-                     (enchiridion.llm:backend-name backend))))
-    (enchiridion.llm.secrets:clear-secrets)))
+  (with-shipped-providers
+    (enchiridion.llm.secrets:clear-secrets)
+    (enchiridion.llm.secrets:register-secret "OPENAI_API_KEY"
+                                             "fake-openai-key-123456")
+    (unwind-protect
+         (let ((backend (enchiridion.llm:resolve-backend
+                         :config '(:backend :anthropic) :api-key "k")))
+           (ok (search "api.anthropic.com"
+                       (enchiridion.llm:backend-name backend))))
+      (enchiridion.llm.secrets:clear-secrets))))
 
 (deftest an-explicit-base-url-still-wins-for-anthropic ()
   (let ((backend (enchiridion.llm:resolve-backend
@@ -572,37 +633,40 @@
                  (enchiridion.llm::anthropic-connection-model backend)))))
 
 (deftest an-anthropic-base-url-selects-the-anthropic-wire ()
-  (enchiridion.llm.secrets:clear-secrets)
-  (let ((backend (enchiridion.llm:resolve-backend
-                  :config '(:llm (:base-url "https://api.anthropic.com/"))
-                  :api-key "k")))
-    (ok (search "api.anthropic.com" (enchiridion.llm:backend-name backend)))))
+  (with-shipped-providers
+    (enchiridion.llm.secrets:clear-secrets)
+    (let ((backend (enchiridion.llm:resolve-backend
+                    :config '(:llm (:base-url "https://api.anthropic.com/"))
+                    :api-key "k")))
+      (ok (search "api.anthropic.com" (enchiridion.llm:backend-name backend))))))
 
 (deftest only-an-anthropic-key-selects-anthropic ()
-  (enchiridion.llm.secrets:clear-secrets)
-  (enchiridion.llm.secrets:register-secret "ANTHROPIC_API_KEY"
-                                           "fake-anthropic-key-123456")
-  (unwind-protect
-       (let ((backend (enchiridion.llm:resolve-backend :api-key "k")))
-         (ok (search "api.anthropic.com"
-                     (enchiridion.llm:backend-name backend)))
-         (ok (string= "ANTHROPIC_API_KEY"
-                      (enchiridion.llm:default-api-key-env))))
-    (enchiridion.llm.secrets:clear-secrets)))
+  (with-shipped-providers
+    (enchiridion.llm.secrets:clear-secrets)
+    (enchiridion.llm.secrets:register-secret "ANTHROPIC_API_KEY"
+                                             "fake-anthropic-key-123456")
+    (unwind-protect
+         (let ((backend (enchiridion.llm:resolve-backend :api-key "k")))
+           (ok (search "api.anthropic.com"
+                       (enchiridion.llm:backend-name backend)))
+           (ok (string= "ANTHROPIC_API_KEY"
+                        (enchiridion.llm:default-api-key-env))))
+      (enchiridion.llm.secrets:clear-secrets))))
 
 (deftest the-configured-key-variable-still-wins-for-anthropic ()
-  (enchiridion.llm.secrets:clear-secrets)
-  (enchiridion.llm.secrets:register-secret "MY_ANTHROPIC_KEY"
-                                           "fake-anthropic-key-123456")
-  (unwind-protect
-       (let* ((config '(:llm (:backend :anthropic)
-                         (:api-key-env "MY_ANTHROPIC_KEY")))
-              (backend (enchiridion.llm:resolve-backend :config config)))
-         (ok (search "api.anthropic.com"
-                     (enchiridion.llm:backend-name backend)))
-         (ok (string= "MY_ANTHROPIC_KEY"
-                      (enchiridion.llm:default-api-key-env config))))
-    (enchiridion.llm.secrets:clear-secrets)))
+  (with-shipped-providers
+    (enchiridion.llm.secrets:clear-secrets)
+    (enchiridion.llm.secrets:register-secret "MY_ANTHROPIC_KEY"
+                                             "fake-anthropic-key-123456")
+    (unwind-protect
+         (let* ((config '(:llm (:backend :anthropic)
+                           (:api-key-env "MY_ANTHROPIC_KEY")))
+                (backend (enchiridion.llm:resolve-backend :config config)))
+           (ok (search "api.anthropic.com"
+                       (enchiridion.llm:backend-name backend)))
+           (ok (string= "MY_ANTHROPIC_KEY"
+                        (enchiridion.llm:default-api-key-env config))))
+      (enchiridion.llm.secrets:clear-secrets))))
 
 (deftest the-configured-max-tokens-reaches-the-connection ()
   (let ((backend (enchiridion.llm:resolve-backend
@@ -642,3 +706,37 @@
     (testing "and the shipped configuration names no LLM key at all"
       (ok (equal '("OPENAI_API_KEY" "OPENCODE_API_KEY" "ANTHROPIC_API_KEY")
                  (enchiridion.llm:provider-key-names '()))))))
+
+(deftest multi-turn-requests-attach-a-history-cache-breakpoint ()
+  (let* ((messages (list (enchiridion.llm:system-message "sys")
+                         (enchiridion.llm:user-message "first")
+                         (enchiridion.llm:assistant-message "reply one")
+                         (enchiridion.llm:user-message "second")))
+         (body (request-body messages
+                             :tools (list (tool-definition "one"))
+                             :backend (enchiridion.llm:anthropic-backend
+                                       :api-key "k" :cache-ttl "1h")))
+         (data (wire body))
+         (wire-msgs (gethash "messages" data))
+         (penultimate (aref wire-msgs 1))
+         (last-msg (aref wire-msgs 2)))
+    (ok (= 3 (cache-breakpoints body))
+        "system + tools + penultimate message = 3 breakpoints")
+    (let ((cc (gethash "cache_control"
+                       (aref (gethash "content" penultimate) 0))))
+      (ok (hash-table-p cc))
+      (ok (string= "1h" (gethash "ttl" cc))))
+    (multiple-value-bind (value present)
+        (gethash "cache_control" (aref (gethash "content" last-msg) 0))
+      (declare (ignore value))
+      (ng present "the newest incoming user message stays uncached")))
+  (testing "and cache-p nil suppresses all three breakpoints"
+    (let ((body (request-body
+                 (list (enchiridion.llm:system-message "sys")
+                       (enchiridion.llm:user-message "first")
+                       (enchiridion.llm:assistant-message "reply one")
+                       (enchiridion.llm:user-message "second"))
+                 :tools (list (tool-definition "one"))
+                 :backend (enchiridion.llm:anthropic-backend
+                           :api-key "k" :cache-p nil))))
+      (ok (zerop (cache-breakpoints body))))))

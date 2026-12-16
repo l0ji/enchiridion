@@ -35,6 +35,7 @@
   (send-tool-choice-p t)
   (send-parallel-tool-calls-p t)
   (send-stream-options-p t)
+  (reasoning-effort-field "reasoning_effort") ; field name or NIL when unsupported
   (extra-body '() :type list)        ; extra request fields merged into body
 
   ;; --- response ---------------------------------------------------------
@@ -92,9 +93,11 @@ An explicitly set NIL slot returns NIL rather than DEFAULT."
   '((:openai . ())
     ;; Local servers (Ollama, LM Studio, llama.cpp): no auth, no tool_choice.
     (:openai-local . (:auth-scheme :none
-                      :send-tool-choice-p nil))
+                      :send-tool-choice-p nil
+                      :reasoning-effort-field nil))
     (:ollama . (:auth-scheme :none
                :send-tool-choice-p nil
+               :reasoning-effort-field nil
                :models-path "api/tags"
                :models-list-shape :ollama))
     ;; Azure's 2024-06-01 deployment API uses max_tokens and the system role
@@ -104,6 +107,7 @@ An explicitly set NIL slot returns NIL rather than DEFAULT."
                :query-params (("api-version" "2024-06-01"))
                :max-tokens-field :max-tokens
                :system-role "system"
+               :reasoning-effort-field nil
                :models-path "openai/models"))
     (:openrouter . (:extra-headers (("X-Title" "enchiridion"))
                     :reasoning-field "reasoning"
@@ -119,7 +123,8 @@ An explicitly set NIL slot returns NIL rather than DEFAULT."
     (:zai . (:reasoning-field "reasoning_content"))
     ;; Optional streaming and parallel-tool fields stay off for model portability
     (:groq . (:send-stream-options-p nil
-              :send-parallel-tool-calls-p nil))
+              :send-parallel-tool-calls-p nil
+              :reasoning-effort-field nil))
     (:cloudflare-gateway . (:auth-scheme :api-key-header
                             :auth-header "cf-aig-authorization"
                             :auth-prefix "Bearer "))

@@ -64,6 +64,10 @@
   (:name "" :type string)
   (:arguments "" :type string))
 
+(defun make-tool-call (&key (id "") (name "") (arguments ""))
+  "Construct a TOOL-CALL struct."
+  (%make-tool-call :id id :name name :arguments arguments))
+
 ;;;; Usage.
 ;;;;
 ;;;; Cache read/write counts are tracked separately for cost accounting. The
@@ -154,6 +158,13 @@ NIL or unknown values to :PRIMARY."
     (:sleep (sleep-model))))
 
 ;;;; The protocol.
+
+(defvar *completion-max-tokens* nil
+  "Optional per-call max-tokens override for COMPLETE; NIL uses the backend's setting.")
+
+(defvar *completion-reasoning-effort* nil
+  "Optional per-call reasoning effort hint (e.g. \"low\", \"minimal\", \"medium\",
+\"high\", or \"none\") for COMPLETE on dialects that support it.")
 
 (defgeneric complete (this messages &key model tools budget)
   (:documentation

@@ -61,10 +61,28 @@ previous values are always put back."
      ,@body))
 
 (defmacro with-fixture-catalog (&body body)
-  "Run BODY with the fixture catalog already parsed and memoised."
-  `(let ((enchiridion.llm::*catalog* (enchiridion.llm::catalog-index +catalog+))
-         (enchiridion.llm::*catalog-models* (make-hash-table :test #'equal)))
-     ,@body))
+  "Run BODY with the fixture catalog parsed and memoised and its key env vars cleared."
+  (let ((names (gensym "NAMES"))
+        (previous (gensym "PREVIOUS"))
+        (name (gensym "NAME"))
+        (pair (gensym "PAIR")))
+    `(let* ((,names (remove-duplicates
+                     (loop for rest on +catalog+ by #'cddr
+                           append (getf (second rest) :env))
+                     :test #'string=))
+            (,previous (loop for ,name in ,names
+                             collect (cons ,name (enchiridion.compat:environment-value ,name))))
+            (enchiridion.llm::*catalog* (enchiridion.llm::catalog-index +catalog+))
+            (enchiridion.llm::*catalog-models* (make-hash-table :test #'equal)))
+       (unwind-protect
+            (progn
+              (dolist (,name ,names)
+                (enchiridion.compat:unset-environment-variable ,name))
+              ,@body)
+         (dolist (,pair ,previous)
+           (if (cdr ,pair)
+               (enchiridion.compat:set-environment-variable (car ,pair) (cdr ,pair))
+               (enchiridion.compat:unset-environment-variable (car ,pair))))))))
 
 ;;;; The fixture.
 

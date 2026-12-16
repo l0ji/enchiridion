@@ -418,55 +418,59 @@ previous values are always put back."
                    (enchiridion.llm::openai-connection-model backend))))))
 
 (deftest an-openai-key-selects-openai ()
-  (enchiridion.llm.secrets:clear-secrets)
-  (enchiridion.llm.secrets:register-secret "OPENAI_API_KEY" "fake-openai-key-123456")
-  (unwind-protect
-       (let ((backend (enchiridion.llm:resolve-backend :api-key "k")))
-         (ok (search "api.openai.com"
-                     (enchiridion.llm:backend-name backend)))
-         (ok (string= "OPENAI_API_KEY"
-                      (enchiridion.llm:default-api-key-env))))
-    (enchiridion.llm.secrets:clear-secrets)))
+  (with-shipped-providers
+    (enchiridion.llm.secrets:clear-secrets)
+    (enchiridion.llm.secrets:register-secret "OPENAI_API_KEY" "fake-openai-key-123456")
+    (unwind-protect
+         (let ((backend (enchiridion.llm:resolve-backend :api-key "k")))
+           (ok (search "api.openai.com"
+                       (enchiridion.llm:backend-name backend)))
+           (ok (string= "OPENAI_API_KEY"
+                        (enchiridion.llm:default-api-key-env))))
+      (enchiridion.llm.secrets:clear-secrets))))
 
 (deftest an-opencode-key-selects-opencode-go ()
-  (enchiridion.llm.secrets:clear-secrets)
-  (enchiridion.llm.secrets:register-secret "OPENCODE_API_KEY"
-                                           "fake-opencode-key-123456")
-  (unwind-protect
-       (let ((backend (enchiridion.llm:resolve-backend :api-key "k")))
-         (ok (search "opencode.ai/zen/go/v1"
-                     (enchiridion.llm:backend-name backend)))
-         (ok (string= "deepseek-v4.1-flash"
-                      (enchiridion.llm::openai-connection-model backend)))
-         (ok (string= "OPENCODE_API_KEY"
-                      (enchiridion.llm:default-api-key-env))))
-    (enchiridion.llm.secrets:clear-secrets)))
+  (with-shipped-providers
+    (enchiridion.llm.secrets:clear-secrets)
+    (enchiridion.llm.secrets:register-secret "OPENCODE_API_KEY"
+                                             "fake-opencode-key-123456")
+    (unwind-protect
+         (let ((backend (enchiridion.llm:resolve-backend :api-key "k")))
+           (ok (search "opencode.ai/zen/go/v1"
+                       (enchiridion.llm:backend-name backend)))
+           (ok (string= "deepseek-v4.1-flash"
+                        (enchiridion.llm::openai-connection-model backend)))
+           (ok (string= "OPENCODE_API_KEY"
+                        (enchiridion.llm:default-api-key-env))))
+      (enchiridion.llm.secrets:clear-secrets))))
 
 (deftest openai-wins-when-both-provider-keys-are-present ()
-  (enchiridion.llm.secrets:clear-secrets)
-  (enchiridion.llm.secrets:register-secret "OPENAI_API_KEY" "fake-openai-key-123456")
-  (enchiridion.llm.secrets:register-secret "OPENCODE_API_KEY"
-                                           "fake-opencode-key-123456")
-  (unwind-protect
-       (ok (search "api.openai.com"
-                   (enchiridion.llm:backend-name
-                    (enchiridion.llm:resolve-backend :api-key "k"))))
-    (enchiridion.llm.secrets:clear-secrets)))
+  (with-shipped-providers
+    (enchiridion.llm.secrets:clear-secrets)
+    (enchiridion.llm.secrets:register-secret "OPENAI_API_KEY" "fake-openai-key-123456")
+    (enchiridion.llm.secrets:register-secret "OPENCODE_API_KEY"
+                                             "fake-opencode-key-123456")
+    (unwind-protect
+         (ok (search "api.openai.com"
+                     (enchiridion.llm:backend-name
+                      (enchiridion.llm:resolve-backend :api-key "k"))))
+      (enchiridion.llm.secrets:clear-secrets))))
 
 (deftest an-explicit-provider-overrides-the-keys ()
-  (enchiridion.llm.secrets:clear-secrets)
-  (enchiridion.llm.secrets:register-secret "OPENAI_API_KEY" "fake-openai-key-123456")
-  (unwind-protect
-       (let ((backend (enchiridion.llm:resolve-backend
-                       :config '(:llm
-                                 (:provider :opencode)
-                                 (:model-primary "chosen-model"))
-                       :api-key "k")))
-         (ok (search "opencode.ai/zen/go/v1"
-                     (enchiridion.llm:backend-name backend)))
-         (ok (string= "chosen-model"
-                      (enchiridion.llm::openai-connection-model backend))))
-    (enchiridion.llm.secrets:clear-secrets)))
+  (with-shipped-providers
+    (enchiridion.llm.secrets:clear-secrets)
+    (enchiridion.llm.secrets:register-secret "OPENAI_API_KEY" "fake-openai-key-123456")
+    (unwind-protect
+         (let ((backend (enchiridion.llm:resolve-backend
+                         :config '(:llm
+                                   (:provider :opencode)
+                                   (:model-primary "chosen-model"))
+                         :api-key "k")))
+           (ok (search "opencode.ai/zen/go/v1"
+                       (enchiridion.llm:backend-name backend)))
+           (ok (string= "chosen-model"
+                        (enchiridion.llm::openai-connection-model backend))))
+      (enchiridion.llm.secrets:clear-secrets))))
 
 (deftest the-configured-model-reaches-the-backend ()
   ;; The config names a model string, not a tier. Passing it through
@@ -638,3 +642,59 @@ previous values are always put back."
             (enchiridion.errors:transport-error (condition)
               (search "no reply within" (enchiridion.errors:error-detail condition)))))
       (ok (= 1 calls)))))
+
+(deftest retry-delay-uses-exponential-backoff-529-floor-and-retry-after ()
+  (let ((enchiridion.llm::*retry-delay* 2))
+    (ok (eql 2 (enchiridion.llm::compute-retry-delay 0 500 nil)))
+    (ok (eql 4 (enchiridion.llm::compute-retry-delay 1 500 nil)))
+    (ok (eql 8 (enchiridion.llm::compute-retry-delay 2 500 nil)))
+    (ok (eql 4 (enchiridion.llm::compute-retry-delay 0 529 nil))
+        "529 overloaded raises attempt 0 floor")
+    (ok (eql 17 (enchiridion.llm::compute-retry-delay 0 429 '(("Retry-After" . "17")))))
+    (ok (eql 60 (enchiridion.llm::compute-retry-delay 0 429 '(("retry-after" . "999"))))
+        "Retry-After is clamped to +MAX-RETRY-DELAY+"))
+  (let* ((calls 0)
+         (waits '())
+         (enchiridion.llm::*retry-delay* 2)
+         (enchiridion.llm::*retry-sleep-function*
+           (lambda (seconds) (push seconds waits)))
+         (enchiridion.llm::*http-post-function*
+           (lambda (request)
+             (declare (ignore request))
+             (incf calls)
+             (if (= calls 1)
+                 (let ((headers (make-hash-table :test #'equal)))
+                   (setf (gethash "Retry-After" headers) "12")
+                   (error 'dexador.error:http-request-failed
+                          :status 429 :body "rate limit"
+                          :headers headers :uri nil :method :post))
+                 *text-reply*))))
+    (let ((completion (enchiridion.llm:complete
+                       (enchiridion.llm:openai-backend :api-key "k" :retries 2)
+                       (list (enchiridion.llm:user-message "hi")))))
+      (ok (string= "hello there" (enchiridion.llm:completion-text completion)))
+      (ok (equal '(12) waits)))))
+
+(deftest retry-delay-returns-integer-even-when-base-delay-is-float ()
+  (let ((enchiridion.llm::*retry-delay* 0.5))
+    (let ((delay (enchiridion.llm::compute-retry-delay 0 500 nil)))
+      (ok (integerp delay))
+      (ok (= 1 delay)))))
+
+(deftest openai-parse-completion-does-not-fallback-to-reasoning-when-field-is-nil ()
+  (let ((reply (enchiridion.llm:parse-json
+                "{\"model\":\"m\",\"choices\":[{\"index\":0,\
+\"message\":{\"role\":\"assistant\",\"content\":null,\"reasoning\":\"ignored\",\
+\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\
+\"function\":{\"name\":\"clock\",\"arguments\":\"{}\"}}]},\
+\"finish_reason\":\"tool_calls\"}]}")))
+    (testing "generic dialect without reasoning-field ignores :reasoning"
+      (let ((completion (enchiridion.llm:parse-completion reply)))
+        (ok (string= "" (enchiridion.llm:completion-reasoning-text completion)))
+        (ok (= 1 (length (enchiridion.llm:completion-tool-calls completion))))))
+    (testing "explicit :reasoning-field nil suppresses :reasoning-replay errors"
+      (let* ((dialect (enchiridion.llm:make-dialect-for :openai
+                                                        :overrides '(:reasoning-field nil)))
+             (completion (enchiridion.llm:parse-completion reply :dialect dialect)))
+        (ok (string= "" (enchiridion.llm:completion-reasoning-text completion)))
+        (ok (= 1 (length (enchiridion.llm:completion-tool-calls completion))))))))

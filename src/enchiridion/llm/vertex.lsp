@@ -159,7 +159,8 @@ EXTRA, deliberately omitting anthropic-version (sent in the body)."
                messages
                :model (or (gcp-nonempty model) (vertex-connection-model connection))
                :tools tools
-               :max-tokens (vertex-connection-max-tokens connection)
+               :max-tokens (or *completion-max-tokens*
+                               (vertex-connection-max-tokens connection))
                :cache-p (vertex-connection-cache-p connection)
                :cache-ttl (vertex-connection-cache-ttl connection)
                :model-in-body-p nil)))

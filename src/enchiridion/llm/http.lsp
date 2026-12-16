@@ -154,7 +154,51 @@ via HEADER-PAIRS."
   "The function POST-WITH-RETRIES uses to make one HTTP request. Bound in tests.")
 
 (defparameter *retry-delay* 2
-  "Base retry backoff in seconds (attempt N sleeps N * *RETRY-DELAY*). Bound to 0 in tests.")
+  "Base retry backoff in seconds (attempt N sleeps exponentially). Bound to 0 in tests.")
+
+(defparameter +max-retry-delay+ 60
+  "Maximum seconds slept between HTTP retry attempts.")
+
+(defparameter *retry-sleep-function* #'sleep
+  "Sleep function invoked between HTTP retry attempts. Bound in tests.")
+
+(defun header-lookup (headers name)
+  "Look up HTTP header NAME case-insensitively in hash-table or alist HEADERS."
+  (cond
+    ((hash-table-p headers)
+     (or (gethash name headers)
+         (gethash (string-downcase name) headers)
+         (loop for key being the hash-keys of headers using (hash-value val)
+               when (string-equal (string key) name)
+                 return val)))
+    ((listp headers)
+     (cdr (assoc name headers :test #'string-equal)))
+    (t nil)))
+
+(declaim (ftype (function (t) (or null (integer 0 *))) retry-after-seconds))
+
+(defun retry-after-seconds (headers)
+  "Parse an integer Retry-After delay from HEADERS, clamped to +MAX-RETRY-DELAY+."
+  (let ((raw (header-lookup headers "retry-after")))
+    (when (stringp raw)
+      (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) raw)))
+        (when (and (plusp (length trimmed))
+                   (every (lambda (ch) (char<= #\0 ch #\9)) trimmed))
+          (min +max-retry-delay+ (parse-integer trimmed)))))
+    ))
+
+(declaim (ftype (function ((integer 0 *) t t) (integer 0 *)) compute-retry-delay))
+
+(defun compute-retry-delay (attempt status headers)
+  "Compute retry sleep seconds using exponential backoff, 529 floor, and Retry-After."
+  (if (zerop *retry-delay*)
+      0
+      (let* ((base (* *retry-delay* (expt 2 attempt)))
+             (with-overload (if (eql status 529)
+                                (max base (* 2 *retry-delay*))
+                                base))
+             (header-wait (or (retry-after-seconds headers) 0)))
+        (max 0 (min +max-retry-delay+ (ceiling (max with-overload header-wait)))))))
 
 (declaim (ftype (function (string) (or null string)) provider-error-message))
 
@@ -181,8 +225,8 @@ if non-JSON."
 
 (defun post-with-retries (transport request retries)
   "Send REQUEST via TRANSPORT, retrying HTTP 429 and 5xx up to RETRIES times
-with linear backoff (*RETRY-DELAY* * attempt). Each attempt has a wall-clock
-deadline; timeouts and other 4xx fail immediately."
+with exponential backoff (*RETRY-DELAY* * 2^attempt, 529 floor, and Retry-After).
+Each attempt has a wall-clock deadline; timeouts and other 4xx fail immediately."
   (let ((attempt 0)
         (deadline (http-request-deadline request))
         (url (http-request-url request)))
@@ -210,12 +254,15 @@ deadline; timeouts and other 4xx fail immediately."
               (if (and (integerp status)
                        (or (= status 429) (>= status 500))
                        (< attempt retries))
-                  (let ((delay (* *retry-delay* (1+ attempt))))
+                  (let ((delay (compute-retry-delay
+                                attempt status
+                                (ignore-errors (dexador.error:response-headers failure)))))
                     (incf attempt)
                     (enchiridion.log:log-warn
                      :llm "retrying ~A after HTTP ~D (attempt ~D/~D, wait ~As)"
                      url status attempt retries delay)
-                    (sleep delay))
+                    (when (plusp delay)
+                      (funcall *retry-sleep-function* delay)))
                   (let ((detail (format nil "~D after ~D attempt~:P: ~A"
                                         status
                                         (1+ attempt)

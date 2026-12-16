@@ -180,7 +180,8 @@ when configured, and dropping cache_ttl if unsupported)."
                 messages
                 :model model
                 :tools tools
-                :max-tokens (bedrock-connection-max-tokens connection)
+                :max-tokens (or *completion-max-tokens*
+                                (bedrock-connection-max-tokens connection))
                 :cache-p (bedrock-connection-cache-p connection)
                 :cache-ttl (and (dialect-field dialect :cache-ttl-supported-p)
                                 (bedrock-connection-cache-ttl connection))

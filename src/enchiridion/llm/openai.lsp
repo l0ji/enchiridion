@@ -268,7 +268,8 @@ reasoning_content on assistant messages and sets empty tool-call content to null
                (setf pending nil)))
     (nreverse out)))
 
-(defun openai-request-body (model messages &key tools dialect max-tokens stream replay-p)
+(defun openai-request-body (model messages &key tools dialect max-tokens stream replay-p
+                                              reasoning-effort)
   "Return the chat completions request body for MODEL and MESSAGES as a hash table.
 Applies DIALECT overrides (system role, max-tokens key, tool/stream flags, extra
 body fields) and reasoning replay when REPLAY-P is true."
@@ -279,6 +280,10 @@ body fields) and reasoning replay when REPLAY-P is true."
                              :messages (openai-messages messages dialect replay-p))))
       (when (and max-tokens (integerp max-tokens) (plusp max-tokens))
         (setf (gethash (openai-max-tokens-key dialect) body) max-tokens))
+      (let ((effort-field (dialect-field dialect :reasoning-effort-field "reasoning_effort")))
+        (when (and (stringp reasoning-effort) (plusp (length reasoning-effort))
+                   (stringp effort-field) (plusp (length effort-field)))
+          (setf (gethash effort-field body) reasoning-effort)))
       (when tools
         (setf (gethash "tools" body)
               (map 'list #'tool-definition->request tools))
@@ -292,13 +297,15 @@ body fields) and reasoning replay when REPLAY-P is true."
             do (setf (gethash name body) value))
       body)))
 
-(defun completion-request (model messages &key tools dialect max-tokens stream replay-p)
+(defun completion-request (model messages &key tools dialect max-tokens stream replay-p
+                                            reasoning-effort)
   "Return the request body for MODEL continuing MESSAGES, as JSON text."
   (stringify (openai-request-body model messages
                                   :tools tools
                                   :dialect dialect
                                   :max-tokens max-tokens
-                                  :stream stream :replay-p replay-p)))
+                                  :stream stream :replay-p replay-p
+                                  :reasoning-effort reasoning-effort)))
 
 ;;;; The reply.
 
@@ -344,11 +351,17 @@ cannot be replayed. Keeps reasoning-text separate from reply text."
            (cache-write (openai-usage-field
                          usage dialect :cache-write-tokens-field
                          "cache_creation_input_tokens"))
+           (explicit-no-reasoning-p
+             (and dialect
+                  (member :reasoning-field (dialect-explicit dialect) :test #'eq)
+                  (null (dialect-reasoning-field dialect))))
            (reasoning-field (dialect-field dialect :reasoning-field nil))
-           (reasoning (and reasoning-field
-                           (or (openai-field-value reply reasoning-field)
-                               (openai-field-value data reasoning-field))))
-           (wire-reasoning (getf reply :reasoning_content))
+           (wire-reasoning (unless explicit-no-reasoning-p
+                             (getf reply :reasoning_content)))
+           (reasoning (or (and reasoning-field
+                               (or (openai-field-value reply reasoning-field)
+                                   (openai-field-value data reasoning-field)))
+                          wire-reasoning))
            (calls (getf reply :tool_calls))
            (tool-reasoning (and replay-p calls (stringp wire-reasoning) wire-reasoning)))
       (when (and calls (not tool-reasoning)
@@ -404,8 +417,10 @@ Reasoning replay is enabled only for deepseek-v4.1-flash on OpenCode Go."
                                    :tools tools
                                    :dialect dialect
                                    :replay-p replay-p
-                                   :max-tokens (openai-connection-max-tokens
-                                                connection)))
+                                   :max-tokens (or *completion-max-tokens*
+                                                   (openai-connection-max-tokens
+                                                    connection))
+                                   :reasoning-effort *completion-reasoning-effort*))
          (request (make-http-request
                    :url url
                    :body body

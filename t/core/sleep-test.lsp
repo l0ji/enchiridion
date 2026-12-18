@@ -1140,12 +1140,14 @@ for them, so a pass reaches its build."
             (agent (agent-of supervisor)))
         (enchiridion.kernel:adaptation-begin agent store)
         (testing "the first file carries the early bearing"
-          (ok (search "Emulate the operator" (adaptation-text directory))))
+          (ok (search (enchiridion.kernel:adaptation-bearing 0)
+                      (adaptation-text directory))))
         (add-user-turns store 4)
         (add-experienced-sessions store 2)
         (enchiridion.kernel:adaptation-begin agent store)
         (testing "and the next pass carries the late one"
-          (ok (search "your own defaults" (adaptation-text directory))))))))
+          (ok (search (enchiridion.kernel:adaptation-bearing 1)
+                      (adaptation-text directory))))))))
 
 (deftest an-explicit-operator-correction-sticks-immediately ()
   (with-scratch-world (store supervisor)
@@ -1163,7 +1165,8 @@ for them, so a pass reaches its build."
           (add-experienced-sessions store 1)
           (enchiridion.kernel:adaptation-begin (agent-of supervisor) store)
           (ok (search "Answer in one paragraph." (adaptation-text directory)))
-          (ok (search "your own defaults" (adaptation-text directory))))))))
+          (ok (search (enchiridion.kernel:adaptation-bearing 1)
+                      (adaptation-text directory))))))))
 
 (deftest an-inferred-preference-needs-separate-operator-turns ()
   (with-scratch-world (store supervisor)
@@ -1519,6 +1522,22 @@ for them, so a pass reaches its build."
                       (enchiridion.kernel:proactive-refusal
                        store channel "dm-1" :config capped-config
                        :now (+ daytime 60)))))))))
+
+(deftest proactive-fluxer-target-must-belong-to-the-current-operator ()
+  (with-scratch-world (store supervisor)
+    (let* ((config '(:channels (:fluxer (:allowed-users ("owner" "guest"))
+                                        (:operator-user "owner"))))
+           (channel (enchiridion.channel.fluxer:make-fluxer-channel :config config)))
+      (flet ((target (&optional pin)
+               (enchiridion.kernel::resolve-proactive-target
+                channel store (append config (list :sleep (list :proactive-target pin))))))
+        (enchiridion.memory.store:record-proactive-target store "fluxer" "old" :author "guest")
+        (ng (target))
+        (ng (target "old"))
+        (enchiridion.memory.store:record-proactive-target store "fluxer" "dm" :author "owner")
+        (ok (equal "dm" (target)))
+        (ok (equal "dm" (target "dm")))
+        (ng (target "old"))))))
 
 (deftest proactive-sleep-pass-sends-once-and-stops-until-reply ()
   (enchiridion.tools:clear-registry)

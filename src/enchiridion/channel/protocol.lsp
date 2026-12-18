@@ -156,6 +156,31 @@ marked with an ellipsis when it was cut."
           (msg-author message)
           (digest-text (msg-text message))))
 
+;;;; People.
+
+(defun person-profile (options channel author)
+  "Look up a platform account, never a display name or message text."
+  (let* ((account (list channel author))
+         (matches (remove-if-not (lambda (profile) (member account (cddr profile) :test #'equal))
+                                 (getf options :people))))
+    (when (rest matches)
+      (error 'enchiridion.errors:configuration-error :key :people
+             :detail "An account belongs to more than one person."))
+    (first matches)))
+
+(defun person-key (options channel author)
+  "Use the first linked account as the private history key."
+  (destructuring-bind (platform id)
+      (or (third (person-profile options channel author)) (list channel author))
+    (format nil "~(~A~):~A" platform id)))
+
+(defun speaker-label (options channel author)
+  (let* ((profile (person-profile options channel author))
+         (index (and (eq channel :fluxer)
+                     (position author (getf options :allowed-users) :test #'equal))))
+    (format nil "~A~@[ ~D~]~@[ (~A)~]" (if (eq :bot (second profile)) "Bot" "Person")
+            (and index (1+ index)) (first profile))))
+
 ;;;; The channel class.
 
 (defclass channel ()

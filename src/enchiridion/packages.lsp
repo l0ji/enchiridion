@@ -18,7 +18,7 @@
   (:export
    ;; Configuration.
    #:*config* #:*config-source* #:default-config #:read-config #:config
-   #:config-set #:channel-config #:channel-value #:channel-enabled-p #:model-for
+   #:config-set #:channel-key #:channel-config #:channel-value #:channel-enabled-p #:model-for
    #:agent-directory #:run-directory #:load-config #:config-digest #:config-warnings
    #:control-path #:status-path #:project-root
    #:sectioned-config-p #:config-section #:config-value #:config-section-value
@@ -308,7 +308,7 @@ before text reaches models, transcripts, or channels."))
    #:mine-failure-canaries #:*tail-rarity-fraction*
    #:*tail-min-n* #:*utility-max-tasks*
    ;; Integration entry points.
-   #:retrieve-for-turn #:retrieve-rows-for-turn #:record-retrieval
+   #:person-context #:retrieve-for-turn #:retrieve-rows-for-turn #:record-retrieval
    #:record-retrieval-outcome #:maintenance
    ;; Opt-in exact retrieval capture.
    #:*retrieval-capture-p* #:*retrieval-capture-entries*
@@ -363,6 +363,7 @@ before text reaches models, transcripts, or channels."))
    #:count-tasks #:list-tasks #:remove-task
    #:task-row #:task-row-id #:task-row-body #:task-row-status #:task-row-ts
    ;; Proactive DM targets and send log.
+   #:person-memory #:remember-person #:forget-person
    #:record-proactive-target #:proactive-target
    #:record-proactive-send #:proactive-unanswered-p
    #:mark-proactive-answered #:proactive-send-count-since
@@ -447,6 +448,7 @@ before text reaches models, transcripts, or channels."))
    #:channel-paused-p #:channel-thread
    #:msg #:msg-p #:msg-parts #:make-msg #:msg-id #:msg-channel #:msg-target #:msg-thread #:msg-author
    #:msg-text #:msg-ts #:msg-ts-known-p #:msg-reply-to #:msg-burst #:normalize #:deliver
+   #:person-profile #:person-key #:speaker-label
    #:*turn-sender*
    #:message-digest #:digest-text #:make-followup-selector
    #:make-turn-reuse #:remember-turn-work #:take-turn-work #:clear-turn-work)
@@ -489,7 +491,7 @@ before text reaches models, transcripts, or channels."))
 (defpackage #:enchiridion.channel.fluxer
   (:use #:cl)
   (:export #:start-fluxer #:stop-fluxer #:fluxer-running-p #:allowed-p
-           #:fluxer-channel #:fluxer-last-dm-target
+           #:fluxer-channel #:fluxer-last-dm-target #:operator-user #:dm-responder
            #:make-fluxer-channel #:propose-custom-status #:custom-status)
   (:documentation "Fluxer DM channel; allowlist-gated direct messages only."))
 

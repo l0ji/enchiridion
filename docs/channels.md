@@ -85,10 +85,15 @@ degraded `/health`, which returns the full health object with `ok:false`).
 | `GET /health` | Returns `200` when ready, `503` if an enabled channel is down, an enabled heartbeat died, or no supervisor is running. |
 | `GET /usage` | Returns token ledger rows (`count`, `rows`), oldest first. Optional `?limit=N` (default `50`, max `1000`). |
 
+The webhook is for trusted clients only. Omit `author` for the private agent.
+An explicit ID other than `webhook` selects that person's text-only chat.
+A bridge must supply a stable platform ID, not a user-editable name. The
+webhook does not verify who owns that ID. Never give its token to guests.
+
 ### Follow-ups
 
 Generate a new secret key for each turn with `openssl rand -hex 32`. Keep it
-private. The `author` field is a display label, not an identity check. All
+private. Follow-ups are for private agent turns. All
 requests still use the usual HTTP authentication. Send `follow_up_to` on a
 separate connection while the original synchronous request is open.
 
@@ -111,7 +116,7 @@ token=$(sed -n 's/^ENCHIRIDION_HTTP_TOKEN=//p' .env)
 curl -sS -X POST http://127.0.0.1:8787/message \
   -H "Authorization: Bearer $token" \
   -H "Content-Type: application/json" \
-  -d '{"text":"List the open ports.","author":"sama"}'
+  -d '{"text":"List the open ports."}'
 ```
 
 `POST /message` returns the reply and summed token usage across all tool rounds:
@@ -173,10 +178,38 @@ By default Fluxer answers **1-on-1 direct messages only** from users on
    ```lisp
    (:fluxer
     (:enabled t)
-    (:allowed-users ("123456789012345678")))
+    (:allowed-users ("123456789012345678"))
+    (:operator-user "123456789012345678"))
    ```
 
 3. Start `enchiridion serve --channel fluxer` and send the bot a direct message.
+
+Pin `:operator-user` before adding guests. Without a pin, a sole allowlisted
+user gets the private agent. With multiple users and no pin, or a pin outside
+the allowlist, everyone gets guest replies. `:custom-status-user` does not
+select the private agent. Proactive sends require a recorded DM from the
+current operator, even with `:proactive-target` set.
+
+Guest DMs and rooms use `:public-voice` and have no access to the operator's
+files, tools, work or conversations. Rooms never receive private chat history.
+
+Private chats use the primary model and ordinary conversation turns. Each
+person has a separate note and history. Only the local CLI can clear them:
+`enchiridion forget fluxer 123` or `/forget fluxer 123` in the REPL.
+Linked accounts share the same history and are cleared together.
+
+To recognize someone across accounts,
+list their public name and IDs under the optional top-level `:people` section:
+
+```lisp
+:people
+("Sam" :human (:fluxer "123") (:http "discord:456"))
+("Finch" :bot (:fluxer "789"))
+```
+
+The first account holds the shared history. Matching names alone never link
+accounts. Fluxer bots must be named here and allowlisted. They must mention
+the agent in rooms. Consecutive bot turns are ignored until a human speaks.
 
 To check room delivery without enabling room turns, add `(:room-probe ("guild-id"
 "channel-id"))` to `:fluxer` with that room's numeric IDs as strings. Give the
@@ -194,13 +227,13 @@ for a mention. Set `(:room-debounce-seconds 5)` to wake after a quiet period
 without a mention. The delay accepts 1 to 30 seconds; sustained chatter cannot
 extend the debounce past 60 seconds. Actual replies still wait for the worker.
 
-Room batches go to the configured cheap model with a fixed room prompt. The
+Room batches go to the configured cheap model with the public prompt. The
 responder gets no tools, agent files, DM context, or transcript store. Only its
 numeric token usage goes into the usage ledger. It sends no reactions and
 disables mentions on replies. Room inference shares the channel worker and has
 a 30-second deadline. A pause drops ambient text that has not triggered a wake;
-already queued room batches drain. A restart drops pending room text. Allowed
-DMs still use the normal agent.
+already queued room batches drain. A restart drops pending room text. Only operator
+DMs use the normal agent.
 
 ### Behavior
 

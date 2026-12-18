@@ -822,7 +822,7 @@ UTC-OFFSET is hours east of UTC (e.g. -5 for EST, -4 for EDT); NIL uses the loca
       ((or (null channel) (not (enchiridion.channel:channel-live-p channel)))
        "The outbound channel is not live.")
       ((or (not (stringp target)) (blank-text-p target))
-       "No operator DM channel is known yet. Wait for the operator to message first, or set :proactive-target in config.")
+       "No operator DM channel is known yet. Wait for the operator to message first and check the configured target.")
       ((and store (enchiridion.memory.store:proactive-unanswered-p store))
        "Your previous proactive message has not been answered yet. Wait until the operator writes back.")
       ((quiet-hours-p quiet :now now :utc-offset offset)
@@ -843,18 +843,18 @@ UTC-OFFSET is hours east of UTC (e.g. -5 for EST, -4 for EDT); NIL uses the loca
          (enchiridion.supervisor:find-channel supervisor name))))
 
 (defun resolve-proactive-target (channel store config)
-  "Return the DM channel target ID for proactive sends, or NIL."
+  "Resolve a Fluxer DM only when its stored author matches the operator."
   (let* ((configured (enchiridion:config-setting config :sleep :proactive-target))
-         (channel-name (and channel (enchiridion.channel:channel-name channel))))
-    (cond
-      ((and (stringp configured) (not (blank-text-p configured))) configured)
-      ((and store channel-name)
-       (or (enchiridion.memory.store:proactive-target store channel-name)
-           (and (typep channel 'enchiridion.channel.fluxer:fluxer-channel)
-                (enchiridion.channel.fluxer:fluxer-last-dm-target channel))))
-      ((and (typep channel 'enchiridion.channel.fluxer:fluxer-channel)
-            (enchiridion.channel.fluxer:fluxer-last-dm-target channel)))
-      (t nil))))
+         (pin (and (stringp configured) (not (blank-text-p configured)) configured))
+         (name (and channel (enchiridion.channel:channel-name channel))))
+    (if (typep channel 'enchiridion.channel.fluxer:fluxer-channel)
+        (let* ((operator (enchiridion.channel.fluxer:operator-user
+                          (enchiridion:channel-config :fluxer config)))
+               (target (and operator store
+                            (enchiridion.memory.store:proactive-target
+                             store name :author operator))))
+          (and (or (null pin) (equal pin target)) target))
+        (or pin (and store name (enchiridion.memory.store:proactive-target store name))))))
 
 (declaim (ftype (function (enchiridion.supervisor:supervisor t &key (:now-fn function))
                           (or null function))

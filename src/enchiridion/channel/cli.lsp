@@ -359,7 +359,7 @@ here: their handlers own that refusal."
 (defparameter +help-groups+
   '(("Run" "init" "chat" "ask" "serve")
     ("Agent and memory" "persona" "operator" "world" "blocks" "bootstrap"
-     "memory" "sessions" "journey" "undo" "tasks")
+     "memory" "forget" "sessions" "journey" "undo" "tasks")
     ("Tools, skills, and providers" "skills" "tools" "providers" "secrets"
      "usage" "budget")
     ("Supervisor and diagnostics" "health" "pause" "resume" "reload" "channels" "heartbeat"
@@ -412,6 +412,8 @@ here: their handlers own that refusal."
       "Export a session (or prefix) as JSON Lines.")
      ("memory replay <id> [budget] [probes.tsv]"
       "Replay retrieval for candidate ID against live and raw history."))
+    ("forget"
+     ("forget <channel> <account-id>" "Delete the private history and note for this account and its links."))
     ("sessions"
      ("sessions" "List stored sessions with their turn counts."))
     ("journey"
@@ -1846,6 +1848,20 @@ Anything else is a search query, so the common call keeps working."
                (dolist (row turns) (print-row row))
                0)))))))
 
+(declaim (ftype (function (list) integer) cmd-forget))
+
+(defun cmd-forget (arguments)
+  (or (require-store "forget")
+      (destructuring-bind (channel author) arguments
+        (let* ((config (command-context-config (context)))
+               (platform (enchiridion:channel-key channel))
+               (options (enchiridion:channel-config platform config))
+               (person (enchiridion.channel:person-key options platform author)))
+          (if (plusp (enchiridion.memory.store:forget-person
+                      (command-context-store (context)) person))
+              (progn (say "Cleared private history and note.") 0)
+              (progn (say "No private history for this account.") 1))))))
+
 (declaim (ftype (function (list) integer) cmd-sessions))
 
 (defun cmd-sessions (arguments)
@@ -2518,6 +2534,8 @@ Each row is (name min-args max-args handler summary requirements)."
                      ("build" . (:config :directory :secrets :store :backend))
                      ("promote" . (:config :directory :secrets :store :backend))
                      ("regate" . (:config :directory :secrets :store :backend)))))
+   (list "forget" 2 2 #'cmd-forget "Clear one person's private history and note"
+         '(:default (:config :store)))
    (list "sessions" 0 0 #'cmd-sessions "List stored sessions with turn counts"
          '(:default (:config :store)))
    (list "journey" 0 2 #'cmd-journey "Inspect or revert agent directory history"

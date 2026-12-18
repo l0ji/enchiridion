@@ -123,6 +123,79 @@
         (ok (plusp (count-rows store "SELECT COUNT(*) AS n FROM retrievals")))))))
 
 
+(deftest people-keep-full-private-history-outside-the-prompt-window ()
+  (with-store (store directory)
+    (let ((long (make-string 1500 :initial-element #\x)))
+      (enchiridion.memory.store:remember-person store "a" long "quartz" "Likes maps")
+      (enchiridion.memory.store:remember-person store "b" "private" "quartz" nil)
+      (ok (equal long (enchiridion.memory.store:field
+                       (first (enchiridion.memory.store:query-rows
+                               store "SELECT message FROM person_exchanges WHERE person = 'a'"))
+                       "message"))))
+    (dotimes (i 6)
+      (enchiridion.memory.store:remember-person store "a" (princ-to-string i) "reply" nil))
+    (multiple-value-bind (note recent) (enchiridion.memory.store:person-memory store "a")
+      (ok (equal "Likes maps" note))
+      (ok (= 4 (length recent)))
+      (ok (equal "2" (aref (aref recent 0) 0))))
+    (multiple-value-bind (note context)
+        (enchiridion.memory:person-context store "a" "remember quartz?")
+      (ok (equal "Likes maps" note))
+      (ok (= 5 (length context)))
+      (ok (equal "quartz" (aref (aref context 0) 1))))
+    (ng (enchiridion.memory.store:recent-turns store))
+    (enchiridion.memory.store:remember-person store "b" "hello" "hi" "Prefers short replies")
+    (enchiridion.memory.store:forget-person store "a")
+    (ng (enchiridion.memory.store:person-memory store "a"))
+    (ng (enchiridion.memory.store:query-rows
+         store "SELECT id FROM person_exchanges WHERE person = 'a'"))
+    (ok (equal "Prefers short replies" (enchiridion.memory.store:person-memory store "b")))))
+
+(deftest current-voice-follows-background-and-refreshes-without-a-restart ()
+  (with-store (store directory)
+    (let* ((backend (make-recording-backend))
+           (path (merge-pathnames "SOUL.md" directory))
+           (agent (enchiridion.kernel:make-agent :directory directory :backend backend
+                                                  :store store :tools-p nil)))
+      (flet ((prompt (channel)
+               (enchiridion.kernel:run-turn agent "hello" :channel channel)
+               (enchiridion.llm:message-content (first (recording-backend-transcript backend)))))
+        (enchiridion.memory:write-block-file path "old register")
+        (ok (search "old register" (prompt :cli)))
+        (enchiridion.memory:write-block-file path "current register")
+        (let ((text (prompt :fluxer)))
+          (ng (search "old register" text))
+          (ok (< (search "## ledger" text) (search "current register" text)))
+          (ok (search enchiridion.kernel::+operator-privacy-note+ text)))
+        (dolist (channel '(:sleep :http))
+          (let ((text (prompt channel)))
+            (ok (search enchiridion.kernel::+privacy-note+ text))
+            (ng (search enchiridion.kernel::+operator-privacy-note+ text))))))))
+
+(deftest recent-conversation-takes-precedence-over-automatic-recall ()
+  (with-store (store directory)
+    (let* ((backend (make-recording-backend))
+           (agent (make-test-agent backend))
+           (session (enchiridion.kernel:make-session :agent agent)))
+      (enchiridion.memory.store:record-turn
+       store :session "old" :role "user" :channel :cli
+       :body "The index port was 8080. Quartz is blue.")
+      (enchiridion.memory.store:record-turn
+       store :session (enchiridion.kernel:session-id session) :role "user"
+       :channel :cli :body "The index port is now 9090.")
+      (flet ((ask (text)
+               (enchiridion.kernel:run-turn agent text :session session :store store)
+               (mapcar #'enchiridion.llm:message-content
+                       (recording-backend-transcript backend))))
+        (let ((messages (ask "what port is the index on")))
+          (ok (some (lambda (text) (search "9090" text)) messages))
+          (ng (some (lambda (text) (search "8080" text)) messages))
+          (ng (search "Retrieved records" (car (last messages)))))
+        (dolist (text '("yeah what about that" "quartz quartz" "quartz pendulum"))
+          (ng (search "Retrieved records" (car (last (ask text))))))
+        (ok (zerop (count-rows store "SELECT COUNT(*) AS n FROM retrievals")))
+        (ok (search "Quartz is blue" (car (last (ask "remember quartz?")))))))))
+
 (deftest the-transcript-and-saved-memories-are-episodes ()
   (with-store (store directory)
     (enchiridion.memory.store:record-turn store :session "s" :role "user"

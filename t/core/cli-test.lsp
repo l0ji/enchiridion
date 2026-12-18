@@ -15,7 +15,7 @@
 
 (defparameter +plan-commands+
   '("init" "ask" "check" "skills" "tools" "blocks" "persona" "operator" "world"
-    "memory" "sessions" "journey" "undo" "usage" "budget" "tasks"
+    "memory" "forget" "sessions" "journey" "undo" "usage" "budget" "tasks"
     "secrets"
     "providers" "version" "help" "bootstrap" "doctor" "health" "pause" "resume" "reload"
     "channels" "heartbeat" "chat" "serve")
@@ -1010,6 +1010,23 @@ here the way the operator would see it."
       (ok (eql 1 status))
       (ok (search "no supervisor is running" text)))))
 
+(deftest forget-clears-only-the-linked-person ()
+  (with-scratch-directory (directory)
+    (let* ((store (enchiridion.memory.store:open-store :path (merge-pathnames "memory.db" directory)))
+           (enchiridion.channel.cli:*command-context*
+             (enchiridion.channel.cli:make-command-context
+              :store store :config '(:people ("Sam" :human (:fluxer "1") (:http "chat:2"))))))
+      (unwind-protect
+           (progn
+             (enchiridion.memory.store:remember-person store "fluxer:1" "hi" "hey" "Sam")
+             (enchiridion.memory.store:remember-person store "fluxer:2" "hi" "hey" "Alex")
+             (ok (= 2 (nth-value 1 (captured-run "forget" nil))))
+             (ok (= 0 (nth-value 1 (captured-run "forget" '("http" "chat:2")))))
+             (ng (enchiridion.memory.store:person-memory store "fluxer:1"))
+             (ok (equal "Alex" (enchiridion.memory.store:person-memory store "fluxer:2")))
+             (ok (= 1 (nth-value 1 (captured-run "forget" '("fluxer" "1"))))))
+        (enchiridion.memory.store:close-store store)))))
+
 (deftest commands-that-need-a-store-say-so ()
   (with-empty-context
     (dolist (name '("memory" "sessions" "usage" "tasks"))
@@ -1265,6 +1282,7 @@ here the way the operator would see it."
     ("operator" (:directory))
     ("world" (:directory))
     ("memory" (:config :store))
+    ("forget" (:config :store))
     ("sessions" (:config :store))
     ("journey" (:config :directory :git))
     ("undo" (:config :directory :git))

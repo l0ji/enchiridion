@@ -127,6 +127,21 @@ creating or opening the database."
        reverted_p INTEGER NOT NULL DEFAULT 0)"
     "CREATE INDEX IF NOT EXISTS adaptations_ts ON adaptations(ts)"
 
+    "CREATE TABLE IF NOT EXISTS people (
+       person TEXT PRIMARY KEY, note TEXT NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS person_exchanges (
+       id INTEGER PRIMARY KEY, person TEXT NOT NULL, message TEXT NOT NULL, reply TEXT NOT NULL)"
+    "CREATE INDEX IF NOT EXISTS person_history ON person_exchanges(person, id)"
+    "CREATE VIRTUAL TABLE IF NOT EXISTS person_fts
+       USING fts5(message, reply, content='person_exchanges', content_rowid='id')"
+    "CREATE TRIGGER IF NOT EXISTS person_ai AFTER INSERT ON person_exchanges BEGIN
+       INSERT INTO person_fts(rowid, message, reply) VALUES (new.id, new.message, new.reply);
+     END"
+    "CREATE TRIGGER IF NOT EXISTS person_ad AFTER DELETE ON person_exchanges BEGIN
+       INSERT INTO person_fts(person_fts, rowid, message, reply)
+         VALUES ('delete', old.id, old.message, old.reply);
+     END"
+
     ;; Last known outbound DM target per channel for proactive messages.
     "CREATE TABLE IF NOT EXISTS proactive_targets (
        channel TEXT PRIMARY KEY,
@@ -150,7 +165,8 @@ creating or opening the database."
 
 (defparameter +store-tables+
   (append
-   '("blocks" "usage" "tasks" "adaptations" "proactive_targets" "proactive_sends")
+   '("blocks" "usage" "tasks" "adaptations" "person_fts" "person_exchanges"
+     "people" "proactive_targets" "proactive_sends")
    enchiridion.memory:*episodic-tables*)
   "What DROP-STORE removes, child table before parent table. The episodic
 memory list is child-first because its foreign keys are on.")
@@ -477,6 +493,12 @@ and runs idempotent schema/migration setup if needed. Applies MODE on new files.
                 (dolist (statement +schema+)
                   (exec store statement))
                 (add-missing-columns store)
+                (when (some (lambda (row) (equal "recent" (field row "name")))
+                            (query-rows store "PRAGMA table_info(people)"))
+                  (exec store "INSERT INTO person_exchanges(person, message, reply)
+                               SELECT person, json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                                 FROM people, json_each(people.recent) ORDER BY person, key")
+                  (exec store "ALTER TABLE people DROP COLUMN recent"))
                 (when (< (schema-version store) 10)
                   ;; Without a generation, the old watermark could only be a skip
                   (exec store "UPDATE memory_state
@@ -1119,6 +1141,45 @@ and return the count updated."
   (check-type id integer)
   (plusp (exec store "DELETE FROM tasks WHERE id = ?" (list id))))
 
+;;;; People, separate from the operator transcript.
+
+(defun person-memory (store person &optional match)
+  "Return a note and prompt excerpts in order, including older matches for this person."
+  (when (and store person)
+    (with-store-lock (store)
+      (let* ((profile (first (query-rows store "SELECT note FROM people WHERE person = ?"
+                                         (list person))))
+             (recent (query-rows store
+                       "SELECT id, substr(message,1,600) AS message, substr(reply,1,600) AS reply
+                          FROM person_exchanges WHERE person = ? ORDER BY id DESC LIMIT 4"
+                       (list person)))
+             (older (when (and match (= 4 (length recent)))
+                      (query-rows store
+                        "SELECT substr(snippet(person_fts,0,'','','...',64),1,600) AS message,
+                                substr(snippet(person_fts,1,'','','...',64),1,600) AS reply
+                           FROM person_fts JOIN person_exchanges ON id = person_fts.rowid
+                          WHERE person = ? AND id < ? AND person_fts MATCH ?
+                          ORDER BY id DESC LIMIT 2"
+                        (list person (field (car (last recent)) "id") match)))))
+        (when profile
+          (values (field profile "note")
+                  (map 'vector (lambda (row) (vector (field row "message") (field row "reply")))
+                       (reverse (append recent older)))))))))
+
+(defun forget-person (store person)
+  (with-store-transaction (store)
+    (exec store "DELETE FROM person_exchanges WHERE person = ?" (list person))
+    (exec store "DELETE FROM people WHERE person = ?" (list person))))
+
+(defun remember-person (store person message reply note)
+  "Append a private exchange and replace the recognition note only when supplied."
+  (with-store-transaction (store)
+    (exec store "INSERT INTO people(person, note) VALUES (?, COALESCE(?, ''))
+                 ON CONFLICT(person) DO UPDATE SET note = excluded.note WHERE ? IS NOT NULL"
+          (list person (and note (scrubbed note)) (and note 1)))
+    (exec store "INSERT INTO person_exchanges(person, message, reply) VALUES (?, ?, ?)"
+          (list person (scrubbed message) (scrubbed reply)))))
+
 ;;;; Proactive DM targets and send log.
 
 (declaim (ftype (function (store string string &key (:author string) (:ts integer))
@@ -1136,16 +1197,17 @@ and return the count updated."
         (list (string-downcase channel) target author ts))
   target)
 
-(declaim (ftype (function (store string) (or null string)) proactive-target))
+(declaim (ftype (function (store string &key (:author t)) (or null string)) proactive-target))
 
-(defun proactive-target (store channel)
+(defun proactive-target (store channel &key author)
   "Return the last recorded DM target for CHANNEL, or NIL."
   (check-type channel string)
   (let ((row (first (query-rows
                      store
-                     "SELECT target FROM proactive_targets WHERE channel = ?"
+                     "SELECT target, author FROM proactive_targets WHERE channel = ?"
                      (list (string-downcase channel))))))
-    (and row (field row "target"))))
+    (and row (or (null author) (equal author (field row "author")))
+         (field row "target"))))
 
 (declaim (ftype (function (store string string string
                                  &key (:message-id string) (:ts integer))

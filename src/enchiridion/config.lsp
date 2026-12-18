@@ -6,7 +6,7 @@
 (in-package #:enchiridion)
 
 (defparameter +config-sections+
-  '(:llm :channels :budget :sandbox :memory :sleep :logging)
+  '(:llm :channels :people :budget :sandbox :memory :sleep :logging)
   "Top-level section keywords recognized in sectioned configs.")
 
 (declaim (ftype (function (t) boolean) sectioned-config-p))
@@ -143,6 +143,7 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:http (:enabled nil) (:bind "127.0.0.1") (:port 8787) (:token nil)
            (:token-env "ENCHIRIDION_HTTP_TOKEN") (:max-body-bytes 65536))
     (:fluxer (:enabled nil) (:allowed-users nil) (:token-env "FLUXER_BOT_TOKEN")
+             (:operator-user nil) (:public-voice nil)
              (:room-probe nil) (:room-gate nil) (:room-debounce-seconds nil)
              (:room-judge nil) (:room-ambient-char-limit 20000)
              (:dm-debounce-seconds 2)
@@ -304,6 +305,7 @@ Explicit NIL values in CONFIG override shipped defaults."
         (when entry
           (loop for (option value) on (channel-options entry) by #'cddr
                 do (setf (getf options option) value))))
+      (setf (getf options :people) (config-section config :people))
       options)))
 
 (declaim (ftype (function (t keyword &optional t) t) channel-value))

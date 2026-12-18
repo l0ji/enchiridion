@@ -78,6 +78,8 @@ field by field.
 | `:http` | `:max-body-bytes` | `65536` | Max request body size |
 | `:fluxer` | `:enabled` | `nil` | Enable Fluxer gateway under `serve` |
 | `:fluxer` | `:allowed-users` | `nil` | List of allowed string user IDs (empty admits nobody) |
+| `:fluxer` | `:operator-user` | `nil` | Private DM operator ID, defaults to the sole allowed user |
+| `:fluxer` | `:public-voice` | `nil` | Public style guidance for rooms and guest DMs |
 | `:fluxer` | `:token-env` | `"FLUXER_BOT_TOKEN"` | Env var for bot token |
 | `:fluxer` | `:room-gate` | `nil` | Optional `(guild-id channel-id)` pair for the experimental mention-only room responder |
 | `:fluxer` | `:room-debounce-seconds` | `nil` | Optional quiet period from 1 to 30 seconds before ambient room traffic wakes the bot; other values disable debounce |
@@ -99,7 +101,7 @@ field by field.
 | `:sleep` | `:interval-seconds` | `900` | Seconds between ticks (invalid values fall back to `900`) |
 | `:sleep` | `:proactive` | `nil` | Allow the sleep agent to send DMs with `message-operator` |
 | `:sleep` | `:proactive-channel` | `"fluxer"` | Outbound channel name for proactive DMs |
-| `:sleep` | `:proactive-target` | `nil` | Explicit DM channel ID; `nil` uses the last inbound DM |
+| `:sleep` | `:proactive-target` | `nil` | Optional pin for the verified operator DM channel ID |
 | `:sleep` | `:proactive-interval-seconds` | `nil` | Idle seconds before waking for a proactive check-in; `nil` disables |
 | `:sleep` | `:quiet-hours` | `(23 8)` | `(start-hour end-hour)` on the operator's clock; `nil` disables |
 | `:sleep` | `:utc-offset` | `nil` | Hours east of UTC (for example `-5` for EST); `nil` uses the local clock |

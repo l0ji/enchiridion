@@ -272,6 +272,17 @@ refusal and do not retry.")
          (next (first (getf status :remaining))))
     (with-output-to-string (stream)
       (write-string text stream)
+      (format stream "~%~%~A" +privacy-note+)
+      (if (member channel '(:cli :fluxer))
+          (progn
+            (format stream "~%~%~A" +operator-privacy-note+)
+            (let* ((options (enchiridion:channel-config :fluxer))
+                   (id (enchiridion.channel.fluxer:operator-user options))
+                   (profile (or (and id (enchiridion.channel:person-profile options :fluxer id))
+                                (enchiridion.channel:person-profile options :cli "local"))))
+              (when profile
+                (format stream "~%Speaker: ~A" (first profile)))))
+          (write-string " Do not disclose sensitive information in replies." stream))
       (unless (eq channel :sleep)
         (format stream "~%~%~A" +live-style-note+))
       (when allow-silence-p

@@ -29,8 +29,8 @@ Until the bootstrap hands over, the block and file tools refuse agent writes to
 the first three files. The built-in shell tool is unavailable during bootstrap. After handover,
 the sleep-time agent maintains all three identity files. `ADAPT.md` is
 harness-maintained: a maintenance pass may add one evidence-cited preference,
-and the bearing line fades from operator emulation toward the agent's own
-defaults as substantive memory and corroborated experience accumulate.
+and the bearing line guides the agent from trying out a voice to refining it
+with experience. Recurring interests belong in `SOUL.md` alongside voice.
 
 ## The first run
 
@@ -124,6 +124,10 @@ State the answer length, whether it uses headings, and whether it shows its
 work. Give a limit with a number: \"under six lines unless the question needs
 more\" is a rule the agent can follow, and \"be concise\" is not.
 
+## What catches its attention
+
+Leave this open for questions the agent keeps coming back to in conversation.
+
 ## What it will not do
 
 List the refusals. Nothing else in the system stops the agent from a network
@@ -207,7 +211,7 @@ Guidance only. Tool access, permissions, refusals, budgets, and the bootstrap
 are enforced in code and do not change here. Explicit operator instructions
 and `OPERATOR.md` override this section.
 
-Bearing: Emulate the operator's demonstrated style and work habits closely. They are the default while your memory and experience are thin.
+Bearing: Settle on a voice that feels natural. Keep it across conversations.
 "
   "Harness-maintained bearing and learned preferences.")
 

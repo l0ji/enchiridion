@@ -43,12 +43,16 @@ caching stays valid."
 
 ;;;; Blocks from the agent directory.
 
+(declaim (ftype (function (string) string) current-adaptation-text))
+
 (defun block-text-from (directory name)
   "Read NAME under DIRECTORY, falling back to its seed template if missing or
 unreadable."
   (let ((path (and directory (merge-pathnames name directory))))
     (if (and path (probe-file path))
-        (handler-case (uiop:read-file-string path :external-format :utf-8)
+        (handler-case
+            (let ((text (uiop:read-file-string path :external-format :utf-8)))
+              (if (string= name "ADAPT.md") (current-adaptation-text text) text))
           (file-error (condition)
             (enchiridion.log:log-warn :kernel "could not read ~A, falling back to seed template: ~A"
                                       path condition)

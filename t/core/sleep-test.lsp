@@ -1051,29 +1051,75 @@ for them, so a pass reaches its build."
       (enchiridion.memory.store:record-turn
        store :session session :role "assistant" :body "answered from the result"))))
 
-(deftest the-bearing-starts-by-emulating-and-fades-with-both-terms ()
+(deftest voice-changes-need-fresh-replies-and-replace-only-the-voice-note ()
+  (with-scratch-world (store supervisor)
+    (let* ((directory (enchiridion.supervisor:supervisor-directory supervisor))
+           (user-id (first (add-user-turns store 1)))
+           (baseline (format nil "# Adaptation~%Keep this preference.~%"))
+           (now (get-universal-time)))
+      (enchiridion.memory:write-block-file (merge-pathnames "ADAPT.md" directory) baseline)
+      (flet ((replies (count ts)
+               (loop repeat count collect
+                 (enchiridion.memory.store:turn-row-id
+                  (enchiridion.memory.store:record-turn
+                   store :role "assistant" :body "A deliberate pause." :channel :cli
+                   :final-p t :ts ts))))
+             (change (text ids)
+               (enchiridion.kernel:adaptation-apply-proposal
+                store directory (proposal "voice" "style" text ids))))
+        (let ((ids (subseq (replies 11 (- now 10)) 0 2)))
+          (ng (enchiridion.kernel::voice-review store))
+          (ok (eq :refused (getf (change "Too early" ids) :status)))
+          (replies 1 now)
+          (ok (search "A deliberate pause" (enchiridion.kernel::voice-review store)))
+          (ok (eq :refused (getf (change "Not my reply" (list user-id (first ids))) :status)))
+          (ok (eq :applied (getf (change "I like pauses" ids) :status)))
+          (ok (eq :refused (getf (change "Too soon" ids) :status))))
+        (let* ((ids (subseq (replies 12 (+ now 60)) 0 2))
+               (second (change "I prefer fragments" ids))
+               (text (adaptation-text directory)))
+          (ok (eq :applied (getf second :status)))
+          (ok (search baseline text))
+          (ok (search "I prefer fragments" text))
+          (ng (search "I like pauses" text))
+          (enchiridion.kernel:revert-adaptation store directory (getf second :id))
+          (ok (search "I like pauses" (adaptation-text directory))))))))
+
+(deftest the-bearing-advances-with-both-terms ()
   (with-scratch-world (store supervisor)
     (let ((enchiridion.kernel::+adaptation-memory-full+ 6)
           (enchiridion.kernel::+adaptation-experience-full+ 2))
-      (testing "a fresh agent borrows the operator's style"
-        (ok (search "Emulate the operator"
-                    (enchiridion.kernel:adaptation-bearing
-                     (enchiridion.kernel:adaptation-maturity store)))))
-      (add-user-turns store 6)
-      (testing "memory alone does not age it"
-        (ok (search "Emulate the operator"
-                    (enchiridion.kernel:adaptation-bearing
-                     (enchiridion.kernel:adaptation-maturity store)))))
-      (add-experienced-sessions store 2)
-      (testing "memory and corroborated experience together reach its own defaults"
-        (ok (search "your own defaults"
-                    (enchiridion.kernel:adaptation-bearing
-                     (enchiridion.kernel:adaptation-maturity store)))))
-      (testing "and elapsed time is not a term"
+      (flet ((maturity () (enchiridion.kernel:adaptation-maturity store)))
+        (ok (zerop (maturity)))
+        (ok (search (enchiridion.kernel:adaptation-bearing (maturity))
+                    (enchiridion.memory:seed-template "ADAPT.md")))
+        (add-user-turns store 6)
+        (ok (zerop (maturity)))
+        (add-experienced-sessions store 2)
+        (ok (= 1 (maturity)))
         (add-user-turns store 1 :ts 0)
-        (ok (search "your own defaults"
-                    (enchiridion.kernel:adaptation-bearing
-                     (enchiridion.kernel:adaptation-maturity store))))))))
+        (ok (= 1 (maturity)))))))
+
+(deftest existing-agents-use-current-bearings-before-maintenance ()
+  (with-scratch-world (store supervisor)
+    (let* ((directory (enchiridion.supervisor:supervisor-directory supervisor))
+           (path (merge-pathnames "ADAPT.md" directory))
+           (preference "- [explicit, format, turn 7] Use metric units.")
+           (agent nil))
+      (flet ((check-bearing (saved expected)
+               (let ((text (format nil "Bearing: ~A~%~A~%" saved preference)))
+                 (enchiridion.memory:write-block-file path text)
+                 (if agent
+                     (enchiridion.kernel::refresh-file-blocks agent)
+                     (setf agent (enchiridion.kernel:make-agent
+                                  :directory directory :store store)))
+                 (ok (search (format nil "Bearing: ~A~%~A" expected preference)
+                             (enchiridion.kernel:prompt-text
+                              (enchiridion.kernel:agent-snapshot agent))))
+                 (ok (string= text (adaptation-text directory))))))
+        (loop for (threshold . old) in enchiridion.kernel::+legacy-bearings+
+              do (check-bearing old (enchiridion.kernel:adaptation-bearing threshold)))
+        (check-bearing "Custom bearing" "Custom bearing")))))
 
 (deftest sleep-output-does-not-age-the-bearing ()
   (with-scratch-world (store supervisor)

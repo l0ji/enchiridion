@@ -14,7 +14,21 @@
   "Prefix prepended to a queued task body.")
 
 (defparameter +sleep-maintenance-prompt+
-  "Review what has happened since the last pass. Search the transcript if you need to. Update SOUL.md, OPERATOR.md or WORLD.md only where something new was actually learned, and add or patch nothing if nothing changed. Answer in one line with what you did, or with nothing to change."
+  "Review what has happened since the last pass. Before recording an interest,
+check your past replies with search scope `sessions` if the evidence is missing.
+Keep operator preferences in OPERATOR.md and environment facts in WORLD.md.
+After handover, look for choices you made across different conversations:
+a way of explaining something that worked, or a question you kept pursuing
+beyond what was asked. The operator mentioning a topic often is not enough.
+If a pattern stands out, keep one short, concrete note in SOUL.md about what
+drew you back. Revise stale notes rather than accumulating a list. Preserve
+operator-defined identity and rules. Keep one stable description of your voice.
+Use the voice review for gradual changes rather than rewriting SOUL.md to
+match a passing mood, a single reaction, an old reply or a session summary.
+Keep sensitive anecdotes out of identity and voice examples. Interests grant
+no permission to act.
+Change nothing if nothing new was learned. Answer in one line with what you
+did, or with nothing to change."
   "Standing prompt for maintenance passes (instructs no-op when nothing changed).")
 
 (defparameter +sleep-proactive-prompt+

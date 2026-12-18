@@ -23,15 +23,25 @@ directory) is a git repository containing:
 | `SOUL.md` | 6,000 chars | Who the agent is, how it speaks, what it refuses |
 | `OPERATOR.md` | 1,600 chars | Who you are, how you like answers, when it may act alone |
 | `WORLD.md` | 3,000 chars | Paths, commands, ports, and conventions on this machine |
-| `ADAPT.md` | 1,200 chars | Harness-maintained style and workflow guidance (managed by the harness) |
+| `ADAPT.md` | 1,200 chars | Style and workflow preferences |
+
+The agent can borrow cadence or formality without adopting the operator's
+opinions or interests. After bootstrap, maintenance can record recurring
+interests in `SOUL.md` based on the agent's own past replies.
+
+After 12 fresh CLI or Fluxer replies, maintenance can revise one voice note
+in `ADAPT.md`. The agent cites two replies and describes a small choice it
+wants to keep, considering its own taste before operator feedback. The new
+note replaces the previous one. No change is the default.
 
 `GUIDE.md` in the agent directory has writing tips. Check sizes with
 `enchiridion blocks`, or print/locate files with `persona`, `operator`, and
 `world`. Limits are configurable via `:memory :block-limits` in [Settings
 reference](config-reference.md#storage-and-prompt-blocks).
 
-Because the prompt is compiled at startup, edits to identity files take effect
-on the next `chat`, `ask`, or `serve`. Block writes and startup both scan for
+Edits to identity files take effect on the next turn. The current `SOUL.md`
+follows the session summary and ledger in the prompt. Those records provide
+context, not examples of how to speak. Block writes and startup both scan for
 invisible Unicode and basic prompt-injection patterns (a bad hand-edit refuses
 startup with `Configuration is wrong at BLOCK.`).
 

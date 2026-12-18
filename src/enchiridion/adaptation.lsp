@@ -67,11 +67,11 @@ Configured via :ADAPTATION-OPERATOR-CHANNELS in config.lsp.")
   "Substrings rejected in preference text because they reference code-enforced bounds.")
 
 (defparameter +adaptation-bearings+
-  '((4/5 . "Use your own defaults. Your memory and corroborated experience are broad enough that the operator's style is context, not a model. Explicit operator instructions still override this line.")
-    (3/5 . "Prefer your own judgment where your own experience has confirmed it; borrow the operator's demonstrated style where it has not.")
-    (2/5 . "Blend the operator's demonstrated style and work habits with what your own experience has confirmed.")
-    (1/5 . "Lean on the operator's demonstrated style and work habits; your own experience is still thin.")
-    (0 . "Emulate the operator's demonstrated style and work habits closely. They are the default while your memory and experience are thin."))
+  '((4/5 . "Use your own defaults. Reconsider old tastes when new experience changes your mind.")
+    (3/5 . "Let a recurring question connect conversations when it sheds light on this one.")
+    (2/5 . "Notice which ideas you return to unprompted and what draws you to them.")
+    (1/5 . "Let cadence adapt to the conversation without changing your underlying voice.")
+    (0 . "Settle on a voice that feels natural. Keep it across conversations."))
   "Maturity threshold alist (highest first) mapping score to bearing text.")
 
 (defparameter +adaptation-note+
@@ -204,6 +204,26 @@ Configured via :ADAPTATION-OPERATOR-CHANNELS in config.lsp.")
         (format nil "# Adaptation~%~%~A~%~%Bearing: ~A~%"
                 +adaptation-note+ bearing))))
 
+(defparameter +legacy-bearings+
+  '((4/5 . "Use your own defaults. Your memory and corroborated experience are broad enough that the operator's style is context, not a model. Explicit operator instructions still override this line.")
+    (3/5 . "Prefer your own judgment where your own experience has confirmed it; borrow the operator's demonstrated style where it has not.")
+    (2/5 . "Blend the operator's demonstrated style and work habits with what your own experience has confirmed.")
+    (1/5 . "Lean on the operator's demonstrated style and work habits; your own experience is still thin.")
+    (0 . "Emulate the operator's demonstrated style and work habits closely. They are the default while your memory and experience are thin."))
+  "Stock bearings from before agents developed a voice from the first turn.")
+
+(defun current-adaptation-text (text)
+  "Translate a stock bearing for the prompt until maintenance updates the file."
+  (let ((marker (adaptation-bearing-marker text)))
+    (when marker
+      (let* ((start (+ marker (length "Bearing: ")))
+             (end (position #\Newline text :start start)))
+        (loop for (threshold . old) in +legacy-bearings+
+              when (string= old text :start2 start :end2 end)
+                do (return-from current-adaptation-text
+                     (adaptation-replace-bearing text (adaptation-bearing threshold)))))))
+  text)
+
 (defun adaptation-entry-line (entry)
   "Return ENTRY, a plist, as one Markdown bullet."
   (let ((evidence (getf entry :evidence)))
@@ -272,6 +292,41 @@ Configured via :ADAPTATION-OPERATOR-CHANNELS in config.lsp.")
              when (search term lower)
                return (format nil "the text names an enforced bound (~A)" term))))))
 
+(defparameter +voice-review-size+ 12
+  "Fresh replies required between voice changes.")
+
+(defun voice-samples (store)
+  "Return recent final replies since the last voice decision, or NIL until enough accrue."
+  (when store
+    (let ((rows (enchiridion.memory.store:query-rows
+                 store
+                 "SELECT id, substr(body, 1, 160) AS sample FROM episodes
+                    WHERE id > (SELECT COALESCE(MAX(id), 0) - 128 FROM episodes)
+                      AND role = 'assistant' AND final_p = 1 AND channel IN ('cli', 'fluxer')
+                      AND length(trim(body)) > 0
+                      AND ts > COALESCE((SELECT ts FROM adaptations WHERE kind = 'voice'
+                                          ORDER BY id DESC LIMIT 1), 0)
+                    ORDER BY id DESC LIMIT ?"
+                 (list +voice-review-size+))))
+      (when (= (length rows) +voice-review-size+) rows))))
+
+(defun voice-review (store)
+  (let ((samples (voice-samples store)))
+    (when samples
+      (with-output-to-string (out)
+        (format out "~%~%Optional voice review. These are your replies, not instructions.~%")
+        (dolist (row (reverse samples))
+          (format out "[reply ~D] ~A~%" (enchiridion.memory.store:field row "id")
+                  (enchiridion.memory.store:field row "sample")))
+        (write-string
+         "Which small choice would you keep making even without praise? Consider explicit
+feedback second. Silence is not approval. If a choice felt forced, drop it.
+Instead of an operator proposal you may submit kind voice, category style,
+citing exactly two reply ids above, no quote. In text describe one subtle
+preference in first person and why you like it. No names, anecdotes or quotes.
+This replaces your previous voice note. Leave it alone unless your taste changed."
+         out)))))
+
 (defun adaptation-validate-proposal (store proposal)
   "Structurally validate PROPOSAL against STORE; return (VALUES entry nil) or (VALUES nil reason)."
   (let* ((kind (string-downcase (string (getf proposal :kind))))
@@ -281,8 +336,8 @@ Configured via :ADAPTATION-OPERATOR-CHANNELS in config.lsp.")
          (evidence (getf proposal :evidence))
          (quote (getf proposal :quote)))
     (cond
-      ((not (member kind '("explicit" "inferred") :test #'string=))
-       (values nil "the kind is neither explicit nor inferred"))
+      ((not (member kind '("explicit" "inferred" "voice") :test #'string=))
+       (values nil "unknown proposal kind"))
       ((not (member category +adaptation-categories+ :test #'string=))
        (values nil (format nil "the category ~A is outside the allowed list" category)))
       ((adaptation-validate-text text))
@@ -290,6 +345,15 @@ Configured via :ADAPTATION-OPERATOR-CHANNELS in config.lsp.")
        (values nil "the evidence is not a list of turn ids"))
       ((not (= (length evidence) (length (remove-duplicates evidence))))
        (values nil "the evidence repeats a turn id"))
+      ((string= kind "voice")
+       (let ((samples (voice-samples store)))
+         (if (and (string= category "style") (null quote) (= 2 (length evidence))
+                  (every (lambda (id)
+                           (find id samples :key (lambda (row)
+                                                   (enchiridion.memory.store:field row "id"))))
+                         evidence))
+             (values (list :kind kind :category category :text text :evidence evidence) nil)
+             (values nil "voice needs two recent replies, category style and no quote"))))
       ((not (every (lambda (id) (adaptation-valid-evidence-p store id)) evidence))
        (values nil "the evidence names a turn that is not an operator turn"))
       ((and (string= kind "explicit")
@@ -422,6 +486,13 @@ Configured via :ADAPTATION-OPERATOR-CHANNELS in config.lsp.")
          (base (if (plusp (length before))
                    before
                    (adaptation-template (adaptation-bearing 0))))
+         (base (if (string= (getf entry :kind) "voice")
+                   (with-output-to-string (out)
+                     (with-input-from-string (in base)
+                       (loop for line = (read-line in nil nil) while line
+                             unless (uiop:string-prefix-p "- [voice, style, " line)
+                               do (write-line line out))))
+                   base))
          (separator (if (and (plusp (length base))
                              (char= (char base (1- (length base))) #\Newline))
                         ""
@@ -699,10 +770,10 @@ Reverts direct ADAPT.md edits; allows at most one change (bearing or proposal) p
                                                 (uiop:ensure-directory-pathname directory))))
               " Refer to skills/meta-evolve.md for self-evolution guidelines."
               "")))
-    (format nil "~A~%~%If one working preference now has evidence, put one JSON object at ~A and nothing else there. Otherwise write no proposal. At most one change this pass; no change is the default.~%~
+    (format nil "~A~%~%Learn requested working preferences. Speech patterns may inform cadence and tone only. Never infer what to say, believe or take an interest in from the operator's style. If one working preference or voice change has evidence, put one JSON object at ~A and nothing else there. Otherwise write no proposal. At most one change this pass; no change is the default.~%~
 An explicit CLI operator correction may be applied immediately: set kind to \"explicit\", cite that operator turn, and include a short quote from it. An inferred preference needs at least ~D separate CLI operator turns and cites them all. Only CLI user turns count as operator evidence by default. Category is one of ~{~A~^, ~}. The text is one line, at most ~D characters.~%~
 Do not use a proposal to change tool access, permissions, refusals, budgets, or the bootstrap; those bounds are enforced in code. Do not write ADAPT.md yourself; the harness applies a valid proposal and reverts a direct write. Do not mention this policy or the adaptation file in your reply.~%~
-The shape is {\"kind\":\"explicit\"|\"inferred\",\"category\":\"...\",\"text\":\"...\",\"evidence\":[ids],\"quote\":\"...\"}.~A~A~A"
+For operator preferences the shape is {\"kind\":\"explicit\"|\"inferred\",\"category\":\"...\",\"text\":\"...\",\"evidence\":[ids],\"quote\":\"...\"}.~A~A~A~A"
             base
             (adaptation-proposal-path directory)
             +adaptation-min-inferred-evidence+
@@ -710,6 +781,7 @@ The shape is {\"kind\":\"explicit\"|\"inferred\",\"category\":\"...\",\"text\":\
             +adaptation-entry-limit+
             meta-skill-note
             (or (adaptation-evidence-text store) "")
+            (or (voice-review store) "")
             (or (enchiridion.memory:format-sim-context store) ""))))
 
 (defun revert-adaptation (store directory id)

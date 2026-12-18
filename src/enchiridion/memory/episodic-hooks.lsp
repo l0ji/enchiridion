@@ -534,14 +534,69 @@ GENERATION is :LIVE (default), a specific generation id, or NIL (episodes only).
                                                   :key #'pack-ref :test #'string=))
                                         selected)))))
 
+(defparameter +conversation-fillers+
+  '("you" "your" "we" "me" "my" "our" "they" "their" "he" "she" "what" "when"
+    "how" "why" "who" "where" "which" "do" "did" "does" "can" "could" "would"
+    "should" "will" "have" "had" "has" "so" "just" "about" "there" "then"
+    "now" "again" "more" "tell" "please" "yeah" "yes" "no" "ok" "okay" "thanks"
+    "remember" "recall")
+  "Conversational terms that do not anchor automatic recall.")
+
+(defun conversation-topics (terms)
+  (let ((topics (make-hash-table :test #'equal)))
+    (dolist (term terms topics)
+      (unless (or (< (length term) 2)
+                  (member term +conversation-fillers+ :test #'string=))
+        (setf (gethash term topics) t)))))
+
+(defun topic-overlap (topics body)
+  (count-if (lambda (term) (gethash term topics)) (cue-terms body)))
+
+(defun conversation-pack (rows history topics minimum)
+  "Keep at most two relevant records outside the visible conversation window."
+  (let ((visible (mapcar #'fourth history)))
+    (flet ((relevant-p (body) (>= (topic-overlap topics body) minimum)))
+      (loop for row in rows
+            for item = (getf row :item)
+            for id = (if (equal (getf item :kind) "assertion")
+                         (getf item :episode-id) (getf item :id))
+            when (and (not (member id visible)) (some #'relevant-p (row-texts row)))
+              collect row into kept and count t into hits
+            until (= hits 2)
+            finally (return kept)))))
+
+(defun conversation-recall-p (topics history minimum)
+  "Skip vague cues and ordinary follow-ups already covered by a recent turn."
+  (let ((count (hash-table-count topics)))
+    (and (>= count minimum)
+         (or (= minimum 1)
+             (notany (lambda (entry) (= count (topic-overlap topics (second entry))))
+                     history)))))
+
+(defun person-context (store person text)
+  "Select recent exchanges and older private matches for the current message."
+  (when (and store person)
+    (let* ((terms (tokenise text))
+           (topics (conversation-topics terms))
+           (words (loop for word being the hash-keys of topics
+                        when (some #'alphanumericp word) collect word))
+           (match (when (and words (or (rest words) (member "remember" terms :test #'equal)
+                                       (member "recall" terms :test #'equal)))
+                    (enchiridion.memory.store:fts-query (format nil "~{~A~^ ~}" words)))))
+      (enchiridion.memory.store:person-memory store person match))))
+
 (defun retrieve-for-turn (store text &key (session "default") (channel :cli)
+                                          (history nil live-p)
                                           (now (get-universal-time)))
   "Return pack text, retrieval ID and optional ranking metadata, or NIL."
   (when (and store (retrieval-enabled-p))
     (with-memory-usage (store :session session :channel channel)
-     (let ((terms (tokenise text))
-           (started (get-internal-real-time)))
-      (when terms
+     (let* ((terms (tokenise text))
+            (topics (when live-p (conversation-topics terms)))
+            (minimum (if (or (member "remember" terms :test #'string=)
+                             (member "recall" terms :test #'string=)) 1 2))
+            (started (get-internal-real-time)))
+      (when (and terms (or (not live-p) (conversation-recall-p topics history minimum)))
         (handler-case
             (let* ((generation (live-generation-id store))
                    (rows (retrieve-rows-for-turn
@@ -558,6 +613,8 @@ GENERATION is :LIVE (default), a specific generation id, or NIL (episodes only).
               (when rows
                 (multiple-value-bind (selected reranked)
                     (select-pack-rows store text rows :channel channel)
+                  (when live-p
+                    (setf selected (conversation-pack selected history topics minimum)))
                   (multiple-value-bind (pack included) (render-pack selected :cue text)
                     ;; Skip logging if nothing fit past the header.
                     (when pack

@@ -545,7 +545,7 @@ before text reaches models, transcripts, or channels."))
    #:*turn-progress-function*
    ;; Agent accessors.
    #:agent-backend #:agent-blocks #:agent-budget #:agent-directory
-   #:compile-prompt #:prompt #:prompt-text #:prompt-tokens #:snapshot-p
+   #:conversation-guidance #:compile-prompt #:prompt #:prompt-text #:prompt-tokens #:snapshot-p
    #:record-spend #:spend #:spend-since #:spend-count #:spend-summary #:reset-spend
    #:budget-exhausted-p #:spend-row #:spend-row-lineage #:classify-usage-verdicts
    #:session #:make-session #:session-id #:session-turns #:end-session

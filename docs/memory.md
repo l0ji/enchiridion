@@ -7,8 +7,8 @@ Enchiridion splits memory into three layers so the system prompt stays frozen
    harness-managed `ADAPT.md`) — compiled once at startup into the system
    prompt.
 2. **Episodic log** (`memory.db`) — every turn, tool result, and saved memory
-   goes into one SQLite log. Before each turn, full-text search (BM25) packs
-   relevant excerpts into the user message—never into the system prompt.
+   goes into one SQLite log. When a turn calls for recall, relevant excerpts
+   precede the current message, outside the system prompt.
 3. **T2 derived claims** (optional/background) — a background pass can distill
    short claims from episodes and test them through automated gates before
    promoting them into retrieval.
@@ -76,10 +76,13 @@ enchiridion undo 1        # revert the latest commit
 - **Compaction:** The session summary block (not one of the Markdown files) is
   rewritten every few turns from the previous summary + last 4 turns, and
   rebuilt from the last 24 raw turns every 8 passes.
-- **Retrieval:** On each turn, SQLite FTS scores candidate episodes with BM25
-  and packs up to 12 excerpts (400-char windows, 4,450-char total budget via
-  `:pack-chars`) into the user message under a data-only header with `[ref
-  episode-ID]` tags. The agent can fetch full bodies with the `search` tool.
+- **Retrieval:** The agent sees recent turns first. If one already covers all
+  the topic words in a follow-up, automatic recall skips the search. Otherwise
+  up to two older records can appear before the current message. Each needs
+  two distinct matching topic words. Using `remember` or `recall` allows a
+  search even when the topic is visible and lowers the minimum to one word.
+  Records already in the recent window stay out of the pack. The `search`
+  tool can still look through the full history.
 - **Inspecting and searching:** `enchiridion memory "query"` searches saved
   memories and turns directly in SQLite (no LLM call). `enchiridion memory
   status` shows counts and switches. `enchiridion memory trace` lists recent

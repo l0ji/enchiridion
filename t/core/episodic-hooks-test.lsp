@@ -95,7 +95,7 @@
       (enchiridion.kernel:run-turn agent "the index is on port 8080"
                                    :session session :store store)
       (enchiridion.kernel:run-turn agent "what port is the index on"
-                                   :session session :store store)
+                                   :session (enchiridion.kernel:make-session :agent agent) :store store)
       (let ((transcript (recording-backend-transcript backend)))
         (testing "the system prompt is the frozen snapshot, not the pack"
           (ok (string= "system" (enchiridion.llm:message-role (first transcript))))

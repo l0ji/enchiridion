@@ -811,7 +811,7 @@
            (setf (capture-backend-calls backend) 0)
            (enchiridion.kernel:run-turn
             agent "where is the release checklist"
-            :session session :store store)
+            :session (enchiridion.kernel:make-session :agent agent) :store store)
            (ok (enchiridion.memory:flush-retrieval-captures))
            (let* ((messages (capture-backend-transcript backend))
                   (current

@@ -1227,11 +1227,11 @@ and return the count updated."
           (list (string-downcase channel) target (scrubbed body) message-id ts))
     (last-row-id store)))
 
-(declaim (ftype (function (store &key (:channel (or null string))) boolean)
-                proactive-unanswered-p))
+(declaim (ftype (function (store &key (:channel (or null string))) integer)
+                proactive-unanswered-count))
 
-(defun proactive-unanswered-p (store &key channel)
-  "Return T when STORE holds an unanswered proactive message (optionally for CHANNEL)."
+(defun proactive-unanswered-count (store &key channel)
+  "Return how many proactive messages in STORE are unanswered (optionally for CHANNEL)."
   (let ((row (if channel
                  (first (query-rows
                          store
@@ -1242,7 +1242,14 @@ and return the count updated."
                          store
                          "SELECT COUNT(*) AS n FROM proactive_sends
                             WHERE answered_p = 0")))))
-    (plusp (or (field row "n") 0))))
+    (or (field row "n") 0)))
+
+(declaim (ftype (function (store &key (:channel (or null string))) boolean)
+                proactive-unanswered-p))
+
+(defun proactive-unanswered-p (store &key channel)
+  "Return T when STORE holds an unanswered proactive message (optionally for CHANNEL)."
+  (plusp (proactive-unanswered-count store :channel channel)))
 
 (declaim (ftype (function (store &key (:channel (or null string))) integer)
                 mark-proactive-answered))

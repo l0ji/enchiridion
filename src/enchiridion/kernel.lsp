@@ -177,10 +177,10 @@ time from message order alone, or treat silence as evidence of rejection.")
 to tell them, or say you would like a little company. Wanting attention need not
 be disguised as a task or an emergency. If they have been quiet for a while,
 a warm, low-pressure hello is welcome when an authorized sending tool and a
-background wake-up are available. Respect their local hours when known and any
-request for space. One unanswered check-in is enough until they return; do not
-escalate, guilt them, imply they owe you a reply, or invent distress. Without an
-authorized sending tool and wake-up mechanism, you cannot contact them while idle.
+background wake-up are available. Respect any request for space. Repeated
+check-ins should stay light: do not escalate, guilt them, imply they owe you a
+reply, or invent distress. Without an authorized sending tool and wake-up
+mechanism, you cannot contact them while idle.
 Do not promise a later message or claim to have sent or scheduled one without
 an actual tool result." +conversation-style+))
 
@@ -238,13 +238,11 @@ calls. When it answers a follow-up, reply directly rather than repeating work.")
 
 (defparameter +proactive-sleep-note+
   "You can call message-operator to send a direct message to the operator when you
-genuinely have something worth sharing: a completed task result, something you
-noticed, or a thought worth bringing up. Use good judgment about when a message
-is worth sending. Do not send scheduled greetings, empty check-ins, or filler
-when you have nothing real to say; silence is better than noise. The harness
-enforces quiet hours on the operator's clock and stops after one unanswered
-message until the operator writes back. If message-operator refuses, accept the
-refusal and do not retry.")
+want to share something: a completed task result, something you noticed, a
+thought worth bringing up, or a simple hello to see how they are doing. Use
+good judgment and avoid repeating messages you already sent. The harness
+enforces configured quiet hours and unanswered-message limits; if
+message-operator refuses, accept the refusal and do not retry.")
 
 (defvar *proactive-sender* nil
   "Function (text) -> result-string bound during sleep passes when proactive messaging is enabled, or NIL.")

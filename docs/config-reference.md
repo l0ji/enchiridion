@@ -102,10 +102,11 @@ field by field.
 | `:sleep` | `:proactive` | `nil` | Allow the sleep agent to send DMs with `message-operator` |
 | `:sleep` | `:proactive-channel` | `"fluxer"` | Outbound channel name for proactive DMs |
 | `:sleep` | `:proactive-target` | `nil` | Optional pin for the verified operator DM channel ID |
-| `:sleep` | `:proactive-interval-seconds` | `nil` | Idle seconds before waking for a proactive check-in; `nil` disables |
-| `:sleep` | `:quiet-hours` | `(23 8)` | `(start-hour end-hour)` on the operator's clock; `nil` disables |
+| `:sleep` | `:proactive-interval-seconds` | `0` | Idle seconds before waking for a proactive check-in; `0` wakes on every idle tick, `nil` disables |
+| `:sleep` | `:quiet-hours` | `nil` | `(start-hour end-hour)` on the operator's clock; `nil` disables |
 | `:sleep` | `:utc-offset` | `nil` | Hours east of UTC (for example `-5` for EST); `nil` uses the local clock |
 | `:sleep` | `:max-proactive-per-day` | `nil` | Optional 24-hour cap on proactive DMs; `nil` disables |
+| `:sleep` | `:max-proactive-unanswered` | `nil` | Optional cap on unanswered proactive DMs before the operator replies; `nil` disables |
 | `:budget` | `:max-tool-rounds` | `64` | Max tool rounds per interactive or sleep turn |
 | `:budget` | `:max-tokens-per-tick` | `400000` | Background token cap per tick (`nil` disables) |
 | `:budget` | `:max-tokens-per-day` | `40000000` | Rolling 24h token cap checked by background work (`nil` disables) |

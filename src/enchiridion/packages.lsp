@@ -410,7 +410,7 @@ before text reaches models, transcripts, or channels."))
    ;; Proactive DM targets and send log.
    #:person-memory #:remember-person #:forget-person
    #:record-proactive-target #:proactive-target
-   #:record-proactive-send #:proactive-unanswered-p
+   #:record-proactive-send #:proactive-unanswered-p #:proactive-unanswered-count
    #:mark-proactive-answered #:proactive-send-count-since
    ;; SQLite primitives for derived memory modules.
    #:exec #:query-rows #:field #:last-row-id #:scrubbed #:fts-query

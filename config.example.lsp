@@ -43,9 +43,11 @@
     (:proactive nil)
     (:proactive-channel "fluxer")
     (:proactive-target nil)          ; optional DM channel ID; NIL uses last inbound DM
-    (:quiet-hours (23 8))            ; (start end) on your clock; NIL disables
+    (:proactive-interval-seconds 0)  ; idle seconds before a check-in; 0 every idle tick, NIL disables
+    (:quiet-hours nil)               ; (start end) on your clock; NIL disables
     (:utc-offset nil)                ; e.g. -5 for EST, -4 for EDT; NIL uses local clock
     (:max-proactive-per-day nil)     ; optional 24h cap; NIL leaves frequency to the agent
+    (:max-proactive-unanswered nil)  ; unanswered proactive DMs before a reply; NIL disables
 
     :budget
     (:max-tool-rounds 64)          ; per interactive or sleep turn

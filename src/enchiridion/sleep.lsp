@@ -32,7 +32,7 @@ did, or with nothing to change."
   "Standing prompt for maintenance passes (instructs no-op when nothing changed).")
 
 (defparameter +sleep-proactive-prompt+
-  "No new conversation has happened since the last pass. Review your memory and current context. If you genuinely have something worth sharing with the operator — a follow-up, an observation, or something you thought of — use message-operator once. Do not send filler, status checks, or forced greetings. Answer in one line with what you did, or with nothing to send."
+  "No new conversation has happened since the last pass. Review your memory and current context. If you want to share something with the operator — a follow-up, an observation, a thought, or a casual hello to see how things are going — use message-operator. Keep it natural and avoid repeating anything you already sent. Answer in one line with what you did, or with nothing to send."
   "Standing prompt for idle proactive check-in passes.")
 
 (defparameter +compaction-brief+
@@ -815,7 +815,8 @@ UTC-OFFSET is hours east of UTC (e.g. -5 for EST, -4 for EDT); NIL uses the loca
          (enabled (enchiridion:config-setting config :sleep :proactive))
          (quiet (enchiridion:config-setting config :sleep :quiet-hours))
          (offset (enchiridion:config-setting config :sleep :utc-offset))
-         (cap (enchiridion:config-setting config :sleep :max-proactive-per-day)))
+         (cap (enchiridion:config-setting config :sleep :max-proactive-per-day))
+         (unanswered-limit (enchiridion:config-setting config :sleep :max-proactive-unanswered)))
     (cond
       ((not enabled)
        "Proactive messaging is disabled in config.")
@@ -823,7 +824,10 @@ UTC-OFFSET is hours east of UTC (e.g. -5 for EST, -4 for EDT); NIL uses the loca
        "The outbound channel is not live.")
       ((or (not (stringp target)) (blank-text-p target))
        "No operator DM channel is known yet. Wait for the operator to message first and check the configured target.")
-      ((and store (enchiridion.memory.store:proactive-unanswered-p store))
+      ((and store (integerp unanswered-limit)
+            (not (minusp unanswered-limit))
+            (>= (enchiridion.memory.store:proactive-unanswered-count store)
+                unanswered-limit))
        "Your previous proactive message has not been answered yet. Wait until the operator writes back.")
       ((quiet-hours-p quiet :now now :utc-offset offset)
        (format nil "It is currently quiet hours (~2,'0D:00-~2,'0D:00 local time). Wait until quiet hours end."
@@ -959,14 +963,15 @@ unanswered messages, daily caps, or missing targets never spend tokens."
                      (enchiridion.supervisor:supervisor-config supervisor)
                      (enchiridion:config)))
          (interval (enchiridion:config-setting config :sleep :proactive-interval-seconds)))
-    (when (and (integerp interval) (plusp interval))
+    (when (and (integerp interval) (not (minusp interval)))
       (let* ((live-channel (resolve-proactive-channel supervisor config))
              (target (resolve-proactive-target live-channel store config)))
         (when (null (proactive-refusal store live-channel target
                                        :config config :now now))
           (let ((last-ts (max (last-proactive-check-ts store)
                               (newest-non-sleep-turn-ts store))))
-            (>= (- now last-ts) interval)))))))
+            (or (zerop interval)
+                (>= (- now last-ts) interval))))))))
 
 (declaim (ftype (function (enchiridion.supervisor:supervisor t agent t
                                            &key (:start-row t) (:now integer))

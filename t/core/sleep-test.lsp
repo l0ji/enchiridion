@@ -1483,7 +1483,8 @@ for them, so a pass reaches its build."
            ;; 05:00 UTC = 00:00 at UTC-5 (inside 23:00-08:00 quiet hours).
            (midnight (encode-universal-time 0 0 5 15 1 2026 0))
            (enabled-config '(:sleep (:proactive t) (:quiet-hours (23 8))
-                             (:utc-offset -5) (:max-proactive-per-day nil))))
+                             (:utc-offset -5) (:max-proactive-per-day nil)
+                             (:max-proactive-unanswered 1))))
       (testing "disabled by default"
         (ok (search "disabled"
                     (enchiridion.kernel:proactive-refusal
@@ -1512,6 +1513,13 @@ for them, so a pass reaches its build."
         (ok (search "not been answered"
                     (enchiridion.kernel:proactive-refusal
                      store channel "dm-1" :config enabled-config :now daytime)))
+        (testing "the unanswered limit can be disabled"
+          (ng (enchiridion.kernel:proactive-refusal
+               store channel "dm-1"
+               :config '(:sleep (:proactive t) (:quiet-hours (23 8))
+                         (:utc-offset -5) (:max-proactive-per-day nil)
+                         (:max-proactive-unanswered nil))
+               :now daytime)))
         (enchiridion.memory.store:mark-proactive-answered store)
         (ng (enchiridion.kernel:proactive-refusal
              store channel "dm-1" :config enabled-config :now daytime)))
@@ -1558,7 +1566,8 @@ for them, so a pass reaches its build."
                 (channel (make-instance 'mock-outbound-channel
                                         :name "fluxer" :live-p t :state :live))
                 (config '(:sleep (:proactive t) (:proactive-channel "fluxer")
-                          (:quiet-hours nil) (:max-proactive-per-day nil)))
+                          (:quiet-hours nil) (:max-proactive-per-day nil)
+                          (:max-proactive-unanswered 1)))
                 (supervisor (enchiridion.supervisor:make-supervisor
                              :directory (namestring directory)
                              :run-directory (namestring (merge-pathnames "run/" directory))
@@ -1641,7 +1650,8 @@ for them, so a pass reaches its build."
                 (config '(:sleep (:proactive t) (:proactive-channel "fluxer")
                           (:proactive-interval-seconds 3600)
                           (:quiet-hours (23 8)) (:utc-offset -5)
-                          (:max-proactive-per-day nil)))
+                          (:max-proactive-per-day nil)
+                          (:max-proactive-unanswered 1)))
                 (supervisor (enchiridion.supervisor:make-supervisor
                              :directory (namestring directory)
                              :run-directory (namestring (merge-pathnames "run/" directory))
@@ -1693,7 +1703,23 @@ for them, so a pass reaches its build."
                                        (enchiridion.kernel::run-sleep-phase
                                         supervisor store agent (namestring directory)
                                         :now (+ later 7200))))
-                          (ok (= calls-before (proactive-test-backend-calls backend))))))))
+                          (ok (= calls-before (proactive-test-backend-calls backend)))))))
+                  (testing "zero interval and no unanswered cap make a check-in due immediately"
+                    (let* ((open-config '(:sleep (:proactive t)
+                                          (:proactive-channel "fluxer")
+                                          (:proactive-interval-seconds 0)
+                                          (:quiet-hours nil) (:utc-offset -5)
+                                          (:max-proactive-per-day nil)
+                                          (:max-proactive-unanswered nil)))
+                           (open-supervisor
+                             (enchiridion.supervisor:make-supervisor
+                              :directory (namestring directory)
+                              :run-directory (namestring (merge-pathnames "run/" directory))
+                              :store store :agent agent :session session
+                              :config open-config :channels (list channel))))
+                      (ok (enchiridion.memory.store:proactive-unanswered-p store))
+                      (ok (enchiridion.kernel:proactive-checkin-due-p
+                           open-supervisor store :now midnight)))))
              (ignore-errors (enchiridion.memory.store:close-store store))
              (uiop:delete-directory-tree directory
                                          :validate t

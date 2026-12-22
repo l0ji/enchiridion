@@ -256,10 +256,11 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:proactive nil)
     (:proactive-channel "fluxer")
     (:proactive-target nil)
-    (:proactive-interval-seconds nil)
-    (:quiet-hours (23 8))
+    (:proactive-interval-seconds 0)
+    (:quiet-hours nil)
     (:utc-offset nil)
     (:max-proactive-per-day nil)
+    (:max-proactive-unanswered nil)
 
     :logging
     (:level nil)))

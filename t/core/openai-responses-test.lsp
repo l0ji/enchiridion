@@ -75,4 +75,23 @@ event: response.completed~%data: {\"type\":\"response.completed\",\"response\":{
       (ok caught)
       (ok (enchiridion.errors:rate-limit-quota-exhausted-p caught))
       (ok (string= "subscription_sharing_usage_limit_exceeded"
-                   (enchiridion.errors:rate-limit-provider-code caught))))))
+                   (enchiridion.errors:rate-limit-provider-code caught))))
+    ;; Truncated SSE stream without response.completed/incomplete signals transport-error.
+    (let* ((trunc-sse (format nil "event: response.output_text.delta~%data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}~%~%"))
+           (enchiridion.llm:*http-post-sse-function*
+             (lambda (req on-event)
+               (declare (ignore req))
+               (enchiridion.llm:parse-sse-text trunc-sse on-event)))
+           (backend (enchiridion.llm:openai-responses-backend :api-key "sk-test" :model "gpt-6.2-sol")))
+      (ok (handler-case
+              (progn (enchiridion.llm:complete backend (list (enchiridion.llm:user-message "hi"))) nil)
+            (enchiridion.errors:transport-error () t))))
+    ;; response.incomplete with max_output_tokens maps stop-reason to "length" for T2 deriver.
+    (let* ((inc-sse (format nil "event: response.incomplete~%data: {\"type\":\"response.incomplete\",\"response\":{\"model\":\"gpt-6.2-sol\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}~%~%"))
+           (enchiridion.llm:*http-post-sse-function*
+             (lambda (req on-event)
+               (declare (ignore req))
+               (enchiridion.llm:parse-sse-text inc-sse on-event)))
+           (backend (enchiridion.llm:openai-responses-backend :api-key "sk-test" :model "gpt-6.2-sol"))
+           (res (enchiridion.llm:complete backend (list (enchiridion.llm:user-message "hi")))))
+      (ok (string= "length" (enchiridion.llm:completion-stop-reason res))))))

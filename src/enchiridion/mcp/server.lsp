@@ -50,8 +50,10 @@
       (usocket:socket-close sock))))
 
 (defun random-bearer-token ()
-  "Generate a 32-byte hex bearer token for loopback MCP authentication."
-  (format nil "~64,'0X" (random (expt 2 256))))
+  "Generate a 32-byte CSPRNG hex bearer token for loopback MCP authentication."
+  (let ((octets (ironclad:random-data 32)))
+    (with-output-to-string (out)
+      (loop for b across octets do (format out "~2,'0x" b)))))
 
 (defun mcp-server-url (server)
   "Return the Streamable HTTP endpoint URL for SERVER."
@@ -78,20 +80,39 @@
     ((listp value) (coerce (mapcar #'mcp-json-object value) 'vector))
     (t value)))
 
+(defun extract-tool-def-fields (tool)
+  "Return (VALUES NAME DESCRIPTION PARAMETERS) from a registry hash-table or plist TOOL."
+  (cond
+    ((hash-table-p tool)
+     (let ((fn (gethash "function" tool)))
+       (if (hash-table-p fn)
+           (values (or (gethash "name" fn) "")
+                   (or (gethash "description" fn) "")
+                   (or (gethash "parameters" fn) (gethash "inputSchema" fn)))
+           (values (or (gethash "name" tool) "")
+                   (or (gethash "description" tool) "")
+                   (or (gethash "parameters" tool) (gethash "inputSchema" tool))))))
+    ((listp tool)
+     (let ((fn (or (getf tool :function) tool)))
+       (values (or (getf fn :name) "")
+               (or (getf fn :description) "")
+               (or (getf fn :parameters) (getf fn :input-schema)))))
+    (t (values "" "" nil))))
+
 (defun mcp-tools-list-payload (server)
   "Build the MCP tools/list result hash-table for SERVER."
   (let ((prefix (mcp-server-tool-prefix server))
         (items '()))
     (dolist (tool (mcp-server-tools server))
-      (let* ((fn (or (getf tool :function) tool))
-             (raw-name (or (getf fn :name) ""))
-             (desc (or (getf fn :description) ""))
-             (params (or (getf fn :parameters) '(:type "object")))
-             (entry (make-hash-table :test #'equal)))
-        (setf (gethash "name" entry) (concatenate 'string prefix raw-name)
-              (gethash "description" entry) desc
-              (gethash "inputSchema" entry) (mcp-json-object params))
-        (push entry items)))
+      (multiple-value-bind (raw-name desc params) (extract-tool-def-fields tool)
+        (let ((entry (make-hash-table :test #'equal))
+              (schema (if params
+                          (mcp-json-object params)
+                          (mcp-json-object '(:type "object")))))
+          (setf (gethash "name" entry) (concatenate 'string prefix raw-name)
+                (gethash "description" entry) desc
+                (gethash "inputSchema" entry) schema)
+          (push entry items))))
     (let ((res (make-hash-table :test #'equal)))
       (setf (gethash "tools" res) (coerce (nreverse items) 'vector))
       res)))
@@ -169,6 +190,8 @@
           (method (gethash "method" msg))
           (params (gethash "params" msg)))
       (when (eq (jsonrpc-message-kind msg) :notification)
+        (when (string= (or method "") "notifications/cancelled")
+          (abort-all-parked-calls server))
         (return-from handle-mcp-jsonrpc-body nil))
       (cond
         ((string= method "initialize")

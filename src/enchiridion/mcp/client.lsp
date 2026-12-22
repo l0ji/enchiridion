@@ -11,6 +11,7 @@
   (args '() :type list)
   (env '() :type list)
   (process nil :type t)
+  (session-id nil :type (or null string))
   (next-id 0 :type (integer 0 *))
   (lock (bordeaux-threads:make-lock "enchiridion-mcp-client")))
 
@@ -32,13 +33,24 @@
   (let* ((id (next-mcp-rpc-id client))
          (body (make-jsonrpc-request id method params))
          (headers (append (list (cons :content-type "application/json")
-                                (cons :accept "application/json, text/event-stream"))
+                                (cons :accept "application/json, text/event-stream")
+                                (cons "MCP-Protocol-Version" +mcp-protocol-version+))
+                          (when (mcp-client-session-id client)
+                            (list (cons "Mcp-Session-Id" (mcp-client-session-id client))))
                           (mcp-client-headers client)))
-         (reply (dexador:post (mcp-client-url client)
-                              :headers headers
-                              :content body
-                              :read-timeout 60
-                              :connect-timeout 15))
+         (reply (multiple-value-bind (rbody status rheaders)
+                    (dexador:post (mcp-client-url client)
+                                  :headers headers
+                                  :content body
+                                  :read-timeout 180
+                                  :connect-timeout 15)
+                  (declare (ignore status))
+                  (when (hash-table-p rheaders)
+                    (let ((sid (or (gethash "mcp-session-id" rheaders)
+                                   (gethash "Mcp-Session-Id" rheaders))))
+                      (when (and (stringp sid) (plusp (length sid)))
+                        (setf (mcp-client-session-id client) sid))))
+                  rbody))
          (msg (parse-jsonrpc-message reply)))
     (unless msg
       (error 'enchiridion.errors:backend-error
@@ -60,7 +72,7 @@
           (uiop:launch-program (cons (mcp-client-command client) (mcp-client-args client))
                                :input :stream
                                :output :stream
-                               :error-output :stream)))
+                               :error-output nil)))
   (mcp-client-process client))
 
 (defun mcp-client-rpc-stdio (client method &optional params)
@@ -103,7 +115,23 @@
           (gethash "protocolVersion" params) +mcp-protocol-version+
           (gethash "capabilities" params) caps
           (gethash "clientInfo" params) info)
-    (mcp-client-rpc client "initialize" params)))
+    (prog1 (mcp-client-rpc client "initialize" params)
+      (ignore-errors
+        (bordeaux-threads:with-lock-held ((mcp-client-lock client))
+          (ecase (mcp-client-transport client)
+            (:http
+             (dexador:post (mcp-client-url client)
+                           :headers (append (list (cons :content-type "application/json")
+                                                  (cons "MCP-Protocol-Version" +mcp-protocol-version+))
+                                            (when (mcp-client-session-id client)
+                                              (list (cons "Mcp-Session-Id" (mcp-client-session-id client))))
+                                            (mcp-client-headers client))
+                           :content (make-jsonrpc-notification "notifications/initialized")
+                           :read-timeout 15 :connect-timeout 10))
+            (:stdio
+             (let ((in (uiop:process-info-input (mcp-client-ensure-stdio client))))
+               (write-line (make-jsonrpc-notification "notifications/initialized") in)
+               (finish-output in)))))))))
 
 (defun mcp-client-list-tools (client)
   "Return a list of tool hash-tables from CLIENT via tools/list."
@@ -132,10 +160,13 @@
       (values (format nil "~{~A~^~%~}" parts) (not (null err-p))))))
 
 (defun mcp-client-close (client)
-  "Terminate CLIENT's stdio subprocess if running."
+  "Terminate and reap CLIENT's stdio subprocess if running."
   (when (and client (mcp-client-process client))
-    (ignore-errors (uiop:terminate-process (mcp-client-process client)))
-    (setf (mcp-client-process client) nil))
+    (let ((proc (mcp-client-process client)))
+      (setf (mcp-client-process client) nil)
+      (ignore-errors (uiop:close-streams proc))
+      (ignore-errors (uiop:terminate-process proc))
+      (ignore-errors (uiop:wait-process proc))))
   t)
 
 ;;;; Formatting MCP server specs for ACP session/new.params.mcpServers.
@@ -161,9 +192,11 @@
            (url
             (setf (gethash "type" entry) "http"
                   (gethash "url" entry) url)
-            (let ((hdrs (loop for (k . v) in (getf spec :headers)
+            (let ((hdrs (loop for pair in (getf spec :headers)
+                              for k = (car pair)
+                              for v = (if (consp (cdr pair)) (cadr pair) (cdr pair))
                               collect (let ((h (make-hash-table :test #'equal)))
-                                        (setf (gethash "name" h) (princ-to-string k)
+                                        (setf (gethash "name" h) (if (stringp k) k (string-downcase (string k)))
                                               (gethash "value" h) (princ-to-string v))
                                         h))))
               (setf (gethash "headers" entry) (coerce hdrs 'vector))))
@@ -171,7 +204,9 @@
             (setf (gethash "command" entry) command
                   (gethash "args" entry) (coerce (or (getf spec :args) '()) 'vector)
                   (gethash "env" entry)
-                  (coerce (loop for (k . v) in (getf spec :env)
+                  (coerce (loop for pair in (getf spec :env)
+                                for k = (car pair)
+                                for v = (if (consp (cdr pair)) (cadr pair) (cdr pair))
                                 collect (let ((e (make-hash-table :test #'equal)))
                                           (setf (gethash "name" e) (princ-to-string k)
                                                 (gethash "value" e) (princ-to-string v))

@@ -69,12 +69,13 @@
 (declaim (ftype (function () pathname) oauth-store-path))
 
 (defun oauth-store-path ()
-  "Return the pathname of the OAuth token store JSON file."
+  "Return the pathname of the OAuth token store JSON file (in root/operator-only auth/ dir)."
   (cond
     (*oauth-store-path* (pathname *oauth-store-path*))
     ((let ((env (enchiridion.compat:environment-value "ENCHIRIDION_OAUTH_STORE")))
        (and (stringp env) (plusp (length env)) (pathname env))))
-    (t (merge-pathnames "oauth-tokens.json" (enchiridion:run-directory)))))
+    (t (merge-pathnames "auth/oauth-tokens.json"
+                        (uiop:ensure-directory-pathname (enchiridion::home-root))))))
 
 ;;;; PKCE S256 & URL helpers.
 
@@ -88,11 +89,8 @@
 (declaim (ftype (function (&optional (integer 16 128)) string) oauth-random-token))
 
 (defun oauth-random-token (&optional (byte-count 32))
-  "Return a URL-safe random token of BYTE-COUNT random bytes."
-  (let ((octets (make-array byte-count :element-type '(unsigned-byte 8))))
-    (dotimes (i byte-count)
-      (setf (aref octets i) (random 256)))
-    (base64url-encode octets)))
+  "Return a URL-safe CSPRNG token of BYTE-COUNT random bytes."
+  (base64url-encode (ironclad:random-data byte-count)))
 
 (declaim (ftype (function (string) string) pkce-s256-challenge))
 
@@ -118,9 +116,8 @@
                                (quri:url-encode (princ-to-string v))))))
 
 (defun generate-uuid-v4-urn ()
-  "Return a random RFC 4122 UUID v4 URN (urn:uuid:xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx)."
-  (let ((b (make-array 16 :element-type '(unsigned-byte 8))))
-    (dotimes (i 16) (setf (aref b i) (random 256)))
+  "Return a CSPRNG RFC 4122 UUID v4 URN (urn:uuid:xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx)."
+  (let ((b (ironclad:random-data 16)))
     (setf (aref b 6) (logior #x40 (logand #x0f (aref b 6)))
           (aref b 8) (logior #x80 (logand #x3f (aref b 8))))
     (format nil "urn:uuid:~(~2,'0x~2,'0x~2,'0x~2,'0x-~2,'0x~2,'0x-~2,'0x~2,'0x-~2,'0x~2,'0x-~2,'0x~2,'0x~2,'0x~2,'0x~2,'0x~2,'0x~)"
@@ -137,13 +134,17 @@
           (let ((s (string-trim '(#\Space #\Tab #\Newline #\Return)
                                 (uiop:read-file-string host-file :external-format :utf-8))))
             (when (uiop:string-prefix-p "urn:" s) s)))
-        (let ((id (generate-uuid-v4-urn)))
-          (ignore-errors
-            (ensure-directories-exist (uiop:pathname-directory-pathname host-file))
-            (with-open-file (out host-file :direction :output :if-exists :supersede
-                                           :external-format :utf-8)
-              (write-line id out))
-            (enchiridion.compat:set-file-mode host-file #o600))
+        (let* ((id (generate-uuid-v4-urn))
+               (dir (uiop:pathname-directory-pathname host-file))
+               (tmp (make-pathname :name (format nil "oauth-host-id.tmp-~A" (oauth-random-token 16))
+                                   :type "txt" :defaults host-file)))
+          (ensure-directories-exist dir)
+          (ignore-errors (enchiridion.compat:set-file-mode dir #o700))
+          (with-open-file (out tmp :direction :output :if-exists :error
+                                   :external-format :utf-8)
+            (write-line id out))
+          (enchiridion.compat:set-file-mode tmp #o600)
+          (rename-file tmp host-file)
           id))))
 
 (defun oauth-authorize-url (spec &key state nonce code-challenge redirect-uri
@@ -218,13 +219,14 @@
   "Atomically write TABLE (keyword -> token plist) to OAUTH-STORE-PATH with mode 0600."
   (let* ((path (oauth-store-path))
          (dir (uiop:pathname-directory-pathname path))
-         (tmp (make-pathname :name (format nil "~A.tmp-~D"
+         (tmp (make-pathname :name (format nil "~A.tmp-~A"
                                            (or (pathname-name path) "oauth-tokens")
-                                           (random 1000000))
+                                           (oauth-random-token 16))
                              :type "json"
                              :defaults path))
          (root (make-hash-table :test #'equal)))
     (ensure-directories-exist dir)
+    (ignore-errors (enchiridion.compat:set-file-mode dir #o700))
     (maphash
      (lambda (pid entry)
        (when (and pid entry)
@@ -243,13 +245,13 @@
              (setf (gethash "account_id" obj) (getf entry :account-id)))
            (setf (gethash (string-downcase (symbol-name pid)) root) obj))))
      table)
-    (with-open-file (out tmp :direction :output :if-exists :supersede
+    (with-open-file (out tmp :direction :output :if-exists :error
                              :external-format :utf-8)
       (write-string (com.inuoe.jzon:stringify root :pretty t) out)
       (terpri out))
-    (ignore-errors (enchiridion.compat:set-file-mode tmp #o600))
+    (enchiridion.compat:set-file-mode tmp #o600)
     (rename-file tmp path)
-    (ignore-errors (enchiridion.compat:set-file-mode path #o600))
+    (enchiridion.compat:set-file-mode path #o600)
     path))
 
 (defun oauth-save-token (provider-id entry)
@@ -328,7 +330,7 @@
                    :headers (list (cons :content-type "application/x-www-form-urlencoded")
                                   (cons :accept "application/json"))
                    :timeout 30))
-         (reply (post-with-retries *http-post-function* request 1)))
+         (reply (post-with-retries *http-post-function* request 0)))
     (parse-oauth-token-response reply now :fallback-client-id cid)))
 
 (defun oauth-refresh-token (spec refresh-token &key client-id)
@@ -348,43 +350,68 @@
                    :headers (list (cons :content-type "application/x-www-form-urlencoded")
                                   (cons :accept "application/json"))
                    :timeout 30))
-         (reply (post-with-retries *http-post-function* request 1)))
+         (reply (post-with-retries *http-post-function* request 0)))
     (parse-oauth-token-response reply now
                                 :fallback-refresh-token refresh-token
                                 :fallback-client-id cid)))
 
 (defun oauth-access-token (provider-id &key (force-refresh nil))
-  "Return a valid Bearer access token for OAuth PROVIDER-ID, refreshing if expired."
+  "Return a valid Bearer access token for OAuth PROVIDER-ID, refreshing single-flight under lock."
   (let* ((spec (find-oauth-provider provider-id))
          (pid (if spec (oauth-provider-id spec) provider-id)))
     (unless spec
       (error 'enchiridion.errors:configuration-error
              :key :oauth-provider
              :detail (format nil "Unknown OAuth provider ~S." provider-id)))
-    (let* ((now (funcall *oauth-clock*))
-           (entry (oauth-load-token pid)))
-      (unless entry
-        (error 'enchiridion.errors:configuration-error
-               :key :oauth
-               :detail (format nil "Not signed in to ~A (~(~A~)). Run `enchiridion auth login ~(~A~)`."
-                               (oauth-provider-name spec) pid pid)))
-      (let ((expires-at (getf entry :expires-at))
-            (access (getf entry :access-token))
-            (refresh (getf entry :refresh-token)))
-        (if (and (not force-refresh)
-                 (stringp access) (plusp (length access))
-                 (or (null expires-at)
-                     (< (+ now *oauth-safety-margin*) expires-at)))
-            access
-            (if (and (stringp refresh) (plusp (length refresh)))
-                (let ((updated (oauth-refresh-token
-                                spec refresh :client-id (getf entry :client-id))))
-                  (oauth-save-token pid updated)
-                  (getf updated :access-token))
-                (error 'enchiridion.errors:configuration-error
-                       :key :oauth
-                       :detail (format nil "OAuth token for ~A expired and has no refresh token. Run `enchiridion auth login ~(~A~)`."
-                                       (oauth-provider-name spec) pid))))))))
+    (bordeaux-threads:with-lock-held (*oauth-lock*)
+      (let* ((now (funcall *oauth-clock*))
+             (entry (or (gethash pid *oauth-token-cache*)
+                        (let* ((table (read-oauth-store-file))
+                               (loaded (gethash pid table)))
+                          (when loaded
+                            (setf (gethash pid *oauth-token-cache*) loaded))
+                          loaded))))
+        (unless entry
+          (error 'enchiridion.errors:configuration-error
+                 :key :oauth
+                 :detail (format nil "Not signed in to ~A (~(~A~)). Run `enchiridion auth login ~(~A~)`."
+                                 (oauth-provider-name spec) pid pid)))
+        (let ((expires-at (getf entry :expires-at))
+              (access (getf entry :access-token))
+              (refresh (getf entry :refresh-token)))
+          (if (and (not force-refresh)
+                   (stringp access) (plusp (length access))
+                   (or (null expires-at)
+                       (< (+ now *oauth-safety-margin*) expires-at)))
+              access
+              (if (and (stringp refresh) (plusp (length refresh)))
+                  (handler-case
+                      (let* ((updated (oauth-refresh-token
+                                       spec refresh :client-id (getf entry :client-id)))
+                             (table (read-oauth-store-file)))
+                        (setf (gethash pid table) updated
+                              (gethash pid *oauth-token-cache*) updated)
+                        (scrub-register-token-entry pid updated)
+                        (write-oauth-store-file table)
+                        (getf updated :access-token))
+                    (enchiridion.errors:transport-error (err)
+                      ;; On invalid_grant, clear stale tokens while keeping issued client_id.
+                      (when (search "invalid_grant" (string-downcase (princ-to-string err)))
+                        (let* ((kept (list :client-id (getf entry :client-id)))
+                               (table (read-oauth-store-file)))
+                          (setf (gethash pid table) kept
+                                (gethash pid *oauth-token-cache*) kept)
+                          (ignore-errors (write-oauth-store-file table))))
+                      (error 'enchiridion.errors:configuration-error
+                             :key :oauth
+                             :detail (format nil "OAuth refresh for ~A failed (~A). Run `enchiridion auth login ~(~A~)`."
+                                             (oauth-provider-name spec)
+                                             (enchiridion.errors:condition-report-line err)
+                                             pid))))
+                  (error 'enchiridion.errors:configuration-error
+                         :key :oauth
+                         :detail (format nil "OAuth token for ~A expired and has no refresh token. Run `enchiridion auth login ~(~A~)`."
+                                         (oauth-provider-name spec) pid)))))))))
 
 (defun oauth-token-present-p (provider-id)
   "Return T when PROVIDER-ID has stored OAuth credentials (or external CLI readiness)."
@@ -497,14 +524,20 @@
                                     (cb-cid (hunchentoot:get-parameter "client_id"))
                                     (cb-err (or (hunchentoot:get-parameter "error_description")
                                                 (hunchentoot:get-parameter "error"))))
-                                (bordeaux-threads:with-lock-held (lock)
-                                  (setf result (list :code code :state cb-state
-                                                     :client-id cb-cid :error cb-err))
-                                  (bordeaux-threads:condition-notify cv))
                                 (setf (hunchentoot:content-type*) "text/plain; charset=utf-8")
-                                (if cb-err
-                                    (format nil "Sign-in failed: ~A~%You can close this tab." cb-err)
-                                    "Sign-in complete! You can close this tab and return to enchiridion."))
+                                (if (not (and (stringp cb-state) (string= state cb-state)))
+                                    (progn
+                                      (setf (hunchentoot:return-code*) 400)
+                                      "Invalid state parameter.")
+                                    (progn
+                                      (bordeaux-threads:with-lock-held (lock)
+                                        (unless result
+                                          (setf result (list :code code :state cb-state
+                                                             :client-id cb-cid :error cb-err))
+                                          (bordeaux-threads:condition-notify cv)))
+                                      (if cb-err
+                                          (format nil "Sign-in failed: ~A~%You can close this tab." cb-err)
+                                          "Sign-in complete! You can close this tab and return to enchiridion."))))
                               (progn
                                 (setf (hunchentoot:return-code*) 404)
                                 "Not found")))))
@@ -525,7 +558,8 @@
                                    (loop for line = (read-line stdin nil nil)
                                          while line
                                          for trimmed = (string-trim '(#\Space #\Tab #\Newline #\Return #\' #\") line)
-                                         when (search "code=" trimmed)
+                                         when (or (search "code=" trimmed)
+                                                  (search "error=" trimmed))
                                            do (multiple-value-bind (code cb-state cb-err cb-cid)
                                                   (extract-callback-code-and-state trimmed)
                                                 (bordeaux-threads:with-lock-held (lock)

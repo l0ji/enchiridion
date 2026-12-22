@@ -105,6 +105,8 @@ COPY --chmod=755 docker/entrypoint.sh docker/isolation-test.sh /usr/local/bin/
 COPY --chmod=755 docker/enchiridion.sh /usr/local/bin/enchiridion
 
 ENV ENCHIRIDION_HOME=/var/lib/enchiridion \
+    ENCHIRIDION_CONFIG=/etc/enchiridion/config.lsp \
+    ENCHIRIDION_OAUTH_STORE=/var/lib/enchiridion/auth/oauth-tokens.json \
     ENCHIRIDION_SOURCE=/opt/enchiridion \
     ENCHIRIDION_SBCL=/usr/local/bin/sbcl \
     ENCHIRIDION_GIT=/usr/bin/git \

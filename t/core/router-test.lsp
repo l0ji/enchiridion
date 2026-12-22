@@ -172,3 +172,24 @@
       (let ((acp (enchiridion.llm::router-resolve-provider-backend router :antigravity)))
         (ok acp)
         (ok (search "antigravity-acp" (enchiridion.llm:backend-name acp)))))))
+
+(deftest router-fails-over-on-auth-configuration-error
+  (testing "fails over to fallback target when primary raises configuration-error (e.g. not signed in)"
+    (let* ((b1 (make-stub-backend
+                :name "p1"
+                :fn (lambda (msgs model tools)
+                      (declare (ignore msgs model tools))
+                      (error 'enchiridion.errors:configuration-error
+                             :key :oauth :detail "Not signed in"))))
+           (b2 (make-stub-backend
+                :name "p2"
+                :fn (lambda (msgs model tools)
+                      (declare (ignore msgs tools))
+                      (enchiridion.llm::%make-completion :text "fallback-ok" :model model))))
+           (router (enchiridion.llm:make-router-backend
+                    :default-provider-id :p1 :default-backend b1
+                    :backends (list :p1 b1 :p2 b2)))
+           (res (enchiridion.llm:complete
+                 router (list (enchiridion.llm:user-message "hi"))
+                 :model '((:provider :p1 :model "m1") (:provider :p2 :model "m2")))))
+      (ok (string= "fallback-ok" (enchiridion.llm:completion-text res))))))

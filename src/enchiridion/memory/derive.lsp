@@ -238,7 +238,7 @@ prompt, reply cap, and reasoning effort so changed settings use a different key.
        store
        "INSERT OR REPLACE INTO derivation_cache
           (key, model, response, created_ts) VALUES (?, ?, ?, ?)"
-       (list key (or model "") reply now))
+       (list key (if model (enchiridion.llm:model-spec-label model) "") reply now))
       (enchiridion.memory.store:exec
        store
        "DELETE FROM derivation_cache WHERE created_ts < ?"

@@ -31,8 +31,8 @@
   "Encode a JSON-RPC 2.0 success response object as JSON."
   (let ((obj (make-hash-table :test #'equal)))
     (setf (gethash "jsonrpc" obj) "2.0"
-          (gethash "id" obj) id
-          (gethash "result" obj) (or result (make-hash-table :test #'equal)))
+          (gethash "id" obj) (if (null id) 'null id)
+          (gethash "result" obj) (if (null result) (make-hash-table :test #'equal) result))
     (com.inuoe.jzon:stringify obj)))
 
 (declaim (ftype (function (t integer string &optional t) string) make-jsonrpc-error))
@@ -46,7 +46,7 @@
     (when data
       (setf (gethash "data" err) data))
     (setf (gethash "jsonrpc" obj) "2.0"
-          (gethash "id" obj) id
+          (gethash "id" obj) (if (null id) 'null id)
           (gethash "error" obj) err)
     (com.inuoe.jzon:stringify obj)))
 

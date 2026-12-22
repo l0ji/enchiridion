@@ -146,17 +146,33 @@
                (push fc input-items))))
           ((string= role "tool")
            (let ((out (make-hash-table :test #'equal))
-                 (text (message-content msg)))
+                 (text (message-content msg))
+                 (image-items '()))
              (when (message-parts msg)
-               (let ((extra (loop for part in (message-parts msg)
-                                  when (eq (enchiridion.media:part-kind part) :text)
-                                    collect (text-part-content part))))
+               (let ((extra '()))
+                 (dolist (part (message-parts msg))
+                   (case (enchiridion.media:part-kind part)
+                     (:text (push (text-part-content part) extra))
+                     (:image
+                      (let* ((bytes (enchiridion.media:part-bytes part))
+                             (mime (enchiridion.media:part-mime part))
+                             (b64 (cl-base64:usb8-array-to-base64-string bytes))
+                             (img (make-hash-table :test #'equal)))
+                        (setf (gethash "type" img) "input_image"
+                              (gethash "image_url" img) (format nil "data:~A;base64,~A" mime b64))
+                        (push img image-items)))))
                  (when extra
-                   (setf text (format nil "~A~%~{~A~^~%~}" text extra)))))
+                   (setf text (format nil "~A~%~{~A~^~%~}" text (nreverse extra))))))
              (setf (gethash "type" out) "function_call_output"
                    (gethash "call_id" out) (tool-call-id-for-message msg)
                    (gethash "output" out) text)
-             (push out input-items))))))
+             (push out input-items)
+             (when image-items
+               (let ((uitem (make-hash-table :test #'equal)))
+                 (setf (gethash "type" uitem) "message"
+                       (gethash "role" uitem) "user"
+                       (gethash "content" uitem) (coerce (nreverse image-items) 'vector))
+                 (push uitem input-items))))))))
     (setf (gethash "model" body) model
           (gethash "input" body) (coerce (nreverse input-items) 'vector)
           (gethash "store" body) nil
@@ -189,6 +205,7 @@
   (fallback-text nil :type (or null string))
   (tool-calls '() :type list)
   (seen-call-ids (make-hash-table :test #'equal) :type hash-table)
+  (completed-p nil :type boolean)
   (model "" :type string)
   (stop-reason "" :type string)
   (input-tokens 0 :type (integer 0 *))
@@ -252,13 +269,23 @@
                                       (stringp (gethash "text" part)))
                               do (setf (responses-sse-state-fallback-text state)
                                        (gethash "text" part)))))))))))
-        ((string= etype "response.completed")
+        ((or (string= etype "response.completed")
+             (string= etype "response.incomplete"))
+         (setf (responses-sse-state-completed-p state) t)
          (let ((resp (gethash "response" parsed)))
            (when (hash-table-p resp)
              (when (stringp (gethash "model" resp))
                (setf (responses-sse-state-model state) (gethash "model" resp)))
-             (when (stringp (gethash "status" resp))
-               (setf (responses-sse-state-stop-reason state) (gethash "status" resp)))
+             (let* ((status (gethash "status" resp))
+                    (inc (gethash "incomplete_details" resp))
+                    (reason (and (hash-table-p inc) (gethash "reason" inc))))
+               (setf (responses-sse-state-stop-reason state)
+                     (cond
+                       ((equal reason "max_output_tokens") "length")
+                       ((stringp reason) reason)
+                       ((equal status "completed") "stop")
+                       ((stringp status) status)
+                       (t ""))))
              (let ((usage (gethash "usage" resp)))
                (when (hash-table-p usage)
                  (let ((in-tok (gethash "input_tokens" usage))
@@ -285,6 +312,9 @@
 
 (defun responses-sse-finalize (state fallback-model)
   "Build a normalized COMPLETION from accumulated RESPONSES-SSE-STATE."
+  (unless (responses-sse-state-completed-p state)
+    (error 'enchiridion.errors:transport-error
+           :detail "OpenAI Responses SSE stream ended before response.completed."))
   (let* ((delta-text (get-output-stream-string (responses-sse-state-text-stream state)))
          (text (if (plusp (length delta-text))
                    delta-text

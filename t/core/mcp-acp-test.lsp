@@ -90,7 +90,9 @@
            (expected-reset (enchiridion.llm:parse-rfc3339-utc "2026-12-22T12:00:00Z")))
       (ok (= expected-reset
              (enchiridion.llm:antigravity-proactive-quota-check "gemini-3-pro" now)))
-      (ok (null (enchiridion.llm:antigravity-proactive-quota-check "gemini-3-flash" now))))))
+      (ok (null (enchiridion.llm:antigravity-proactive-quota-check "gemini-3-flash" now)))
+      ;; Exhausted Gemini Pro must NOT block Gemini Neon.
+      (ok (null (enchiridion.llm:antigravity-proactive-quota-check "gemini-4-neon" now))))))
 
 (deftest acp-backend-suspended-tool-roundtrip-and-quota-error
   (testing "mock ACP server exercises initialize, session/new, suspended MCP tool call, and quota error"
@@ -143,9 +145,13 @@
                    :model "gemini-3-pro"
                    :timeout 15)))
         (unwind-protect
-             (let* ((tools (list '(:type "function"
-                                   :function (:name "ping" :description "Ping"
-                                              :parameters (:type "object")))))
+             (let* ((tools (list (let ((ht (make-hash-table :test #'equal))
+                                       (schema (make-hash-table :test #'equal)))
+                                   (setf (gethash "type" schema) "object"
+                                         (gethash "name" ht) "ping"
+                                         (gethash "description" ht) "Ping"
+                                         (gethash "parameters" ht) schema)
+                                   ht)))
                     (m1 (list (enchiridion.llm:system-message "Be brief.")
                               (enchiridion.llm:user-message "Call ping")))
                     (c1 (enchiridion.llm:complete conn m1 :model "gemini-3-pro" :tools tools)))

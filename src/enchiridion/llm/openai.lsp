@@ -600,8 +600,8 @@ Entries carrying :pricing or :supported_parameters use rich OpenRouter parsing."
          (id (openai-model-text
               (if ollama
                   (or (getf entry :name) (getf entry :model))
-                  (or (getf entry :id) (getf entry :name)))))
-         (name (openai-model-text (getf entry :name))))
+                  (or (getf entry :id) (getf entry :slug) (getf entry :name)))))
+         (name (openai-model-text (or (getf entry :display_name) (getf entry :name)))))
     (flet ((parameter-p (wanted)
              (and (listp parameters)
                   (member wanted parameters :test #'string=)
@@ -640,9 +640,14 @@ Entries carrying :pricing or :supported_parameters use rich OpenRouter parsing."
 (declaim (ftype (function (t t) t) openai-model-entries))
 
 (defun openai-model-entries (payload shape)
-  "Extract model entries from PAYLOAD (:models for :OLLAMA, :data otherwise)."
+  "Extract model entries from PAYLOAD (:models for :OLLAMA/:SIWC, :data otherwise)."
   (case shape
     (:ollama (getf payload :models))
+    (:siwc (remove-if (lambda (entry)
+                        (and (listp entry)
+                             (stringp (getf entry :visibility))
+                             (not (string= (getf entry :visibility) "list"))))
+                      (getf payload :models)))
     (t (getf payload :data))))
 
 (declaim (ftype (function (t t) list) openai-model-infos))

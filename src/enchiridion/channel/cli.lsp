@@ -2083,7 +2083,7 @@ and the operator has to be able to see which is which."
 
 (defun cmd-auth (arguments)
   "Manage OAuth / subscription logins: auth status|login|logout [provider]."
-  (let* ((action (or (first arguments) "status"))
+  (let* ((action (string-downcase (or (first arguments) "status")))
          (target (second arguments))
          (rest (cddr arguments)))
     (cond
@@ -2100,8 +2100,10 @@ and the operator has to be able to see which is which."
       ((string= action "login")
        (unless target
          (error 'enchiridion.errors:usage-error :argument "auth login <provider>"))
-       (let ((callback (when (and (string= (or (first rest) "") "--callback")
-                                  (second rest))
+       (when (and (string= (or (first rest) "") "--callback")
+                  (null (second rest)))
+         (error 'enchiridion.errors:usage-error :argument "--callback requires a URL"))
+       (let ((callback (when (string= (or (first rest) "") "--callback")
                          (second rest))))
          (enchiridion.llm:oauth-login target :manual-callback-url callback)
          (say "Signed in to ~A." target)))
@@ -2587,7 +2589,7 @@ Each row is (name min-args max-args handler summary requirements)."
    (list "tasks" 0 nil #'cmd-tasks "List, add, or remove background tasks"
          '(:default (:config :store)))
    (list "auth" 0 4 #'cmd-auth "Manage OAuth and subscription logins"
-         '(:default (:config)))
+         '(:default ()))
    (list "secrets" 0 0 #'cmd-secrets "List loaded secret names and sources"
          '(:default (:config :secrets)))
    (list "providers" 0 2 #'cmd-providers "List providers, show details, list models, or refresh"

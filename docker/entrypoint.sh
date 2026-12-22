@@ -172,11 +172,18 @@ fi
 
 # Root-only persistent auth directory for OAuth tokens and Antigravity CLI state.
 AUTH_DIR="$STATE_DIR/auth"
+[ ! -L "$AUTH_DIR" ] || fail "auth directory must not be a symlink: $AUTH_DIR"
 mkdir -p "$AUTH_DIR/antigravity-cli" "$AUTH_DIR/.gemini" /root/.local/share
 chown -R 0:0 "$AUTH_DIR"
 chmod 700 "$AUTH_DIR" "$AUTH_DIR/antigravity-cli" "$AUTH_DIR/.gemini"
-ln -sfn "$AUTH_DIR/antigravity-cli" /root/.local/share/antigravity-cli
-ln -sfn "$AUTH_DIR/.gemini" /root/.gemini
+for pair in "/root/.local/share/antigravity-cli:$AUTH_DIR/antigravity-cli" "/root/.gemini:$AUTH_DIR/.gemini"; do
+  link_path="${pair%%:*}"
+  target_path="${pair#*:}"
+  if [ -d "$link_path" ] && [ ! -L "$link_path" ]; then
+    rm -rf "$link_path"
+  fi
+  ln -sfn "$target_path" "$link_path"
+done
 export ENCHIRIDION_OAUTH_STORE="$AUTH_DIR/oauth-tokens.json"
 
 # The agent writes only its own state subdirectories

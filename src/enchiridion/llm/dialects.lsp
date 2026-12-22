@@ -154,6 +154,7 @@ An explicitly set NIL slot returns NIL rather than DEFAULT."
                         :oauth-provider :openai-chatgpt
                         :chat-path "responses"
                         :models-path "models"
+                        :models-list-shape :siwc
                         :siwc-p t)))
   "Quirk profile to the fields it overrides. Everything absent is generic.")
 

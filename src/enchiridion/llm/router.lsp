@@ -27,13 +27,18 @@
                   (or (member :provider form :test #'eq)
                       (member :model form :test #'eq))))))
 
-(declaim (ftype (function (string list) (values t string)) split-provider-model))
+(defparameter +aggregator-providers+
+  '(:openrouter :togetherai :fireworks :deepinfra :vercel)
+  "Providers whose native model IDs use vendor/model slashes and must not be auto-split.")
 
-(defun split-provider-model (spec known-providers)
-  "If SPEC is \"provider/model\" and PROVIDER is in KNOWN-PROVIDERS, return
-(VALUES provider-keyword model). Otherwise return (VALUES NIL spec)."
+(declaim (ftype (function (string list &optional t) (values t string)) split-provider-model))
+
+(defun split-provider-model (spec known-providers &optional default-provider)
+  "If SPEC is \"provider/model\" and PROVIDER is in KNOWN-PROVIDERS (and DEFAULT-PROVIDER
+is not an aggregator), return (VALUES provider-keyword model). Otherwise (VALUES NIL spec)."
   (let ((slash (position #\/ spec)))
-    (if (and slash (plusp slash) (< (1+ slash) (length spec)))
+    (if (and slash (plusp slash) (< (1+ slash) (length spec))
+             (not (member default-provider +aggregator-providers+ :test #'eq)))
         (let* ((prefix (subseq spec 0 slash))
                (kw (provider-id-keyword prefix)))
           (if (and kw (member kw known-providers :test #'eq))
@@ -59,7 +64,7 @@
     ((stringp entry)
      (when (plusp (length entry))
        (multiple-value-bind (prov model)
-           (split-provider-model entry known-providers)
+           (split-provider-model entry known-providers default-provider)
          (make-model-target :provider (or prov default-provider) :model model))))
     ((target-plist-p entry)
      (let ((prov (getf entry :provider))
@@ -139,13 +144,14 @@
                         (enchiridion:config-setting config :memory :t2-deriver-model))))
       (not (null
             (some (lambda (spec)
-                    (let ((targets (parse-model-targets spec default-id known)))
-                      (or (> (length targets) 1)
-                          (some (lambda (target)
-                                  (and (model-target-provider target)
-                                       default-id
-                                       (not (eq (model-target-provider target) default-id))))
-                                targets))))
+                    (or (and (consp spec) (not (null spec)))
+                        (let ((targets (parse-model-targets spec default-id known)))
+                          (or (> (length targets) 1)
+                              (some (lambda (target)
+                                      (and (model-target-provider target)
+                                           default-id
+                                           (not (eq (model-target-provider target) default-id))))
+                                    targets)))))
                   specs))))))
 
 ;;;; Proactive quota hooks (e.g. Antigravity `agy usage --json`).
@@ -253,29 +259,27 @@ returning a universal-time cooldown deadline when proactively exhausted.")
              (values t nil)))))))
 
 (defun router-resolve-provider-backend (router provider-id)
-  "Return the cached concrete backend for PROVIDER-ID, building it on first use."
+  "Return the cached concrete backend for PROVIDER-ID, building it once (single-flight)."
   (let ((pid (or provider-id (router-backend-default-provider-id router))))
-    (or (bordeaux-threads:with-lock-held ((router-backend-lock router))
-          (gethash pid (router-backend-backends router)))
-        (let ((built (cond
-                       ((router-backend-backend-builder router)
-                        (funcall (router-backend-backend-builder router) pid))
-                       ((and (eq pid (router-backend-default-provider-id router))
-                             (router-backend-default-backend router))
-                        (router-backend-default-backend router))
-                       (t
-                        (let ((cap (router-backend-max-tokens router)))
-                          (if cap
-                              (resolve-provider-backend
-                               :config (router-backend-config router)
-                               :provider-id pid
-                               :max-tokens cap)
-                              (resolve-provider-backend
-                               :config (router-backend-config router)
-                               :provider-id pid)))))))
-          (bordeaux-threads:with-lock-held ((router-backend-lock router))
-            (or (gethash pid (router-backend-backends router))
-                (setf (gethash pid (router-backend-backends router)) built)))))))
+    (bordeaux-threads:with-lock-held ((router-backend-lock router))
+      (or (gethash pid (router-backend-backends router))
+          (let ((built (cond
+                         ((router-backend-backend-builder router)
+                          (funcall (router-backend-backend-builder router) pid))
+                         ((and (eq pid (router-backend-default-provider-id router))
+                               (router-backend-default-backend router))
+                          (router-backend-default-backend router))
+                         (t
+                          (let ((cap (router-backend-max-tokens router)))
+                            (if cap
+                                (resolve-provider-backend
+                                 :config (router-backend-config router)
+                                 :provider-id pid
+                                 :max-tokens cap)
+                                (resolve-provider-backend
+                                 :config (router-backend-config router)
+                                 :provider-id pid)))))))
+            (setf (gethash pid (router-backend-backends router)) built))))))
 
 (declaim (ftype (function (list) list) strip-foreign-tool-reasoning))
 
@@ -298,7 +302,15 @@ so rotating mid-turn across providers does not replay incompatible thinking blob
          (default-id (router-backend-default-provider-id router))
          (known (known-provider-ids config))
          (raw (cond
-                ((keywordp model) (enchiridion:model-for model))
+                ((keywordp model)
+                 (if config
+                     (enchiridion:config-value
+                      config (ecase model
+                               (:primary :model-primary)
+                               (:cheap :model-cheap)
+                               (:sleep :model-sleep)
+                               (:critic :model-critic)))
+                     (enchiridion:model-for model)))
                 ((null model) (and config (enchiridion:config-value config :model-primary)))
                 (t model)))
          (targets (parse-model-targets raw default-id known)))
@@ -345,13 +357,16 @@ Rotates on RATE-LIMIT-ERROR (including mid-turn), recording cooldowns per target
                    (when (and (integerp until)
                               (or (null earliest-until) (< until earliest-until)))
                      (setf earliest-until until))
-                   (let* ((backend (router-resolve-provider-backend router prov))
-                          (has-fallback-p (not (null remaining)))
+                   (let* ((has-fallback-p
+                            (some (lambda (cand)
+                                    (router-target-available-p router cand now))
+                                  remaining))
                           (req-messages (if (and prev-provider (not (eq prev-provider prov)))
                                             (strip-foreign-tool-reasoning messages)
                                             messages)))
                      (handler-case
-                         (let* ((*http-retries-override*
+                         (let* ((backend (router-resolve-provider-backend router prov))
+                                (*http-retries-override*
                                   (if (and has-fallback-p (null *http-retries-override*))
                                       0
                                       *http-retries-override*))
@@ -381,7 +396,34 @@ Rotates on RATE-LIMIT-ERROR (including mid-turn), recording cooldowns per target
                             (model-spec-label target)
                             (enchiridion.errors:condition-report-line err)
                             (max 0 (- until now))
-                            has-fallback-p))))))))
+                            has-fallback-p)))
+                       (enchiridion.errors:configuration-error (err)
+                         (unless has-fallback-p (error err))
+                         (setf last-error err)
+                         (router-record-cooldown router prov target-model
+                                                 (min 60 (router-backend-default-cooldown-seconds router)))
+                         (enchiridion.log:log-warn
+                          :llm "model ~A failed (~A); failing over to next target"
+                          (model-spec-label target)
+                          (enchiridion.errors:condition-report-line err)))
+                       (enchiridion.errors:transport-error (err)
+                         (unless has-fallback-p (error err))
+                         (setf last-error err)
+                         (router-record-cooldown router prov target-model
+                                                 (min 60 (router-backend-default-cooldown-seconds router)))
+                         (enchiridion.log:log-warn
+                          :llm "model ~A failed (~A); failing over to next target"
+                          (model-spec-label target)
+                          (enchiridion.errors:condition-report-line err)))
+                       (enchiridion.errors:backend-error (err)
+                         (unless has-fallback-p (error err))
+                         (setf last-error err)
+                         (router-record-cooldown router prov target-model
+                                                 (min 60 (router-backend-default-cooldown-seconds router)))
+                         (enchiridion.log:log-warn
+                          :llm "model ~A failed (~A); failing over to next target"
+                          (model-spec-label target)
+                          (enchiridion.errors:condition-report-line err))))))))
     (if last-error
         (error last-error)
         (error 'enchiridion.errors:rate-limit-error

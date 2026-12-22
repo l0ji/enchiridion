@@ -264,10 +264,15 @@ returning a universal-time cooldown deadline when proactively exhausted.")
                              (router-backend-default-backend router))
                         (router-backend-default-backend router))
                        (t
-                        (resolve-provider-backend
-                         :config (router-backend-config router)
-                         :provider-id pid
-                         :max-tokens (router-backend-max-tokens router))))))
+                        (let ((cap (router-backend-max-tokens router)))
+                          (if cap
+                              (resolve-provider-backend
+                               :config (router-backend-config router)
+                               :provider-id pid
+                               :max-tokens cap)
+                              (resolve-provider-backend
+                               :config (router-backend-config router)
+                               :provider-id pid)))))))
           (bordeaux-threads:with-lock-held ((router-backend-lock router))
             (or (gethash pid (router-backend-backends router))
                 (setf (gethash pid (router-backend-backends router)) built)))))))

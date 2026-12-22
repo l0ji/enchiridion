@@ -159,3 +159,16 @@
                (ng called-p1)
                (ok (string= "p2" (enchiridion.llm:completion-text res)))))
         (enchiridion.llm:router-register-proactive-check :p1 nil)))))
+
+(deftest router-lazy-provider-resolution-without-max-tokens-override
+  (testing "resolving a secondary provider lazily succeeds when router max-tokens override is NIL"
+    (let* ((config '(:llm
+                     (:provider :opencode)
+                     (:model-primary
+                      ((:provider :antigravity :model "gemini-4-neon")
+                       (:provider :opencode :model "muse-ember-1.1")))))
+           (router (enchiridion.llm:resolve-backend :config config :api-key "k")))
+      (ok (enchiridion.llm:router-backend-p router))
+      (let ((acp (enchiridion.llm::router-resolve-provider-backend router :antigravity)))
+        (ok acp)
+        (ok (search "antigravity-acp" (enchiridion.llm:backend-name acp)))))))

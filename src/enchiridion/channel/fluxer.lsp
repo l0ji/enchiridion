@@ -389,9 +389,20 @@ rather than false."
 (declaim (ftype (function (t) (values (or null string) (or null string)))
                 validate-custom-status))
 
+(declaim (ftype (function (string) boolean) status-contains-pii-p))
+
+(defun status-contains-pii-p (text)
+  "Lightweight check for obvious PII patterns (emails, IPv4, SSN, phone numbers)."
+  (not (null
+        (or (cl-ppcre:scan "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}" text)
+            (cl-ppcre:scan "\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b" text)
+            (cl-ppcre:scan "\\b\\d{3}-\\d{2}-\\d{4}\\b" text)
+            (and (cl-ppcre:scan "(?:\\+?\\d[\\d\\s().-]{8,}\\d)" text)
+                 (>= (count-if #'digit-char-p text) 10))))))
+
 (defun validate-custom-status (proposal)
   "Validate PROPOSAL as custom status text; return (values TEXT NIL) or (values NIL REASON).
-Requires trimmed non-empty text <= +CUSTOM-STATUS-MAX-CHARACTERS+, no control chars, and no scrubber redactions."
+Requires trimmed non-empty text <= +CUSTOM-STATUS-MAX-CHARACTERS+, no control chars, no secrets, and no obvious PII."
   (unless (stringp proposal)
     (return-from validate-custom-status
       (values nil "a custom status is a string.")))
@@ -404,6 +415,8 @@ Requires trimmed non-empty text <= +CUSTOM-STATUS-MAX-CHARACTERS+, no control ch
                            +custom-status-max-characters+)))
       ((find-if #'control-character-p text)
        (values nil "the custom status must be one line."))
+      ((status-contains-pii-p text)
+       (values nil "the custom status looks like it contains PII."))
       (t
        (let ((clean (enchiridion.llm.secrets:scrub text)))
          (if (string= clean text)
@@ -1141,33 +1154,6 @@ Merges a section plist over the active config key-by-key so partial overrides pr
   "Return T unless :CUSTOM-STATUS is disabled for CHANNEL."
   (not (null (getf (channel-options channel) :custom-status))))
 
-(declaim (ftype (function (fluxer-channel) (or null string)) channel-status-user))
-
-(defun channel-status-user (channel)
-  (non-blank-string (getf (channel-options channel) :custom-status-user)))
-
-(declaim (ftype (function (fluxer-channel) (or null string))
-                custom-status-operator))
-
-(defun custom-status-operator (channel)
-  "Return the allowlisted status operator, inferring the sole user without a pin."
-  (let ((configured (channel-status-user channel))
-        (allowed (channel-allowlist channel)))
-    (if configured
-        (and (allowed-p allowed configured) configured)
-        (let ((ids (remove-duplicates (remove-if-not #'stringp allowed)
-                                      :test #'string=)))
-          (and (= 1 (length ids)) (first ids))))))
-
-(declaim (ftype (function (fluxer-channel t) boolean) custom-status-author-p))
-
-(defun custom-status-author-p (channel author)
-  "Return T when AUTHOR's turn may set CHANNEL's public status."
-  (let ((operator (custom-status-operator channel)))
-    (and operator
-         (non-blank-string author)
-         (string= operator author))))
-
 (declaim (ftype (function (keyword) (or null integer)) shipped-status-seconds))
 
 (defun shipped-status-seconds (key)
@@ -1463,9 +1449,10 @@ Holds STATUS-LOCK across the socket write to preserve wire ordering and prevent 
 
 (defun propose-custom-status (channel proposal &key (now (get-universal-time))
                                                 author)
-  "Propose PROPOSAL (string, :CLEAR, or NIL) as CHANNEL's custom status.
-When AUTHOR is given, require the operator or an allowlisted user proposing a
-fixed mood with no pin. Returns (:outcome KEYWORD :reason STRING-OR-NIL :sent BOOL)."
+  "Autonomously apply PROPOSAL (string, :CLEAR, or NIL) as CHANNEL's custom status.
+Enforces basic length, single-line, secret-scrubber, and PII checks without requiring
+operator intervention. Returns (:outcome KEYWORD :reason STRING-OR-NIL :sent BOOL)."
+  (declare (ignore author))
   (cond
     ((null proposal)
      (list :outcome :unchanged :reason nil :sent nil))
@@ -1473,14 +1460,6 @@ fixed mood with no pin. Returns (:outcome KEYWORD :reason STRING-OR-NIL :sent BO
      (list :outcome :disabled
            :reason "the Fluxer channel is not opted in to a custom status."
            :sent nil))
-    ((and author
-          (not (or (custom-status-author-p channel author)
-                   (and (enchiridion.tools.builtin:status-mood proposal)
-                        (not (channel-status-user channel))
-                        (allowed-p (channel-allowlist channel) author)))))
-     (let ((reason (format nil "~A may not set the custom status." author)))
-       (note "refused a custom status from ~A: not the operator." author)
-       (list :outcome :refused :reason reason :sent nil)))
     ((eq proposal :clear)
      (apply-status-proposal channel :clear now))
     (t
@@ -1496,13 +1475,10 @@ fixed mood with no pin. Returns (:outcome KEYWORD :reason STRING-OR-NIL :sent BO
                 publish-turn-status))
 
 (defun publish-turn-status (channel message status)
-  "Publish a delivered turn's status, requiring a fixed mood for unpinned text."
+  "Autonomously publish a delivered turn's custom status (subject to PII/secret checks)."
   (when (and status (channel-custom-status-p channel))
-    (let ((mood (enchiridion.tools.builtin:status-mood status)))
-      (if (or mood (eq status :clear) (channel-status-user channel))
-          (propose-custom-status channel (or mood status)
-                                 :author (enchiridion.channel:msg-author message))
-          (note "refused a custom status proposal: use a public mood label.")))))
+    (propose-custom-status channel status
+                           :author (enchiridion.channel:msg-author message))))
 
 (declaim (ftype (function (fluxer-channel &key (:now integer)) list)
                 expire-custom-status))

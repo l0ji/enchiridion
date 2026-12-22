@@ -40,11 +40,7 @@
   (list
    (enchiridion.tools:make-tool
     :name "presence"
-    :description (format nil "Propose a public Fluxer mood: ~{~A~^, ~}. ~
-                              Only the configured status user can request custom text ~
-                              (one line, at most 128 characters). Use clear to propose removing it. ~
-                              Never propose message content, private reasoning, or secrets."
-                         +status-moods+)
+    :description "Set a short, one-line public Fluxer custom status (at most 128 characters) reflecting what you are thinking, doing, or feeling, or pass clear true to remove it. Keep it vague and public: never include user PII (real names, emails, phone numbers, addresses, IPs, handles), private message content, or secrets."
     :schema '(:object :properties ((:text :string) (:clear :boolean)))
     :handler #'presence-run)))
 

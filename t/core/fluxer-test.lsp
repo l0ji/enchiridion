@@ -352,61 +352,28 @@ message: the frame tests do that once, at the edge.")
                          (:allowed-users ("guest") :operator-user "owner")))
         (ok (equal '(:ok-p t :reply ("hi")) (respond options owner)))))))
 
-(deftest only-the-operator-may-steer-the-status ()
-  (testing "one allowed user is the operator when no id is named"
-    (let* ((socket (status-socket))
-           (channel (status-channel :socket socket)))
-      (ok (string= "u-1" (enchiridion.channel.fluxer::custom-status-operator channel)))
-      (ok (eq :applied
-              (getf (enchiridion.channel.fluxer:propose-custom-status
-                     channel "Working" :author "u-1" :now 1000)
-                    :outcome)))
-      (ok (eql 1 (length (queued-frames socket))))))
-  (testing "several allowed users and no explicit id is ambiguous"
+(deftest autonomous-status-allows-freeform-text-and-blocks-obvious-pii ()
+  (testing "agent can set freeform statuses autonomously without operator pins"
     (let* ((socket (status-socket))
            (channel (status-channel :allowed-users '("u-1" "u-2")
-                                    :socket socket)))
-      (ok (null (enchiridion.channel.fluxer::custom-status-operator channel)))
-      (dolist (author '("u-1" "u-2"))
+                                    :socket socket :cooldown 0)))
+      (ok (eq :applied
+              (getf (enchiridion.channel.fluxer:propose-custom-status
+                     channel "Tinkering with Lisp" :author "u-2" :now 1000)
+                    :outcome)))
+      (ok (eql 1 (length (queued-frames socket))))))
+  (testing "obvious PII patterns (emails, IPs, phone numbers) are refused automatically"
+    (let* ((socket (status-socket))
+           (channel (status-channel :socket socket :cooldown 0)))
+      (dolist (bad '("Email me at alice@example.com"
+                     "Server at 192.168.1.42"
+                     "Call 555-867-5309 later"
+                     "SSN 123-45-6789"))
         (let ((decision (enchiridion.channel.fluxer:propose-custom-status
-                         channel "Working" :author author :now 1000)))
+                         channel bad :author "u-1" :now 1000)))
           (ok (eq :refused (getf decision :outcome)))
-          (ok (search "may not set" (getf decision :reason)))))
-      (ok (null (queued-frames socket)))))
-  (testing "an explicit id resolves the ambiguity"
-    (let* ((socket (status-socket))
-           (channel (status-channel :allowed-users '("u-1" "u-2")
-                                    :status-user "u-2" :socket socket)))
-      (ok (string= "u-2" (enchiridion.channel.fluxer::custom-status-operator channel)))
-      (ok (eq :refused
-              (getf (enchiridion.channel.fluxer:propose-custom-status
-                     channel "Working" :author "u-1" :now 1000)
-                    :outcome)))
-      (ok (eq :applied
-              (getf (enchiridion.channel.fluxer:propose-custom-status
-                     channel "Working" :author "u-2" :now 1000)
-                    :outcome)))
-      (ok (eql 1 (length (queued-frames socket))))))
-  (testing "an explicit id must itself be on the allowlist"
-    (let* ((socket (status-socket))
-           (channel (status-channel :allowed-users '("u-1")
-                                    :status-user "u-9" :socket socket)))
-      (ok (null (enchiridion.channel.fluxer::custom-status-operator channel)))
-      (ok (eq :refused
-              (getf (enchiridion.channel.fluxer:propose-custom-status
-                     channel "Working" :author "u-9" :now 1000)
-                    :outcome)))
-      (ok (null (queued-frames socket)))))
-  (testing "the same id listed twice is still one user"
-    (let ((channel (status-channel :allowed-users '("u-1" "u-1"))))
-      (ok (string= "u-1"
-                   (enchiridion.channel.fluxer::custom-status-operator channel)))))
-  (testing "an in-process caller omits the author and is the operator"
-    (let ((channel (status-channel)))
-      (ok (eq :applied
-              (getf (enchiridion.channel.fluxer:propose-custom-status
-                     channel "Working" :now 1000)
-                    :outcome))))))
+          (ok (search "PII" (getf decision :reason)))))
+      (ok (null (queued-frames socket))))))
 
 (deftest a-live-status-is-not-resent-and-a-change-waits-for-the-cooldown ()
   (let* ((socket (status-socket))
@@ -542,7 +509,7 @@ message: the frame tests do that once, at the edge.")
       (ok (null (queued-frames socket)))
       (ok (null (getf (enchiridion.channel.fluxer:custom-status channel) :text))))))
 
-(deftest a-non-operator-turn-cannot-publish-a-status ()
+(deftest any-eligible-turn-can-publish-a-status-autonomously ()
   (let* ((status (status-socket))
          (channel (status-channel :allowed-users '("u-1" "u-2")
                                   :status-user "u-1" :socket status))
@@ -561,7 +528,8 @@ message: the frame tests do that once, at the edge.")
      channel
      (list :id "m-2" :channel_id "d-1" :content "hi" :channel_type 1
            :author (list :id "u-2" :bot nil)))
-    (ok (null (queued-frames status)))
+    (ok (eql 1 (length (queued-frames status))))
+    (ok (search "Working" (first (queued-frames status))))
     (ok (equal (list "https://api.fluxer.app/v1/channels/d-1/messages") sent))))
 
 (deftest a-ready-reapplies-the-status-and-the-worker-publishes-a-proposal ()
@@ -594,7 +562,7 @@ message: the frame tests do that once, at the edge.")
               (list :ok-p t :reply "answer" :status (format nil " curious~%"))))
       (enchiridion.channel.fluxer::handle-inkbound channel +direct-message+)
       (ok (eql 1 (length (queued-frames status))))
-      (ok (search "Curious" (first (queued-frames status))))
+      (ok (search "curious" (first (queued-frames status))))
       (ok (equal (list "https://api.fluxer.app/v1/channels/d-1/messages") sent))))
   (testing "a failed turn's proposal is not published"
     (let* ((status (status-socket))
@@ -625,24 +593,16 @@ message: the frame tests do that once, at the edge.")
       (ok (eql 1 (length (queued-frames status))))
       (ok (equal (list "https://api.fluxer.app/v1/channels/d-1/messages") sent)))))
 
-(deftest turn-status-text-requires-a-pin-unless-it-is-a-public-mood ()
+(deftest turn-status-publishes-autonomously-unless-pii-or-secret ()
   (let ((sender (enchiridion.channel:normalize :channel :fluxer :author "u-1"))
         (socket (status-socket)))
     (let ((channel (status-channel :socket socket :cooldown 0)))
-      (enchiridion.channel.fluxer::publish-turn-status channel sender "Private conversation")
-      (ng (queued-frames socket))
-      (enchiridion.channel.fluxer::publish-turn-status channel sender "Focused")
+      (enchiridion.channel.fluxer::publish-turn-status channel sender "Drifting through old notes")
+      (enchiridion.channel.fluxer::publish-turn-status channel sender "Reach bob@example.com")
       (enchiridion.channel.fluxer::publish-turn-status channel sender :clear)
-      (ok (search "Focused" (first (queued-frames socket))))
-      (ok (search "\"custom_status\":null" (second (queued-frames socket)))))
-    (let* ((socket (status-socket))
-           (channel (status-channel :socket socket :allowed-users '("u-1" "u-2")
-                                    :status-user "u-2"))
-           (operator (enchiridion.channel:normalize :channel :fluxer :author "u-2")))
-      (enchiridion.channel.fluxer::publish-turn-status channel sender "Focused")
-      (ng (queued-frames socket))
-      (enchiridion.channel.fluxer::publish-turn-status channel operator "Reading the diff")
-      (ok (search "Reading the diff" (first (queued-frames socket)))))))
+      (ok (= 2 (length (queued-frames socket))))
+      (ok (search "Drifting through old notes" (first (queued-frames socket))))
+      (ok (search "\"custom_status\":null" (second (queued-frames socket)))))))
 
 (deftest the-status-ttl-and-cooldown-options-are-bounded ()
   (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel

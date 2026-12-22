@@ -292,17 +292,11 @@ refusal and do not retry.")
       (when reuse-p
         (format stream "~%~%~A" +reuse-note+))
       (when (and tools (plusp (agent-tool-rounds agent)) (eq channel :fluxer))
-        (let* ((options (enchiridion:channel-config :fluxer))
-               (operator (getf options :custom-status-user)))
+        (let ((options (enchiridion:channel-config :fluxer)))
           (when (getf options :custom-status)
-            (format stream "~%~%Before replying, use presence once to express your conversational mood. ~
-                            Use one public label: ~{~A~^, ~}. ~
-                            If staying silent, do not call presence. ~
-                            Do not include conversation details or mention the status in your reply."
-                    enchiridion.tools.builtin:+status-moods+)
-            (when (and (stringp operator) (not (blank-text-p operator)))
-              (format stream " On request, propose one short public line instead. ~
-                              Only the configured status user's turns can update the profile.")))))
+            (format stream "~%~%You may use presence to set or clear your own short public Fluxer status whenever you want. ~
+                            Keep it brief, vague, and public: never include user PII, private conversation details, or secrets. ~
+                            If staying silent, do not call presence, and do not mention the status in your reply."))))
       (when (and tools (plusp (agent-tool-rounds agent)) (eq channel :sleep)
                  *proactive-sender*)
         (format stream "~%~%~A" +proactive-sleep-note+))
@@ -621,14 +615,25 @@ substitute FALLBACK-TEXT (or +TOOL-ROUND-LIMIT-REPLY+) if the reply is blank."
          :model model
          (when tools (list :tools tools))))
 
+(defparameter +max-tool-result-chars+ 65536
+  "Maximum characters kept from one tool result so oversized output cannot break a turn.")
+
+(defparameter +max-consecutive-tool-failures+ 3
+  "Consecutive failures of the same tool before appending a stop-retrying safeguard hint.")
+
 (defun tool-result-text (result)
-  "Return RESULT as scrubbed text for a tool message."
-  (let ((text (typecase result
+  "Return RESULT as scrubbed, size-bounded text for a tool message."
+  (let* ((raw (typecase result
                 (string result)
                 (null "")
                 (t (handler-case (enchiridion.llm:stringify result)
-                     (error () (princ-to-string result)))))))
-    (enchiridion.llm.secrets:scrub text)))
+                     (error () (princ-to-string result))))))
+         (scrubbed (enchiridion.llm.secrets:scrub raw)))
+    (if (> (length scrubbed) +max-tool-result-chars+)
+        (format nil "~A~%[truncated ~D chars]"
+                (subseq scrubbed 0 +max-tool-result-chars+)
+                (- (length scrubbed) +max-tool-result-chars+))
+        scrubbed)))
 
 (defun tool-outcome (text)
   "Extract shell exit/timeout outcome from TEXT (1 on exit 0, 0 on failure/timeout,
@@ -1229,6 +1234,7 @@ messages coalesced with TEXT into this turn."
                                    (agent-directory agent))))
            (rounds 0)
            (pre-stop-continuations 0)
+           (tool-failure-counts (make-hash-table :test #'equal))
            (wrapped-up nil)
            (last-words nil)
            (completion nil)
@@ -1278,7 +1284,30 @@ messages coalesced with TEXT into this turn."
             (dolist (entry (reverse history))
               (push (history-message entry) request))
             (push system-message request)
-            (setf completion (complete-with-tools backend request model tools)))
+            (setf completion
+                  (if (plusp rounds)
+                      (handler-case
+                          (complete-with-tools backend request model tools)
+                        (enchiridion.errors:turn-cancelled (c) (error c))
+                        (enchiridion.errors:budget-exceeded (c) (error c))
+                        (error (condition)
+                          (enchiridion.log:log-warn
+                           :kernel "post-tool round ~D failed (~A); attempting text-only wrap-up"
+                           rounds (enchiridion.errors:condition-report-line condition))
+                          (handler-case
+                              (complete-with-tools
+                               backend
+                               (append request
+                                       (list (enchiridion.llm:user-message
+                                              "A tool round encountered an error. Answer the user directly using what you already have without calling more tools.")))
+                               model nil)
+                            (error ()
+                              (if (and (stringp last-words) (plusp (length last-words)))
+                                  (enchiridion.llm::%make-completion
+                                   :text last-words :model (enchiridion.llm:model-spec-label model)
+                                   :stop-reason "stop")
+                                  (error condition))))))
+                      (complete-with-tools backend request model tools))))
           (let ((reply-text (enchiridion.llm:completion-text completion))
                 (calls (enchiridion.llm:completion-tool-calls completion)))
             (cond
@@ -1394,45 +1423,59 @@ messages coalesced with TEXT into this turn."
                                    :name name
                                    :arguments (if browser-p "{}" (enchiridion.llm:tool-call-arguments call)))
                     (multiple-value-bind (result outcome failed tool-parts)
-                        (let* ((raw-args (enchiridion.llm:tool-call-arguments call))
-                               (pre (enchiridion.hooks:run-hooks
-                                     :pre-tool
-                                     (list :name name :arguments raw-args
-                                           :agent agent :channel channel)))
-                               (blocked (getf pre :blocked-reason))
-                               (effective-call
-                                 (if (and (stringp (getf pre :arguments))
-                                          (not (string= (getf pre :arguments) raw-args)))
-                                     (enchiridion.llm:make-tool-call
-                                      :id (enchiridion.llm:tool-call-id call)
-                                      :name name
-                                      :arguments (getf pre :arguments))
-                                     call)))
-                          (if blocked
-                              (values (tool-result-text (format nil "error: ~A" blocked))
-                                      0 t nil)
-                              (multiple-value-bind (res out fail parts)
-                                  (execute-tool agent effective-call)
-                                (let* ((effective-args (enchiridion.llm:tool-call-arguments effective-call))
-                                       (post (enchiridion.hooks:run-hooks
-                                              :post-tool
-                                              (list :name name :arguments effective-args
-                                                    :result res :outcome out
-                                                    :failed fail :agent agent
-                                                    :channel channel)))
-                                       (final-res (multiple-value-bind (ind val)
-                                                      (get-properties post '(:result))
-                                                    (if (and ind (not (eq val res)))
-                                                        (tool-result-text val)
-                                                        res)))
-                                       (final-out (multiple-value-bind (ind val)
-                                                      (get-properties post '(:outcome))
-                                                    (if ind val out)))
-                                       (final-fail (multiple-value-bind (ind val)
-                                                       (get-properties post '(:failed))
-                                                     (if ind (not (null val)) fail))))
-                                  (values final-res final-out final-fail parts)))))
+                        (handler-case
+                            (let* ((raw-args (enchiridion.llm:tool-call-arguments call))
+                                   (pre (enchiridion.hooks:run-hooks
+                                         :pre-tool
+                                         (list :name name :arguments raw-args
+                                               :agent agent :channel channel)))
+                                   (blocked (getf pre :blocked-reason))
+                                   (effective-call
+                                     (if (and (stringp (getf pre :arguments))
+                                              (not (string= (getf pre :arguments) raw-args)))
+                                         (enchiridion.llm:make-tool-call
+                                          :id (enchiridion.llm:tool-call-id call)
+                                          :name name
+                                          :arguments (getf pre :arguments))
+                                         call)))
+                              (if blocked
+                                  (values (tool-result-text (format nil "error: ~A" blocked))
+                                          0 t nil)
+                                  (multiple-value-bind (res out fail parts)
+                                      (execute-tool agent effective-call)
+                                    (let* ((effective-args (enchiridion.llm:tool-call-arguments effective-call))
+                                           (post (enchiridion.hooks:run-hooks
+                                                  :post-tool
+                                                  (list :name name :arguments effective-args
+                                                        :result res :outcome out
+                                                        :failed fail :agent agent
+                                                        :channel channel)))
+                                           (final-res (multiple-value-bind (ind val)
+                                                          (get-properties post '(:result))
+                                                        (if (and ind (not (eq val res)))
+                                                            (tool-result-text val)
+                                                            res)))
+                                           (final-out (multiple-value-bind (ind val)
+                                                          (get-properties post '(:outcome))
+                                                        (if ind val out)))
+                                           (final-fail (multiple-value-bind (ind val)
+                                                           (get-properties post '(:failed))
+                                                         (if ind (not (null val)) fail))))
+                                      (values final-res final-out final-fail parts)))))
+                          (enchiridion.errors:turn-cancelled (c) (error c))
+                          (enchiridion.errors:budget-exceeded (c) (error c))
+                          (error (c)
+                            (enchiridion.log:log-warn :kernel "tool ~A safeguard caught: ~A"
+                                                      name (enchiridion.errors:condition-report-line c))
+                            (values (tool-result-text (format nil "error: ~A" c)) 0 t nil)))
                       (declare (ignore outcome))
+                      (if failed
+                          (let ((streak (incf (gethash name tool-failure-counts 0))))
+                            (when (>= streak +max-consecutive-tool-failures+)
+                              (setf result
+                                    (format nil "~A~%[Safeguard: ~A failed ~D times in a row. Stop retrying it and answer the user directly with what you have.]"
+                                            result name streak))))
+                          (setf (gethash name tool-failure-counts) 0))
                       (note-progress :tool-end
                                      :name name
                                      :result (if browser-p "Browser action" result)

@@ -182,7 +182,8 @@
 
 (defun handle-mcp-jsonrpc-body (server body-text)
   "Dispatch one JSON-RPC request body for SERVER and return a JSON reply string (or NIL for notifications)."
-  (let ((msg (parse-jsonrpc-message body-text)))
+  (handler-case
+      (let ((msg (parse-jsonrpc-message body-text)))
     (unless msg
       (return-from handle-mcp-jsonrpc-body
         (make-jsonrpc-error nil -32700 "Parse error")))
@@ -203,7 +204,9 @@
         ((string= method "tools/call")
          (make-jsonrpc-result id (handle-mcp-tools-call server params)))
         (t
-         (make-jsonrpc-error id -32601 (format nil "Method not found: ~A" method)))))))
+         (make-jsonrpc-error id -32601 (format nil "Method not found: ~A" method))))))
+    (error (c)
+      (make-jsonrpc-error nil -32603 (format nil "MCP internal error: ~A" c)))))
 
 (defclass mcp-acceptor (hunchentoot:acceptor)
   ((server :initarg :server :reader mcp-acceptor-server)))

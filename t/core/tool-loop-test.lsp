@@ -17,8 +17,9 @@
   (declare (ignore model budget))
   (push messages (scripted-backend-transcripts backend))
   (push tools (scripted-backend-tools-seen backend))
-  (or (pop (scripted-backend-replies backend))
-      (error "the scripted backend has no reply left")))
+  (let ((reply (or (pop (scripted-backend-replies backend))
+                   (error "the scripted backend has no reply left"))))
+    (if (functionp reply) (funcall reply) reply)))
 
 (defmethod enchiridion.llm:model-capabilities ((backend scripted-backend))
   (declare (ignore backend))
@@ -540,3 +541,80 @@
       (uiop:delete-directory-tree directory
                                   :validate t
                                   :if-does-not-exist :ignore))))
+
+(deftest oversized-tool-result-is-truncated-without-failing-the-turn ()
+  (enchiridion.tools:clear-registry)
+  (unwind-protect
+       (progn
+         (enchiridion.tools:register-tool
+          (enchiridion.tools:make-tool
+           :name "huge"
+           :description "Return a very large string."
+           :schema '(:object :properties ())
+           :handler (lambda (arguments)
+                      (declare (ignore arguments))
+                      (make-string 80000 :initial-element #\a))))
+         (let* ((backend (make-scripted-backend
+                          :replies (list (completion "" :tool-calls
+                                                     (list (call "c1" "huge" "{}")))
+                                         (completion "handled"))))
+                (agent (test-agent backend))
+                (result (enchiridion.kernel:run-turn agent "go"))
+                (tool-msg (fourth (first (scripted-backend-transcripts backend)))))
+           (ok (string= "handled" (enchiridion.llm:completion-text result)))
+           (ok (< (length (enchiridion.llm:message-content tool-msg)) 70000))
+           (ok (search "truncated" (enchiridion.llm:message-content tool-msg)))))
+    (enchiridion.tools:clear-registry)))
+
+(deftest repeated-tool-failures-do-not-abort-the-turn-and-emit-safeguard-hint ()
+  (enchiridion.tools:clear-registry)
+  (unwind-protect
+       (progn
+         (enchiridion.tools:register-tool
+          (enchiridion.tools:make-tool
+           :name "flaky"
+           :description "Always fails."
+           :schema '(:object :properties ())
+           :handler (lambda (arguments)
+                      (declare (ignore arguments))
+                      (error "boom"))))
+         (let* ((backend (make-scripted-backend
+                          :replies (list (completion "" :tool-calls
+                                                     (list (call "c1" "flaky" "{}")))
+                                         (completion "" :tool-calls
+                                                     (list (call "c2" "flaky" "{}")))
+                                         (completion "" :tool-calls
+                                                     (list (call "c3" "flaky" "{}")))
+                                         (completion "graceful reply"))))
+                (agent (test-agent backend))
+                (result (enchiridion.kernel:run-turn agent "go"))
+                (last-transcript (first (scripted-backend-transcripts backend)))
+                (third-tool-msg (car (last last-transcript))))
+           (ok (string= "graceful reply" (enchiridion.llm:completion-text result)))
+           (ok (search "boom" (enchiridion.llm:message-content third-tool-msg)))
+           (ok (search "failed 3 times in a row"
+                       (enchiridion.llm:message-content third-tool-msg)))))
+    (enchiridion.tools:clear-registry)))
+
+(deftest post-tool-backend-failure-falls-back-to-text-wrapup ()
+  (enchiridion.tools:clear-registry)
+  (unwind-protect
+       (progn
+         (enchiridion.tools:register-tool
+          (enchiridion.tools:make-tool
+           :name "ping"
+           :description "Return pong."
+           :schema '(:object :properties ())
+           :handler (lambda (arguments) (declare (ignore arguments)) "pong")))
+         (let* ((backend (make-scripted-backend
+                          :replies (list (completion "checking now" :tool-calls
+                                                     (list (call "c1" "ping" "{}")))
+                                         (lambda ()
+                                           (error 'enchiridion.errors:transport-error
+                                                  :detail "tool follow-up failed"))
+                                         (completion "recovered answer"))))
+                (agent (test-agent backend))
+                (result (enchiridion.kernel:run-turn agent "go")))
+           (ok (string= "recovered answer" (enchiridion.llm:completion-text result)))
+           (ok (null (first (scripted-backend-tools-seen backend))))))
+    (enchiridion.tools:clear-registry)))

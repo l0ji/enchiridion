@@ -23,7 +23,7 @@ query-param, none, and signed schemes (applied later by AUTH-APPLY)."
        (:bearer (list (cons :authorization (format nil "Bearer ~A" key))))
        (:api-key-header (list (cons name (format nil "~A~A" prefix key))))
        (:x-api-key (list (cons :x-api-key key)))
-       ((:query-param :none :aws-sigv4 :gcp-oauth) '())
+       ((:query-param :none :aws-sigv4 :gcp-oauth :oauth) '())
        (t (list (cons :authorization (format nil "Bearer ~A" key)))))
      extra)))
 

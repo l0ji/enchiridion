@@ -61,9 +61,12 @@
          (:file "registry")
          (:file "dialects")
          (:file "auth")
+         (:file "oauth")
          ;; The generic handlers. Each owns one wire schema that many vendors
          ;; speak, and consults a dialect rather than branching on a provider.
          (:file "openai")
+         (:file "openai-oauth")
+         (:file "openai-responses")
          (:file "anthropic")
          ;; Vendor-only APIs, one file per vendor, each reusing a schema above
          ;; and owning its transport, path and signing.

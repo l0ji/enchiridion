@@ -360,7 +360,7 @@ here: their handlers own that refusal."
   '(("Run" "init" "chat" "ask" "serve")
     ("Agent and memory" "persona" "operator" "world" "blocks" "bootstrap"
      "memory" "forget" "sessions" "journey" "undo" "tasks")
-    ("Tools, skills, and providers" "skills" "tools" "providers" "secrets"
+    ("Tools, skills, and providers" "skills" "tools" "providers" "auth" "secrets"
      "usage" "budget")
     ("Supervisor and diagnostics" "health" "pause" "resume" "reload" "channels" "heartbeat"
      "doctor" "check" "version" "help"))
@@ -431,6 +431,10 @@ here: their handlers own that refusal."
      ("tasks [list [pending|running|done|failed]]" "List queued background tasks (default).")
      ("tasks add <text...>" "Queue a new background task.")
      ("tasks rm <id>" "Remove a task by numeric ID."))
+    ("auth"
+     ("auth status [provider]" "Show OAuth/subscription login status.")
+     ("auth login <provider> [--callback URL]" "Sign in to an OAuth/subscription provider.")
+     ("auth logout <provider>" "Remove stored OAuth credentials for a provider."))
     ("secrets"
      ("secrets" "List loaded secret names, sources, and secrets file status (never values)."))
     ("providers"
@@ -2077,6 +2081,40 @@ and the operator has to be able to see which is which."
 
 (declaim (ftype (function (list) integer) cmd-secrets))
 
+(defun cmd-auth (arguments)
+  "Manage OAuth / subscription logins: auth status|login|logout [provider]."
+  (let* ((action (or (first arguments) "status"))
+         (target (second arguments))
+         (rest (cddr arguments)))
+    (cond
+      ((string= action "status")
+       (let ((rows (enchiridion.llm:oauth-status target)))
+         (if (null rows)
+             (say "No OAuth providers registered~@[ matching ~A~]." target)
+             (dolist (row rows)
+               (say "~(~A~)~20T~A~48T~A~@[ (expires in ~Ds)~]"
+                    (getf row :id)
+                    (getf row :name)
+                    (if (getf row :signed-in-p) "signed in" "signed out")
+                    (and (getf row :signed-in-p) (getf row :expires-in)))))))
+      ((string= action "login")
+       (unless target
+         (error 'enchiridion.errors:usage-error :argument "auth login <provider>"))
+       (let ((callback (when (and (string= (or (first rest) "") "--callback")
+                                  (second rest))
+                         (second rest))))
+         (enchiridion.llm:oauth-login target :manual-callback-url callback)
+         (say "Signed in to ~A." target)))
+      ((string= action "logout")
+       (unless target
+         (error 'enchiridion.errors:usage-error :argument "auth logout <provider>"))
+       (enchiridion.llm:oauth-logout target)
+       (say "Signed out of ~A." target))
+      (t
+       (error 'enchiridion.errors:usage-error
+              :argument (format nil "auth ~A (use status, login, or logout)" action)))))
+  nil)
+
 (defun cmd-secrets (arguments)
   "List loaded secret names and sources (never values), plus secrets file status."
   (declare (ignore arguments))
@@ -2548,6 +2586,8 @@ Each row is (name min-args max-args handler summary requirements)."
          '(:default (:config)))
    (list "tasks" 0 nil #'cmd-tasks "List, add, or remove background tasks"
          '(:default (:config :store)))
+   (list "auth" 0 4 #'cmd-auth "Manage OAuth and subscription logins"
+         '(:default (:config)))
    (list "secrets" 0 0 #'cmd-secrets "List loaded secret names and sources"
          '(:default (:config :secrets)))
    (list "providers" 0 2 #'cmd-providers "List providers, show details, list models, or refresh"

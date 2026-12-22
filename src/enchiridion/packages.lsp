@@ -132,13 +132,21 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
    ;; Declarative wire dialects.
    #:dialect #:dialect-field #:dialect-profile #:dialect-profile-p
    #:make-dialect-for
-   ;; Auth: the simple schemes are here, the signed ones register themselves.
+   ;; Auth: static schemes, signed schemes, and modular OAuth engine.
    #:auth-apply #:auth-headers #:auth-query-params
    #:register-auth-signer #:find-auth-signer
+   #:oauth-provider #:make-oauth-provider #:register-oauth-provider
+   #:find-oauth-provider #:list-oauth-providers #:oauth-provider-id #:oauth-provider-name
+   #:oauth-provider-flow #:oauth-authorize-url #:generate-pkce-pair #:pkce-s256-challenge
+   #:oauth-exchange-code #:oauth-refresh-token #:oauth-access-token
+   #:oauth-save-token #:oauth-load-token #:oauth-token-present-p
+   #:oauth-login #:oauth-logout #:oauth-status
+   #:*oauth-clock* #:*oauth-store-path* #:*oauth-token-cache*
    ;; The transport, so a handler and a test can build a request.
    #:http-request #:make-http-request #:http-request-url #:http-request-body
    #:http-request-headers #:http-request-timeout
    #:http-post #:http-get #:post-with-retries #:merge-headers
+   #:http-post-sse #:*http-post-sse-function* #:parse-sse-text
    #:*http-deadline-limit-seconds* #:*http-retries-override*
    #:provider-error-code #:quota-exhausted-code-p
    #:*completion-max-tokens* #:*completion-reasoning-effort*
@@ -147,7 +155,10 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
    #:read-catalog-file #:refresh-catalog #:catalog-providers
    #:provider-models #:resolve-provider #:list-providers #:provider-from-base-url
    ;; Backends and multi-model strict-failover router.
-   #:openai-backend #:anthropic-backend #:resolve-backend #:resolve-provider-backend
+   #:openai-backend #:openai-responses-backend #:anthropic-backend
+   #:responses-completion-request #:make-responses-sse-state
+   #:responses-sse-consume-event #:responses-sse-finalize
+   #:resolve-backend #:resolve-provider-backend
    #:model-target #:make-model-target #:model-target-p
    #:model-target-provider #:model-target-model #:model-target-effort
    #:model-target-max-tokens #:model-target-cooldown-seconds

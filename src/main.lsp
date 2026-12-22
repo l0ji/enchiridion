@@ -491,7 +491,15 @@ When REFRESH-MODELS is T (used by ASK), refresh stale provider catalogs first."
                   (open-agent-store config)))
          (backend (when (requirement-p requirements :backend)
                     (when (or (and key (plusp (length key)))
-                              (enchiridion.llm:config-uses-routing-p config))
+                              (enchiridion.llm:config-uses-routing-p config)
+                              (let ((provider (ignore-errors (enchiridion.llm:resolve-provider config))))
+                                (and provider
+                                     (or (member (enchiridion.llm:provider-api provider)
+                                                 '(:antigravity-acp) :test #'eq)
+                                         (eq (enchiridion.llm:provider-profile provider)
+                                             :openai-chatgpt)
+                                         (enchiridion.llm:oauth-token-present-p
+                                          (enchiridion.llm:provider-id provider))))))
                       (enchiridion.llm:resolve-backend :config config :api-key key))))
          (broker (when (requirement-p requirements :agent)
                    (enchiridion.tools.broker:make-broker

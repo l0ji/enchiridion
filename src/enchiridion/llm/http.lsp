@@ -350,3 +350,118 @@ Each attempt has a wall-clock deadline; timeouts and other 4xx fail immediately.
       +http-response-limit+))
    request retries))
 
+;;;; Server-Sent Events (SSE) POST transport.
+
+(declaim (ftype (function (string function) t) parse-sse-text))
+
+(defun parse-sse-text (text on-event)
+  "Parse an entire SSE TEXT payload and invoke (ON-EVENT event-type data) for each event."
+  (let ((event-type nil)
+        (data-lines '()))
+    (flet ((flush ()
+             (when data-lines
+               (let ((payload (format nil "~{~A~^~%~}" (nreverse data-lines))))
+                 (setf data-lines '())
+                 (unless (string= payload "[DONE]")
+                   (funcall on-event (or event-type "message") payload))))
+             (setf event-type nil)))
+      (with-input-from-string (in text)
+        (loop for raw-line = (read-line in nil nil)
+              while raw-line
+              for line = (string-right-trim '(#\Return) raw-line)
+              do (cond
+                   ((zerop (length line)) (flush))
+                   ((char= (char line 0) #\:) nil)
+                   ((uiop:string-prefix-p "event:" line)
+                    (setf event-type (string-trim '(#\Space #\Tab) (subseq line 6))))
+                   ((uiop:string-prefix-p "data:" line)
+                    (let ((rest (subseq line 5)))
+                      (push (if (and (plusp (length rest)) (char= (char rest 0) #\Space))
+                                (subseq rest 1)
+                                rest)
+                            data-lines))))))
+      (flush))))
+
+(defun read-sse-byte-stream (stream on-event limit)
+  "Read UTF-8 SSE lines from binary STREAM up to LIMIT bytes, calling ON-EVENT per event."
+  (let ((total 0)
+        (event-type nil)
+        (data-lines '())
+        (line-buf (make-array 256 :element-type '(unsigned-byte 8)
+                                  :adjustable t :fill-pointer 0)))
+    (labels ((flush-event ()
+             (when data-lines
+               (let ((payload (format nil "~{~A~^~%~}" (nreverse data-lines))))
+                 (setf data-lines '())
+                 (unless (string= payload "[DONE]")
+                   (funcall on-event (or event-type "message") payload))))
+             (setf event-type nil))
+           (process-line (line)
+             (let ((trimmed (string-right-trim '(#\Return) line)))
+               (cond
+                 ((zerop (length trimmed)) (flush-event))
+                 ((char= (char trimmed 0) #\:) nil)
+                 ((uiop:string-prefix-p "event:" trimmed)
+                  (setf event-type (string-trim '(#\Space #\Tab) (subseq trimmed 6))))
+                 ((uiop:string-prefix-p "data:" trimmed)
+                  (let ((rest (subseq trimmed 5)))
+                    (push (if (and (plusp (length rest)) (char= (char rest 0) #\Space))
+                              (subseq rest 1)
+                              rest)
+                          data-lines)))))))
+      (unwind-protect
+           (loop for byte = (read-byte stream nil nil)
+                 while byte
+                 do (incf total)
+                    (when (> total limit)
+                      (error 'enchiridion.errors:transport-error
+                             :detail (format nil "HTTP SSE response exceeds ~D bytes" limit)))
+                    (if (= byte 10)
+                        (let ((line (enchiridion.compat:decode-utf8
+                                     (coerce line-buf '(vector (unsigned-byte 8))))))
+                          (setf (fill-pointer line-buf) 0)
+                          (process-line line))
+                        (vector-push-extend byte line-buf))
+                 finally
+                    (when (plusp (fill-pointer line-buf))
+                      (process-line (enchiridion.compat:decode-utf8
+                                     (coerce line-buf '(vector (unsigned-byte 8))))))
+                    (flush-event))
+        (close stream)))))
+
+(defun http-post-sse (request on-event &key (body-limit +http-response-limit+))
+  "POST REQUEST expecting text/event-stream and invoke (ON-EVENT event-type data) incrementally."
+  (let ((seconds (http-request-deadline request)))
+    (enchiridion.compat:with-deadline
+        (seconds :on-timeout
+                 (error 'enchiridion.errors:http-deadline-exceeded
+                        :detail (format nil "no reply within ~A seconds" seconds)))
+      (handler-bind
+          ((dexador.error:http-request-failed
+             (lambda (failure)
+               (setf (slot-value failure 'dexador.error::body)
+                     (bounded-response-text (dexador.error:response-body failure)
+                                            body-limit)))))
+        (multiple-value-bind (body status)
+            (funcall *http-request-function* (http-request-url request)
+                     :method :post
+                     :headers (http-request-headers request)
+                     :content (http-request-body request)
+                     :read-timeout (http-request-timeout request)
+                     :connect-timeout (http-request-timeout request)
+                     :want-stream t :force-binary t
+                     :keep-alive nil :use-connection-pool nil :max-redirects 0)
+          (when (and status (not (<= 200 status 299)))
+            (let ((text (bounded-response-text body body-limit)))
+              (error 'enchiridion.errors:transport-error
+                     :status status :detail text)))
+          (typecase body
+            (string (parse-sse-text body on-event))
+            ((vector (unsigned-byte 8))
+             (parse-sse-text (enchiridion.compat:decode-utf8 body) on-event))
+            (stream (read-sse-byte-stream body on-event body-limit))
+            (t (error 'enchiridion.errors:transport-error
+                      :detail "HTTP SSE response is not text or a binary stream"))))))))
+
+(defparameter *http-post-sse-function* #'http-post-sse
+  "SSE POST function used by streaming handlers. Bound in tests.")

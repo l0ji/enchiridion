@@ -62,6 +62,7 @@
   "Return the wire schema (:OPENAI or :ANTHROPIC) spoken by adapter id API, or NIL."
   (case api
     (:openai-chat :openai)
+    (:openai-responses :openai)
     (:anthropic-messages :anthropic)
     (:bedrock-invoke :anthropic)
     (:bedrock-messages :anthropic)
@@ -83,6 +84,7 @@
   "Return the dialect profile an adapter id implies, or NIL."
   (case api
     (:openai-chat :openai)
+    (:openai-responses :openai-responses)
     (:anthropic-messages :anthropic)
     (:bedrock-invoke :bedrock-invoke)
     (:bedrock-messages :bedrock-messages)
@@ -95,6 +97,7 @@
   "Return the adapter id implied by dialect PROFILE, falling back to +NPM-ADAPTERS+, or NIL."
   (case profile
     (:openai :openai-chat)
+    (:openai-responses :openai-responses)
     (:openai-chatgpt :openai-responses)
     (:openai-local :openai-chat)
     (:ollama :openai-chat)

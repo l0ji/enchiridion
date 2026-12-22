@@ -110,10 +110,17 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:providers
      ((:id :openai
        :name "OpenAI"
-       :profile :openai
+       :api :openai-responses
+       :profile :openai-responses
        :base-url "https://api.openai.com/v1/"
        :api-key-env "OPENAI_API_KEY"
        :model "gpt-5.6-luna")
+      (:id :openai-chatgpt
+       :name "ChatGPT Subscription (OpenAI Responses)"
+       :api :openai-responses
+       :profile :openai-chatgpt
+       :base-url "https://api.openai.com/v1/"
+       :model "gpt-6.2-sol")
       (:id :opencode
        :name "OpenCode Go"
        :profile :openai

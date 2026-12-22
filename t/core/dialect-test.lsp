@@ -574,6 +574,16 @@ overrides the default here rather than losing to it."
                         :body "temporary" :headers nil
                         :uri (quri:uri "https://example.invalid/") :method :post))
                (if (eq kind :openai) *text-reply* *anthropic-reply*)))
+           (enchiridion.llm:*http-post-sse-function*
+             (lambda (request on-event)
+               (setf post request)
+               (when (= 1 (incf calls))
+                 (error 'dexador.error:http-request-failed :status 503
+                        :body "temporary" :headers nil
+                        :uri (quri:uri "https://example.invalid/") :method :post))
+               (enchiridion.llm:parse-sse-text
+                (format nil "event: response.completed~%data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.6-luna\",\"status\":\"completed\"}}~%~%")
+                on-event)))
            (enchiridion.llm::*http-get-function*
              (lambda (url &key headers timeout)
                (setf get (list url headers timeout))

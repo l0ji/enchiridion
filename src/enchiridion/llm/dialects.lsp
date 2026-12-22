@@ -17,7 +17,9 @@
   ;; :NONE              no credential header (Ollama, LM Studio)
   ;; :AWS-SIGV4         signed by aws-sigv4.lsp
   ;; :GCP-OAUTH         bearer from gcp-oauth.lsp
+  ;; :OAUTH             bearer from oauth.lsp using OAUTH-PROVIDER
   (auth-scheme :bearer)
+  (oauth-provider nil)
   (auth-header nil)                  ; header name for :API-KEY-HEADER
   (auth-prefix "")                   ; prefix inside vendor header (e.g. "Bearer ")
   (auth-query nil)                   ; parameter name for :QUERY-PARAM
@@ -37,6 +39,7 @@
   (send-stream-options-p t)
   (reasoning-effort-field "reasoning_effort") ; field name or NIL when unsupported
   (extra-body '() :type list)        ; extra request fields merged into body
+  (siwc-p nil :type boolean)         ; Sign in with ChatGPT Responses API restrictions
 
   ;; --- response ---------------------------------------------------------
   (reasoning-field nil)              ; "reasoning_content", "reasoning", or NIL
@@ -143,7 +146,15 @@ An explicitly set NIL slot returns NIL rather than DEFAULT."
                 :version-location :body
                 :version-value "vertex-2023-10-16"
                 :model-in-body-p nil
-                :models-path nil)))
+                :models-path nil))
+    (:openai-responses . (:auth-scheme :bearer
+                          :chat-path "responses"
+                          :models-path "models"))
+    (:openai-chatgpt . (:auth-scheme :oauth
+                        :oauth-provider :openai-chatgpt
+                        :chat-path "responses"
+                        :models-path "models"
+                        :siwc-p t)))
   "Quirk profile to the fields it overrides. Everything absent is generic.")
 
 (declaim (ftype (function (t) t) dialect-profile-plist))

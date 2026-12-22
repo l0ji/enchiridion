@@ -46,6 +46,8 @@
      (:file "catalog-test")
      (:file "provider-test")
      (:file "router-test")
+     (:file "oauth-test")
+     (:file "openai-responses-test")
      (:file "aws-sigv4-test")
      (:file "bedrock-test")
      (:file "gcp-oauth-test")

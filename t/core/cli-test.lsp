@@ -16,7 +16,7 @@
 (defparameter +plan-commands+
   '("init" "ask" "check" "skills" "tools" "blocks" "persona" "operator" "world"
     "memory" "forget" "sessions" "journey" "undo" "usage" "budget" "tasks"
-    "secrets"
+    "auth" "secrets"
     "providers" "version" "help" "bootstrap" "doctor" "health" "pause" "resume" "reload"
     "channels" "heartbeat" "chat" "serve")
   "The commands in table order.")

@@ -177,3 +177,24 @@
                  (ok (enchiridion.errors:rate-limit-quota-exhausted-p caught))))
           (enchiridion.llm:acp-close conn)
           (ignore-errors (delete-file script-path)))))))
+
+(deftest acp-permission-allowlist-handles-direct-and-call-mcp-tool
+  (testing "allows bridge tools and call_mcp_tool targeting enchiridion-bridge, denies built-ins"
+    (let ((conn (enchiridion.llm:acp-backend)))
+      (setf (gethash "enchiridion_ping" (enchiridion.llm::acp-connection-session-allowed-tools conn)) t
+            (gethash "mcp_enchiridion-bridge_enchiridion_ping"
+                     (enchiridion.llm::acp-connection-session-allowed-tools conn)) t)
+      (flet ((req (name &optional raw-input)
+               (let ((p (make-hash-table :test #'equal))
+                     (tc (make-hash-table :test #'equal)))
+                 (setf (gethash "name" tc) name)
+                 (when raw-input (setf (gethash "rawInput" tc) raw-input))
+                 (setf (gethash "toolCall" p) tc)
+                 p)))
+        (ok (enchiridion.llm::acp-permission-allowed-p
+             conn (req "mcp_enchiridion-bridge_enchiridion_ping")))
+        (let ((ri (make-hash-table :test #'equal)))
+          (setf (gethash "ServerName" ri) "enchiridion-bridge"
+                (gethash "ToolName" ri) "enchiridion_ping")
+          (ok (enchiridion.llm::acp-permission-allowed-p conn (req "call_mcp_tool" ri))))
+        (ng (enchiridion.llm::acp-permission-allowed-p conn (req "run_command")))))))

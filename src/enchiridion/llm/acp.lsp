@@ -270,17 +270,45 @@
 ;;;; Incoming agent requests & dedicated single stdout reader thread.
 
 (defun acp-permission-allowed-p (conn params)
-  "Return T only when PARAMS explicitly targets a registered bridge tool and the run is not cancelled."
+  "Return T only when PARAMS explicitly targets a registered bridge/MCP tool and the run is not cancelled."
   (let ((run (acp-connection-active-run conn)))
     (when (and run (acp-prompt-run-cancelled-p run))
       (return-from acp-permission-allowed-p nil)))
   (let* ((tc (and (hash-table-p params) (gethash "toolCall" params)))
+         (raw-input (and (hash-table-p tc) (or (gethash "rawInput" tc) (gethash "args" tc))))
          (raw-name (and (hash-table-p tc)
                         (or (gethash "name" tc)
-                            (let ((raw-input (gethash "rawInput" tc)))
-                              (and (hash-table-p raw-input) (gethash "name" raw-input)))))))
-    (and (stringp raw-name)
-         (not (null (gethash raw-name (acp-connection-session-allowed-tools conn)))))))
+                            (and (hash-table-p raw-input) (gethash "name" raw-input)))))
+         (allowed (acp-connection-session-allowed-tools conn)))
+    (cond
+      ((and (stringp raw-name) (gethash raw-name allowed)) t)
+      ;; agy also invokes MCP tools via its call_mcp_tool dispatcher.
+      ((and (stringp raw-name)
+            (string-equal raw-name "call_mcp_tool")
+            (hash-table-p raw-input))
+       (let ((srv (or (gethash "ServerName" raw-input)
+                      (gethash "serverName" raw-input)
+                      (gethash "server_name" raw-input)
+                      (gethash "server" raw-input)))
+             (tname (or (gethash "ToolName" raw-input)
+                        (gethash "toolName" raw-input)
+                        (gethash "tool_name" raw-input)
+                        (gethash "tool" raw-input))))
+         (not (null (or (and (stringp srv)
+                             (or (string= srv "enchiridion-bridge")
+                                 (some (lambda (s)
+                                         (and (listp s) (equal srv (getf s :name))))
+                                       (acp-connection-mcp-servers conn))))
+                        (and (stringp tname) (gethash tname allowed)))))))
+      ;; Direct mcp_<configured-server>_* calls for operator-configured external MCP servers.
+      ((and (stringp raw-name)
+            (some (lambda (s)
+                    (let ((sname (and (listp s) (getf s :name))))
+                      (and (stringp sname) (plusp (length sname))
+                           (uiop:string-prefix-p (format nil "mcp_~A_" sname) raw-name))))
+                  (acp-connection-mcp-servers conn)))
+       t)
+      (t nil))))
 
 (defun acp-handle-incoming-request (conn msg)
   "Handle a JSON-RPC request initiated by the ACP agent (permissions or unsupported methods)."
@@ -304,6 +332,13 @@
                                        (search "allow" kind)
                                        (search "reject" kind)))
                           (setf chosen-id oid)))))
+         (unless allow-p
+           (let ((tc (and (hash-table-p params) (gethash "toolCall" params))))
+             (enchiridion.log:log-warn
+              :llm "ACP denied permission for toolCall name=~S title=~S kind=~S"
+              (and (hash-table-p tc) (gethash "name" tc))
+              (and (hash-table-p tc) (gethash "title" tc))
+              (and (hash-table-p tc) (gethash "kind" tc)))))
          (let ((res (make-hash-table :test #'equal))
                (outcome (make-hash-table :test #'equal)))
            (if chosen-id

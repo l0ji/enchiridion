@@ -13,6 +13,8 @@
  :authorize-url "https://auth.openai.com/api/accounts/authorize"
  :token-url "https://auth.openai.com/api/accounts/oauth/token"
  :client-id "dynamic_agent_client"
+ :dynamic-registration-p t
+ :agent-name-hint "Enchiridion"
  :resource "https://api.openai.com/v1"
  :scopes '("openid" "profile" "email" "offline_access"
            "resource.invoke" "chatgpt.tokens.use.direct")

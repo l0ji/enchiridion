@@ -21,6 +21,8 @@
   (scopes '() :type list)
   (resource nil :type (or null string))
   (redirect-uri "http://127.0.0.1:1455/auth/callback" :type string)
+  (dynamic-registration-p nil :type boolean)
+  (agent-name-hint nil :type (or null string))
   (extra-auth-params '() :type list)
   (extra-token-params '() :type list)
   (login-hook nil :type (or null function))
@@ -115,15 +117,54 @@
                   append (list (quri:url-encode (princ-to-string k))
                                (quri:url-encode (princ-to-string v))))))
 
-(defun oauth-authorize-url (spec &key state code-challenge redirect-uri)
+(defun generate-uuid-v4-urn ()
+  "Return a random RFC 4122 UUID v4 URN (urn:uuid:xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx)."
+  (let ((b (make-array 16 :element-type '(unsigned-byte 8))))
+    (dotimes (i 16) (setf (aref b i) (random 256)))
+    (setf (aref b 6) (logior #x40 (logand #x0f (aref b 6)))
+          (aref b 8) (logior #x80 (logand #x3f (aref b 8))))
+    (format nil "urn:uuid:~(~2,'0x~2,'0x~2,'0x~2,'0x-~2,'0x~2,'0x-~2,'0x~2,'0x-~2,'0x~2,'0x-~2,'0x~2,'0x~2,'0x~2,'0x~2,'0x~2,'0x~)"
+            (aref b 0) (aref b 1) (aref b 2) (aref b 3)
+            (aref b 4) (aref b 5) (aref b 6) (aref b 7)
+            (aref b 8) (aref b 9) (aref b 10) (aref b 11)
+            (aref b 12) (aref b 13) (aref b 14) (aref b 15))))
+
+(defun oauth-host-id ()
+  "Return a stable urn:uuid:<v4> host identifier for dynamic OAuth registration, persisted next to the token store."
+  (let* ((store (oauth-store-path))
+         (host-file (make-pathname :name "oauth-host-id" :type "txt" :defaults store)))
+    (or (when (probe-file host-file)
+          (let ((s (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                (uiop:read-file-string host-file :external-format :utf-8))))
+            (when (uiop:string-prefix-p "urn:" s) s)))
+        (let ((id (generate-uuid-v4-urn)))
+          (ignore-errors
+            (ensure-directories-exist (uiop:pathname-directory-pathname host-file))
+            (with-open-file (out host-file :direction :output :if-exists :supersede
+                                           :external-format :utf-8)
+              (write-line id out))
+            (enchiridion.compat:set-file-mode host-file #o600))
+          id))))
+
+(defun oauth-authorize-url (spec &key state nonce code-challenge redirect-uri
+                                      client-id host-id)
   "Build the authorization URL for OAUTH-PROVIDER SPEC."
   (let* ((uri (or redirect-uri (oauth-provider-redirect-uri spec)))
+         (cid (or client-id (oauth-provider-client-id spec)))
+         (initial-dynamic-p (and (oauth-provider-dynamic-registration-p spec)
+                                 (string= cid (oauth-provider-client-id spec))))
          (params (append
                   (list (cons "response_type" "code")
-                        (cons "client_id" (oauth-provider-client-id spec))
+                        (cons "client_id" cid)
                         (cons "redirect_uri" uri)
                         (cons "scope" (format nil "~{~A~^ ~}" (oauth-provider-scopes spec)))
                         (cons "state" state))
+                  (when nonce
+                    (list (cons "nonce" nonce)))
+                  (when (oauth-provider-dynamic-registration-p spec)
+                    (list (cons "ext_agent_host_id" (or host-id (oauth-host-id)))))
+                  (when (and initial-dynamic-p (oauth-provider-agent-name-hint spec))
+                    (list (cons "agent_name_hint" (oauth-provider-agent-name-hint spec))))
                   (when code-challenge
                     (list (cons "code_challenge" code-challenge)
                           (cons "code_challenge_method" "S256")))
@@ -267,12 +308,13 @@
           :client-id client-id
           :token-type token-type)))
 
-(defun oauth-exchange-code (spec code &key code-verifier redirect-uri)
+(defun oauth-exchange-code (spec code &key code-verifier redirect-uri client-id)
   "Exchange authorization CODE at SPEC's token endpoint and return a token plist."
   (let* ((now (funcall *oauth-clock*))
+         (cid (or client-id (oauth-provider-client-id spec)))
          (params (append
                   (list (cons "grant_type" "authorization_code")
-                        (cons "client_id" (oauth-provider-client-id spec))
+                        (cons "client_id" cid)
                         (cons "code" code)
                         (cons "redirect_uri" (or redirect-uri (oauth-provider-redirect-uri spec))))
                   (when code-verifier
@@ -287,7 +329,7 @@
                                   (cons :accept "application/json"))
                    :timeout 30))
          (reply (post-with-retries *http-post-function* request 1)))
-    (parse-oauth-token-response reply now :fallback-client-id (oauth-provider-client-id spec))))
+    (parse-oauth-token-response reply now :fallback-client-id cid)))
 
 (defun oauth-refresh-token (spec refresh-token &key client-id)
   "Refresh an access token using REFRESH-TOKEN at SPEC's token endpoint."
@@ -383,13 +425,14 @@
     (values host port path)))
 
 (defun extract-callback-code-and-state (callback-url)
-  "Extract (VALUES CODE STATE ERROR-TEXT) from a callback URL query string."
+  "Extract (VALUES CODE STATE ERROR-TEXT CLIENT-ID) from a callback URL query string."
   (let* ((uri (quri:uri callback-url))
          (params (quri:uri-query-params uri)))
     (values (cdr (assoc "code" params :test #'string=))
             (cdr (assoc "state" params :test #'string=))
             (or (cdr (assoc "error_description" params :test #'string=))
-                (cdr (assoc "error" params :test #'string=))))))
+                (cdr (assoc "error" params :test #'string=)))
+            (cdr (assoc "client_id" params :test #'string=)))))
 
 (defun oauth-login (provider-id &key (timeout-seconds 300) manual-callback-url)
   "Run the interactive login flow for OAuth PROVIDER-ID and persist the token."
@@ -410,9 +453,21 @@
       (:pkce-loopback
        (multiple-value-bind (verifier challenge) (generate-pkce-pair)
          (let* ((state (oauth-random-token 24))
-                (auth-url (oauth-authorize-url spec :state state :code-challenge challenge)))
+                (nonce (oauth-random-token 24))
+                (existing (oauth-load-token (oauth-provider-id spec)))
+                (saved-cid (and existing (getf existing :client-id)))
+                (initial-cid (if (and (stringp saved-cid)
+                                      (plusp (length saved-cid))
+                                      (not (string= saved-cid (oauth-provider-client-id spec))))
+                                 saved-cid
+                                 (oauth-provider-client-id spec)))
+                (auth-url (oauth-authorize-url spec
+                                               :state state
+                                               :nonce nonce
+                                               :code-challenge challenge
+                                               :client-id initial-cid)))
            (when manual-callback-url
-             (multiple-value-bind (code cb-state cb-err)
+             (multiple-value-bind (code cb-state cb-err cb-cid)
                  (extract-callback-code-and-state manual-callback-url)
                (when cb-err
                  (error 'enchiridion.errors:backend-error :backend "oauth" :detail cb-err))
@@ -421,7 +476,9 @@
                         :backend "oauth" :detail "Callback URL missing code or state mismatch."))
                (return-from oauth-login
                  (oauth-save-token (oauth-provider-id spec)
-                                   (oauth-exchange-code spec code :code-verifier verifier)))))
+                                   (oauth-exchange-code spec code
+                                                        :code-verifier verifier
+                                                        :client-id (or cb-cid initial-cid))))))
            (multiple-value-bind (host port cb-path)
                (parse-redirect-port-and-path (oauth-provider-redirect-uri spec))
              (let* ((lock (bordeaux-threads:make-lock "oauth-callback"))
@@ -437,10 +494,12 @@
                           (if (string= script cb-path)
                               (let ((code (hunchentoot:get-parameter "code"))
                                     (cb-state (hunchentoot:get-parameter "state"))
+                                    (cb-cid (hunchentoot:get-parameter "client_id"))
                                     (cb-err (or (hunchentoot:get-parameter "error_description")
                                                 (hunchentoot:get-parameter "error"))))
                                 (bordeaux-threads:with-lock-held (lock)
-                                  (setf result (list :code code :state cb-state :error cb-err))
+                                  (setf result (list :code code :state cb-state
+                                                     :client-id cb-cid :error cb-err))
                                   (bordeaux-threads:condition-notify cv))
                                 (setf (hunchentoot:content-type*) "text/plain; charset=utf-8")
                                 (if cb-err
@@ -455,10 +514,28 @@
                    (hunchentoot:start acceptor)
                    (unwind-protect
                         (progn
-                          (format t "~&Open this URL in your browser to sign in to ~A:~%~%  ~A~%~%Waiting up to ~Ds on ~A...~%"
+                          (format t "~&Open this URL in your browser to sign in to ~A:~%~%  ~A~%~%Waiting up to ~Ds on ~A~%Or paste the redirected callback URL here and press Enter: "
                                   (oauth-provider-name spec) auth-url timeout-seconds
                                   (oauth-provider-redirect-uri spec))
                           (finish-output)
+                          (let ((stdin *standard-input*))
+                            (bordeaux-threads:make-thread
+                             (lambda ()
+                               (handler-case
+                                   (loop for line = (read-line stdin nil nil)
+                                         while line
+                                         for trimmed = (string-trim '(#\Space #\Tab #\Newline #\Return #\' #\") line)
+                                         when (search "code=" trimmed)
+                                           do (multiple-value-bind (code cb-state cb-err cb-cid)
+                                                  (extract-callback-code-and-state trimmed)
+                                                (bordeaux-threads:with-lock-held (lock)
+                                                  (unless result
+                                                    (setf result (list :code code :state cb-state
+                                                                       :client-id cb-cid :error cb-err))
+                                                    (bordeaux-threads:condition-notify cv))))
+                                              (return))
+                                 (error () nil)))
+                             :name "oauth-stdin-callback"))
                           (let ((deadline (+ (get-universal-time) timeout-seconds)))
                             (bordeaux-threads:with-lock-held (lock)
                               (loop until (or result (>= (get-universal-time) deadline))
@@ -475,9 +552,17 @@
                               (string= state (or (getf result :state) "")))
                    (error 'enchiridion.errors:backend-error
                           :backend "oauth" :detail "OAuth callback state mismatch or missing code."))
-                 (oauth-save-token
-                  (oauth-provider-id spec)
-                  (oauth-exchange-code spec (getf result :code) :code-verifier verifier)))))))))))
+                 (let ((issued-cid (or (getf result :client-id) initial-cid)))
+                   (when (and (oauth-provider-dynamic-registration-p spec)
+                              (string= issued-cid (oauth-provider-client-id spec)))
+                     (error 'enchiridion.errors:backend-error
+                            :backend "oauth"
+                            :detail "Dynamic registration callback did not return an issued client_id."))
+                   (oauth-save-token
+                    (oauth-provider-id spec)
+                    (oauth-exchange-code spec (getf result :code)
+                                         :code-verifier verifier
+                                         :client-id issued-cid))))))))))))
 
 ;;;; Register generic :OAUTH signer for AUTH-APPLY.
 

@@ -15,10 +15,14 @@
       (ng (find #\= challenge)))
     (let* ((spec (enchiridion.llm:find-oauth-provider :openai-chatgpt))
            (url (enchiridion.llm:oauth-authorize-url
-                 spec :state "st123" :code-challenge "ch456")))
+                 spec :state "st123" :nonce "n789" :code-challenge "ch456"
+                      :host-id "host-abc")))
       (ok spec)
       (ok (search "https://auth.openai.com/api/accounts/authorize?" url))
       (ok (search "client_id=dynamic_agent_client" url))
+      (ok (search "ext_agent_host_id=host-abc" url))
+      (ok (search "agent_name_hint=Enchiridion" url))
+      (ok (search "nonce=n789" url))
       (ok (search "code_challenge=ch456" url))
       (ok (search "code_challenge_method=S256" url))
       (ok (search "chatgpt.tokens.use.direct" url))

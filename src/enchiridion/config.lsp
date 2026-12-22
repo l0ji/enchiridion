@@ -138,7 +138,7 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
       (:id :antigravity
        :name "Google Antigravity (ACP)"
        :api :antigravity-acp
-       :model "gemini-3-pro")))
+       :model "gemini-4-neon")))
 
     ;; Runtime provider catalog and daily cache TTLs.
     (:providers-url "https://models.dev/api.json")

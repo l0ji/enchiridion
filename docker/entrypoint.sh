@@ -170,6 +170,15 @@ if [ ! -e "$AGENT_GITCONFIG" ]; then
 fi
 [ -f "$AGENT_GITCONFIG" ] || fail "agent .gitconfig must be a regular file"
 
+# Root-only persistent auth directory for OAuth tokens and Antigravity CLI state.
+AUTH_DIR="$STATE_DIR/auth"
+mkdir -p "$AUTH_DIR/antigravity-cli" "$AUTH_DIR/.gemini" /root/.local/share
+chown -R 0:0 "$AUTH_DIR"
+chmod 700 "$AUTH_DIR" "$AUTH_DIR/antigravity-cli" "$AUTH_DIR/.gemini"
+ln -sfn "$AUTH_DIR/antigravity-cli" /root/.local/share/antigravity-cli
+ln -sfn "$AUTH_DIR/.gemini" /root/.gemini
+export ENCHIRIDION_OAUTH_STORE="$AUTH_DIR/oauth-tokens.json"
+
 # The agent writes only its own state subdirectories
 export ENCHIRIDION_HOME="$STATE_DIR"
 export PATH=/usr/local/bin:/usr/bin:/bin

@@ -89,6 +89,15 @@ RUN set -eux; \
 
 FROM base AS runtime
 
+# Install Google Antigravity CLI (agy) for :antigravity ACP support.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl bash unzip libstdc++6 \
+ && curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh \
+ && bash /tmp/agy-install.sh \
+ && rm -f /tmp/agy-install.sh \
+ && ln -sf /root/.local/bin/agy /usr/local/bin/agy \
+ && rm -rf /var/lib/apt/lists/*
+
 COPY --from=build /opt/quicklisp /opt/quicklisp
 COPY --from=build /opt/enchiridion /opt/enchiridion
 COPY --from=build /opt/enchiridion-cache /opt/enchiridion-cache

@@ -1,0 +1,180 @@
+;;;; client.lsp --- Generic MCP client (stdio and Streamable HTTP) + ACP server formatting.
+
+(in-package #:enchiridion.mcp)
+
+(defstruct (mcp-client (:constructor %make-mcp-client))
+  (name "" :type string)
+  (transport :http :type keyword)     ; :HTTP or :STDIO
+  (url nil :type (or null string))
+  (headers '() :type list)
+  (command nil :type (or null string))
+  (args '() :type list)
+  (env '() :type list)
+  (process nil :type t)
+  (next-id 0 :type (integer 0 *))
+  (lock (bordeaux-threads:make-lock "enchiridion-mcp-client")))
+
+(defun make-mcp-client (&key name (transport :http) url headers command args env)
+  "Construct an MCP-CLIENT for either :HTTP (Streamable HTTP) or :STDIO."
+  (%make-mcp-client :name (or name "mcp")
+                    :transport transport
+                    :url url
+                    :headers headers
+                    :command command
+                    :args args
+                    :env env))
+
+(defun next-mcp-rpc-id (client)
+  (incf (mcp-client-next-id client)))
+
+(defun mcp-client-rpc-http (client method &optional params)
+  "Send one JSON-RPC request to CLIENT's Streamable HTTP endpoint and return its result."
+  (let* ((id (next-mcp-rpc-id client))
+         (body (make-jsonrpc-request id method params))
+         (headers (append (list (cons :content-type "application/json")
+                                (cons :accept "application/json, text/event-stream"))
+                          (mcp-client-headers client)))
+         (reply (dexador:post (mcp-client-url client)
+                              :headers headers
+                              :content body
+                              :read-timeout 60
+                              :connect-timeout 15))
+         (msg (parse-jsonrpc-message reply)))
+    (unless msg
+      (error 'enchiridion.errors:backend-error
+             :backend (mcp-client-name client)
+             :detail "MCP HTTP server returned invalid JSON-RPC response."))
+    (when (eq (jsonrpc-message-kind msg) :error)
+      (let ((err (gethash "error" msg)))
+        (error 'enchiridion.errors:backend-error
+               :backend (mcp-client-name client)
+               :detail (or (and (hash-table-p err) (gethash "message" err))
+                           "MCP tool error"))))
+    (gethash "result" msg)))
+
+(defun mcp-client-ensure-stdio (client)
+  "Start CLIENT's stdio MCP subprocess if not already running."
+  (unless (and (mcp-client-process client)
+               (uiop:process-alive-p (mcp-client-process client)))
+    (setf (mcp-client-process client)
+          (uiop:launch-program (cons (mcp-client-command client) (mcp-client-args client))
+                               :input :stream
+                               :output :stream
+                               :error-output :stream)))
+  (mcp-client-process client))
+
+(defun mcp-client-rpc-stdio (client method &optional params)
+  "Send one newline-delimited JSON-RPC request over stdio and wait for matching response."
+  (let* ((proc (mcp-client-ensure-stdio client))
+         (in (uiop:process-info-input proc))
+         (out (uiop:process-info-output proc))
+         (id (next-mcp-rpc-id client)))
+    (write-line (make-jsonrpc-request id method params) in)
+    (finish-output in)
+    (loop for line = (read-line out nil nil)
+          while line
+          for msg = (parse-jsonrpc-message line)
+          when (and msg (equal (gethash "id" msg) id))
+            do (when (eq (jsonrpc-message-kind msg) :error)
+                 (let ((err (gethash "error" msg)))
+                   (error 'enchiridion.errors:backend-error
+                          :backend (mcp-client-name client)
+                          :detail (or (and (hash-table-p err) (gethash "message" err))
+                                      "MCP stdio error"))))
+               (return (gethash "result" msg))
+          finally (error 'enchiridion.errors:transport-error
+                         :detail (format nil "MCP stdio server ~A closed stdout."
+                                         (mcp-client-name client))))))
+
+(defun mcp-client-rpc (client method &optional params)
+  "Execute one JSON-RPC call against CLIENT under its lock."
+  (bordeaux-threads:with-lock-held ((mcp-client-lock client))
+    (ecase (mcp-client-transport client)
+      (:http (mcp-client-rpc-http client method params))
+      (:stdio (mcp-client-rpc-stdio client method params)))))
+
+(defun mcp-client-initialize (client)
+  "Perform the MCP initialize handshake on CLIENT."
+  (let ((params (make-hash-table :test #'equal))
+        (caps (make-hash-table :test #'equal))
+        (info (make-hash-table :test #'equal)))
+    (setf (gethash "name" info) "enchiridion"
+          (gethash "version" info) "0.1.0"
+          (gethash "protocolVersion" params) +mcp-protocol-version+
+          (gethash "capabilities" params) caps
+          (gethash "clientInfo" params) info)
+    (mcp-client-rpc client "initialize" params)))
+
+(defun mcp-client-list-tools (client)
+  "Return a list of tool hash-tables from CLIENT via tools/list."
+  (let* ((res (mcp-client-rpc client "tools/list" (make-hash-table :test #'equal)))
+         (tools (and (hash-table-p res) (gethash "tools" res))))
+    (if (vectorp tools) (coerce tools 'list) '())))
+
+(defun mcp-client-call-tool (client tool-name arguments)
+  "Invoke TOOL-NAME on CLIENT with ARGUMENTS (hash-table or JSON string) and return (VALUES TEXT IS-ERROR-P)."
+  (let ((params (make-hash-table :test #'equal))
+        (args (cond
+                ((hash-table-p arguments) arguments)
+                ((and (stringp arguments) (plusp (length arguments)))
+                 (handler-case (com.inuoe.jzon:parse arguments)
+                   (error () (make-hash-table :test #'equal))))
+                (t (make-hash-table :test #'equal)))))
+    (setf (gethash "name" params) tool-name
+          (gethash "arguments" params) args)
+    (let* ((res (mcp-client-rpc client "tools/call" params))
+           (content (and (hash-table-p res) (gethash "content" res)))
+           (err-p (and (hash-table-p res) (gethash "isError" res)))
+           (parts (when (vectorp content)
+                    (loop for item across content
+                          when (and (hash-table-p item) (stringp (gethash "text" item)))
+                            collect (gethash "text" item)))))
+      (values (format nil "~{~A~^~%~}" parts) (not (null err-p))))))
+
+(defun mcp-client-close (client)
+  "Terminate CLIENT's stdio subprocess if running."
+  (when (and client (mcp-client-process client))
+    (ignore-errors (uiop:terminate-process (mcp-client-process client)))
+    (setf (mcp-client-process client) nil))
+  t)
+
+;;;; Formatting MCP server specs for ACP session/new.params.mcpServers.
+
+(defun mcp-server-spec->acp-entry (spec)
+  "Convert a config :mcp-servers plist or MCP-SERVER struct into an ACP mcpServers hash-table."
+  (let ((entry (make-hash-table :test #'equal)))
+    (cond
+      ((mcp-server-p spec)
+       (let ((hdr (make-hash-table :test #'equal)))
+         (setf (gethash "name" hdr) "Authorization"
+               (gethash "value" hdr) (format nil "Bearer ~A" (mcp-server-token spec))
+               (gethash "type" entry) "http"
+               (gethash "name" entry) (mcp-server-name spec)
+               (gethash "url" entry) (mcp-server-url spec)
+               (gethash "headers" entry) (vector hdr))))
+      ((listp spec)
+       (let ((name (or (getf spec :name) "mcp"))
+             (url (getf spec :url))
+             (command (getf spec :command)))
+         (setf (gethash "name" entry) name)
+         (cond
+           (url
+            (setf (gethash "type" entry) "http"
+                  (gethash "url" entry) url)
+            (let ((hdrs (loop for (k . v) in (getf spec :headers)
+                              collect (let ((h (make-hash-table :test #'equal)))
+                                        (setf (gethash "name" h) (princ-to-string k)
+                                              (gethash "value" h) (princ-to-string v))
+                                        h))))
+              (setf (gethash "headers" entry) (coerce hdrs 'vector))))
+           (command
+            (setf (gethash "command" entry) command
+                  (gethash "args" entry) (coerce (or (getf spec :args) '()) 'vector)
+                  (gethash "env" entry)
+                  (coerce (loop for (k . v) in (getf spec :env)
+                                collect (let ((e (make-hash-table :test #'equal)))
+                                          (setf (gethash "name" e) (princ-to-string k)
+                                                (gethash "value" e) (princ-to-string v))
+                                          e))
+                          'vector)))))))
+    entry))

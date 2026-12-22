@@ -99,6 +99,27 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
   (:use #:cl)
   (:export #:enabled-p #:invoke #:shutdown #:definition))
 
+(defpackage #:enchiridion.mcp
+  (:use #:cl)
+  (:export
+   ;; Shared JSON-RPC 2.0 codec (MCP & ACP).
+   #:make-jsonrpc-request #:make-jsonrpc-notification
+   #:make-jsonrpc-result #:make-jsonrpc-error
+   #:parse-jsonrpc-message #:jsonrpc-message-kind
+   ;; Generic Streamable HTTP MCP server (direct + suspended/yielding modes).
+   #:mcp-server #:mcp-server-p #:mcp-server-name #:mcp-server-url #:mcp-server-token
+   #:mcp-server-port #:mcp-server-mode
+   #:start-mcp-server #:stop-mcp-server #:handle-mcp-jsonrpc-body
+   #:parked-tool-call #:parked-tool-call-id #:parked-tool-call-name
+   #:parked-tool-call-arguments
+   #:take-pending-tool-calls #:has-parked-tool-call-p
+   #:resolve-parked-tool-call #:abort-all-parked-calls
+   ;; Generic MCP client (HTTP + stdio) and ACP mcpServers formatting.
+   #:mcp-client #:make-mcp-client #:mcp-client-initialize
+   #:mcp-client-list-tools #:mcp-client-call-tool #:mcp-client-close
+   #:mcp-server-spec->acp-entry)
+  (:documentation "Generic Model Context Protocol (MCP) server, client, and shared JSON-RPC 2.0 codec."))
+
 (defpackage #:enchiridion.llm
   (:use #:cl)
   (:export
@@ -155,7 +176,9 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
    #:read-catalog-file #:refresh-catalog #:catalog-providers
    #:provider-models #:resolve-provider #:list-providers #:provider-from-base-url
    ;; Backends and multi-model strict-failover router.
-   #:openai-backend #:openai-responses-backend #:anthropic-backend
+   #:openai-backend #:openai-responses-backend #:anthropic-backend #:acp-backend #:acp-close
+   #:parse-agy-usage-json #:parse-rfc3339-utc #:antigravity-proactive-quota-check
+   #:*agy-usage-runner* #:*agy-usage-cache* #:acp-quota-error-p
    #:responses-completion-request #:make-responses-sse-state
    #:responses-sse-consume-event #:responses-sse-finalize
    #:resolve-backend #:resolve-provider-backend

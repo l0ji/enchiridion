@@ -178,7 +178,7 @@ answered rather than refused."
 (deftest the-shipped-rows-are-the-three-the-build-promises ()
   (with-empty-catalog
     (let ((rows (enchiridion.llm::provider-rows '())))
-      (ok (equal '(:openai :openai-chatgpt :opencode :anthropic)
+      (ok (equal '(:openai :openai-chatgpt :opencode :anthropic :antigravity)
                  (mapcar #'enchiridion.llm:provider-id rows)))
       (let ((openai (find :openai rows :key #'enchiridion.llm:provider-id)))
         (ok (search "api.openai.com" (enchiridion.llm:provider-base-url openai)))

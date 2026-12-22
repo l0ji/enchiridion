@@ -48,6 +48,7 @@
      (:file "router-test")
      (:file "oauth-test")
      (:file "openai-responses-test")
+     (:file "mcp-acp-test")
      (:file "aws-sigv4-test")
      (:file "bedrock-test")
      (:file "gcp-oauth-test")

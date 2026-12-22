@@ -105,6 +105,8 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:max-tokens 4096)
     ;; Default cooldown in seconds after a rate-limit/quota failure when rotating models.
     (:rotation-cooldown-seconds 300)
+    ;; External MCP servers (list of plists with :name and either :url or :command/:args).
+    (:mcp-servers nil)
 
     ;; Built-in provider rows for offline/uncached operation; same shape as operator overrides.
     (:providers
@@ -132,7 +134,11 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
        :profile :anthropic
        :base-url "https://api.anthropic.com/"
        :api-key-env "ANTHROPIC_API_KEY"
-       :model "claude-sonnet-5-5")))
+       :model "claude-sonnet-5-5")
+      (:id :antigravity
+       :name "Google Antigravity (ACP)"
+       :api :antigravity-acp
+       :model "gemini-3-pro")))
 
     ;; Runtime provider catalog and daily cache TTLs.
     (:providers-url "https://models.dev/api.json")

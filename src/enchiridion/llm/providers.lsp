@@ -313,7 +313,8 @@ Sets :source to :config or :shipped."
 
 (defparameter +provider-option-keys+
   '(:max-tokens :models-ttl-seconds :region :project :location
-    :cache-p :cache-ttl :betas :timeout :retries)
+    :cache-p :cache-ttl :betas :timeout :retries
+    :command :args :cwd :mcp-servers)
   "Row and configuration keys copied into a provider's options plist.")
 
 (declaim (ftype (function (t) (or null string)) expandable-endpoint))

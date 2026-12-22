@@ -46,6 +46,13 @@
        (:file "log")
        (:file "media")
        (:file "media-history")
+       (:module "mcp"
+        :serial t
+        :default-component-class "cl-source-file.lsp"
+        :components
+        ((:file "jsonrpc")
+         (:file "server")
+         (:file "client")))
        (:module "llm"
         :serial t
         :default-component-class "cl-source-file.lsp"
@@ -77,7 +84,8 @@
          ;; The runtime catalog and the provider table that consumes it.
          (:file "catalog")
          (:file "providers")
-         (:file "router")))
+         (:file "router")
+         (:file "acp")))
        (:module "memory"
         :serial t
         :default-component-class "cl-source-file.lsp"

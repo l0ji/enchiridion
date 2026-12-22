@@ -380,9 +380,18 @@
                                       (if is-err
                                           (setf (acp-prompt-run-error-message run) emsg
                                                 (acp-prompt-run-error-code run) (and (integerp ecode) ecode))
-                                          (setf (acp-prompt-run-stop-reason run)
-                                                (or (and (hash-table-p res) (gethash "stopReason" res))
-                                                    "end_turn")))
+                                          (progn
+                                            (setf (acp-prompt-run-stop-reason run)
+                                                  (or (and (hash-table-p res) (gethash "stopReason" res))
+                                                      "end_turn"))
+                                            (let ((usage (and (hash-table-p res) (gethash "usage" res))))
+                                              (when (hash-table-p usage)
+                                                (let ((in-tok (gethash "inputTokens" usage))
+                                                      (out-tok (gethash "outputTokens" usage)))
+                                                  (when (and (integerp in-tok) (>= in-tok 0))
+                                                    (setf (acp-prompt-run-input-tokens run) in-tok))
+                                                  (when (and (integerp out-tok) (>= out-tok 0))
+                                                    (setf (acp-prompt-run-output-tokens run) out-tok)))))))
                                       (setf (acp-prompt-run-done-p run) t)
                                       (bordeaux-threads:condition-notify (acp-prompt-run-cv run))))
                                    (t
@@ -636,9 +645,11 @@
         (dolist (tool tools)
           (let ((tname (acp-tool-name tool)))
             (when (plusp (length tname))
-              (setf (gethash (concatenate 'string "enchiridion_" tname)
-                             (acp-connection-session-allowed-tools conn))
-                    t)))))
+              (let ((prefixed (concatenate 'string "enchiridion_" tname)))
+                (setf (gethash prefixed (acp-connection-session-allowed-tools conn)) t
+                      (gethash (concatenate 'string "mcp_enchiridion-bridge_" prefixed)
+                               (acp-connection-session-allowed-tools conn))
+                      t))))))
       (let ((params (make-hash-table :test #'equal))
             (mcp-list '())
             (eager-names '())

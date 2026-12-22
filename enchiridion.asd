@@ -73,7 +73,8 @@
          (:file "vertex")
          ;; The runtime catalog and the provider table that consumes it.
          (:file "catalog")
-         (:file "providers")))
+         (:file "providers")
+         (:file "router")))
        (:module "memory"
         :serial t
         :default-component-class "cl-source-file.lsp"

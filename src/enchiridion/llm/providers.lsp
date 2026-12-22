@@ -95,6 +95,7 @@
   "Return the adapter id implied by dialect PROFILE, falling back to +NPM-ADAPTERS+, or NIL."
   (case profile
     (:openai :openai-chat)
+    (:openai-chatgpt :openai-responses)
     (:openai-local :openai-chat)
     (:ollama :openai-chat)
     (:deepseek :openai-chat)
@@ -562,15 +563,16 @@ Refreshes catalog once on miss only when REFRESH is true and :offline is false."
             (error 'enchiridion.errors:configuration-error
                    :key :provider
                    :detail (format nil "There is no provider called ~A. Run `enchiridion providers refresh` to fetch the catalog, or add a row for it under :providers in config.lsp." wanted)))
-          (%provider-from-row (row-with-top-level-defaults row config)
-                              (getf row :source)
-                              :config config
-                              :api-key api-key
-                              :base-url (or base-url (enchiridion:config-value config :base-url))
-                              :api api
-                              :model (or (enchiridion:config-value config :model-primary)
-                                         (getf row :model)
-                                         (getf row :default-model)))))))
+          (let ((primary (enchiridion:config-value config :model-primary)))
+            (%provider-from-row (row-with-top-level-defaults row config)
+                                (getf row :source)
+                                :config config
+                                :api-key api-key
+                                :base-url (or base-url (enchiridion:config-value config :base-url))
+                                :api api
+                                :model (or (and (stringp primary) (plusp (length primary)) primary)
+                                           (getf row :model)
+                                           (getf row :default-model))))))))
 
 ;; No FTYPE: &KEY arguments.
 (defun resolve-provider (config &key api-key)
@@ -599,24 +601,27 @@ Refreshes catalog once on miss only when REFRESH is true and :offline is false."
                          (provider-id provider)
                          (provider-option provider :npm))))
 
-(declaim (ftype (function (&key (:config t) (:api-key t) (:base-url t) (:max-tokens t)) t)
-                resolve-backend))
+(declaim (ftype (function (t) boolean) config-uses-routing-p)
+         (ftype function make-router-backend))
 
-(defun resolve-backend (&key (config nil) (api-key nil) (base-url nil)
-                            (max-tokens nil max-tokens-p))
-  "Build BACKEND for CONFIG with optional API-KEY, BASE-URL and MAX-TOKENS overrides.
-Refuses a :backend wire that mismatches the auto-detected provider unless :provider or :base-url is explicit."
+(defun resolve-provider-backend (&key (config nil) provider-id (api-key nil)
+                                      (base-url nil) (max-tokens nil max-tokens-p))
+  "Build one concrete backend for PROVIDER-ID (defaulting to BACKEND-PROVIDER-ID)."
   (let* ((config (or config '()))
-         (backend (enchiridion:config-value config :backend))
+         (wanted (or (and provider-id (provider-id-keyword provider-id))
+                     (backend-provider-id config)))
+         (explicit-provider-p (not (null provider-id)))
+         (backend (unless explicit-provider-p
+                    (enchiridion:config-value config :backend)))
          (declared (backend-handler-id backend)))
     (when (and backend (null declared))
       (error 'enchiridion.errors:configuration-error
              :key :backend
              :detail (format nil "No backend for ~S. :BACKEND is :OPENAI or :ANTHROPIC, or one of the adapter ids this build registered: ~{~A~^, ~}."
                              backend (registered-api-handlers))))
-    (let* ((wanted (backend-provider-id config))
-           (configured (or base-url
-                           (enchiridion:config-value config :base-url)))
+    (let* ((configured (or base-url
+                           (unless explicit-provider-p
+                             (enchiridion:config-value config :base-url))))
            (provider (%resolve-provider config wanted
                                         :api-key api-key
                                         :base-url configured
@@ -624,6 +629,7 @@ Refuses a :backend wire that mismatches the auto-detected provider unless :provi
            (handler (find-api-handler (provider-api provider))))
       ;; Refuse :backend override when it conflicts with an auto-detected provider's native wire.
       (when (and declared (null configured)
+                 (not explicit-provider-p)
                  (null (enchiridion:config-value config :provider)))
         (let ((native (provider-api (%resolve-provider config wanted
                                                        :api-key api-key))))
@@ -637,8 +643,9 @@ Refuses a :backend wire that mismatches the auto-detected provider unless :provi
                                    native)))))
       (unless (and handler (api-handler-build handler))
         (unsupported-provider-error provider))
-      ;; Reject empty endpoints (e.g., unexpanded Azure resource name or missing :base-url).
-      (when (zerop (length (provider-base-url provider)))
+      ;; Reject empty HTTP endpoints; non-HTTP schemas like :ACP use a subprocess.
+      (when (and (not (eq (api-handler-schema handler) :acp))
+                 (zerop (length (provider-base-url provider))))
         (error 'enchiridion.errors:configuration-error
                :key :base-url
                :detail (format nil "Provider ~A has no endpoint: set :base-url in its :providers row, or export the variable its default endpoint needs (~{~A~^, ~})."
@@ -650,6 +657,45 @@ Refuses a :backend wire that mismatches the auto-detected provider unless :provi
                  :key :max-tokens :detail "The backend reply cap must be a positive integer."))
         (setf (getf (provider-options provider) :max-tokens) max-tokens))
       (funcall (api-handler-build handler) provider))))
+
+(declaim (ftype (function (&key (:config t) (:api-key t) (:base-url t) (:max-tokens t)) t)
+                resolve-backend))
+
+(defun resolve-backend (&key (config nil) (api-key nil) (base-url nil)
+                            (max-tokens nil max-tokens-p))
+  "Build BACKEND for CONFIG with optional API-KEY, BASE-URL and MAX-TOKENS overrides.
+Returns a ROUTER-BACKEND when CONFIG specifies multi-target or cross-provider tiers."
+  (let* ((config (or config '()))
+         (default-id (backend-provider-id config)))
+    (if (and (null base-url) (config-uses-routing-p config))
+        (let ((default-backend
+                (handler-case
+                    (if max-tokens-p
+                        (resolve-provider-backend :config config
+                                                  :provider-id default-id
+                                                  :api-key api-key
+                                                  :max-tokens max-tokens)
+                        (resolve-provider-backend :config config
+                                                  :provider-id default-id
+                                                  :api-key api-key))
+                  (enchiridion.errors:configuration-error () nil)))
+              (cooldown (enchiridion:config-value config :rotation-cooldown-seconds)))
+          (make-router-backend
+           :config config
+           :default-provider-id default-id
+           :default-backend default-backend
+           :default-cooldown-seconds (if (and (integerp cooldown) (plusp cooldown))
+                                         cooldown
+                                         300)
+           :max-tokens (when max-tokens-p max-tokens)))
+        (if max-tokens-p
+            (resolve-provider-backend :config config
+                                      :api-key api-key
+                                      :base-url base-url
+                                      :max-tokens max-tokens)
+            (resolve-provider-backend :config config
+                                      :api-key api-key
+                                      :base-url base-url)))))
 
 (declaim (ftype (function (t t) list) provider-env-for-id))
 

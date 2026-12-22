@@ -80,6 +80,9 @@ via HEADER-PAIRS."
 (defvar *http-deadline-limit-seconds* nil
   "When set, cap each HTTP attempt at this many seconds.")
 
+(defvar *http-retries-override* nil
+  "When non-NIL, override the per-request HTTP retry count in POST-WITH-RETRIES.")
+
 (defun http-request-deadline (request)
   (let ((seconds (* *request-deadline-factor* (http-request-timeout request))))
     (if *http-deadline-limit-seconds*
@@ -175,17 +178,21 @@ via HEADER-PAIRS."
      (cdr (assoc name headers :test #'string-equal)))
     (t nil)))
 
-(declaim (ftype (function (t) (or null (integer 0 *))) retry-after-seconds))
+(declaim (ftype (function (t) (or null (integer 0 *))) retry-after-raw-seconds retry-after-seconds))
 
-(defun retry-after-seconds (headers)
-  "Parse an integer Retry-After delay from HEADERS, clamped to +MAX-RETRY-DELAY+."
+(defun retry-after-raw-seconds (headers)
+  "Parse an unclamped integer Retry-After delay in seconds from HEADERS, or NIL."
   (let ((raw (header-lookup headers "retry-after")))
     (when (stringp raw)
       (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) raw)))
         (when (and (plusp (length trimmed))
                    (every (lambda (ch) (char<= #\0 ch #\9)) trimmed))
-          (min +max-retry-delay+ (parse-integer trimmed)))))
-    ))
+          (parse-integer trimmed))))))
+
+(defun retry-after-seconds (headers)
+  "Parse an integer Retry-After delay from HEADERS, clamped to +MAX-RETRY-DELAY+."
+  (let ((raw (retry-after-raw-seconds headers)))
+    (when raw (min +max-retry-delay+ raw))))
 
 (declaim (ftype (function ((integer 0 *) t t) (integer 0 *)) compute-retry-delay))
 
@@ -220,6 +227,39 @@ if non-JSON."
           (t (string-right-trim '(#\Space #\Newline #\Return) (or payload "")))))
     (error () "the provider replied with something that is not JSON")))
 
+(declaim (ftype (function (t) (or null string)) provider-error-code))
+
+(defun provider-error-code (payload)
+  "Extract a machine-readable error code or type from JSON PAYLOAD, or NIL."
+  (when (stringp payload)
+    (handler-case
+        (let* ((parsed (parse-json payload))
+               (error-object (getf parsed :error)))
+          (cond
+            ((and (listp error-object) (stringp (getf error-object :code)))
+             (getf error-object :code))
+            ((and (listp error-object) (stringp (getf error-object :type)))
+             (getf error-object :type))
+            ((and (listp error-object) (stringp (getf error-object :status)))
+             (getf error-object :status))
+            ((stringp (getf parsed :code)) (getf parsed :code))
+            ((stringp (getf parsed :error)) (getf parsed :error))
+            (t nil)))
+      (error () nil))))
+
+(declaim (ftype (function (t) boolean) quota-exhausted-code-p))
+
+(defun quota-exhausted-code-p (code)
+  "Return T when provider error CODE indicates an exhausted usage or quota window."
+  (and (stringp code)
+       (not (null (member (string-downcase code)
+                          '("subscription_sharing_usage_limit_exceeded"
+                            "subscription_sharing_usage_unavailable"
+                            "insufficient_quota"
+                            "quota_exceeded"
+                            "resource_exhausted")
+                          :test #'string=)))))
+
 (declaim (ftype (function (function http-request (integer 0 *)) string)
                 post-with-retries))
 
@@ -228,6 +268,9 @@ if non-JSON."
 with exponential backoff (*RETRY-DELAY* * 2^attempt, 529 floor, and Retry-After).
 Each attempt has a wall-clock deadline; timeouts and other 4xx fail immediately."
   (let ((attempt 0)
+        (retries (if (integerp *http-retries-override*)
+                     (max 0 *http-retries-override*)
+                     retries))
         (deadline (http-request-deadline request))
         (url (http-request-url request)))
     (loop
@@ -263,15 +306,25 @@ Each attempt has a wall-clock deadline; timeouts and other 4xx fail immediately.
                      url status attempt retries delay)
                     (when (plusp delay)
                       (funcall *retry-sleep-function* delay)))
-                  (let ((detail (format nil "~D after ~D attempt~:P: ~A"
-                                        status
-                                        (1+ attempt)
-                                        (provider-error-message
-                                         (dexador.error:response-body failure)))))
+                  (let* ((body (dexador.error:response-body failure))
+                         (headers (ignore-errors (dexador.error:response-headers failure)))
+                         (code (provider-error-code body))
+                         (quota-p (quota-exhausted-code-p code))
+                         (detail (format nil "~D after ~D attempt~:P: ~A"
+                                         status
+                                         (1+ attempt)
+                                         (provider-error-message body))))
                     (enchiridion.log:log-warn :llm "request failed for ~A: ~A" url detail)
-                    (error 'enchiridion.errors:transport-error
-                           :status status
-                           :detail detail))))))))))
+                    (if (or (eql status 429) (eql status 529) quota-p)
+                        (error 'enchiridion.errors:rate-limit-error
+                               :status status
+                               :detail detail
+                               :retry-after (retry-after-raw-seconds headers)
+                               :quota-exhausted-p (or quota-p nil)
+                               :provider-code code)
+                        (error 'enchiridion.errors:transport-error
+                               :status status
+                               :detail detail)))))))))))
 
 ;;;; The one GET.
 
@@ -296,3 +349,4 @@ Each attempt has a wall-clock deadline; timeouts and other 4xx fail immediately.
                :timeout (http-request-timeout value))
       +http-response-limit+))
    request retries))
+

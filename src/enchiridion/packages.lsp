@@ -69,7 +69,10 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
   (:use #:cl)
   (:export
    #:enchiridion-error #:configuration-error #:usage-error #:missing-command
-   #:backend-error #:transport-error #:http-deadline-exceeded #:tool-error #:schema-error
+   #:backend-error #:transport-error #:http-deadline-exceeded
+   #:rate-limit-error #:rate-limit-retry-after #:rate-limit-quota-exhausted-p
+   #:rate-limit-provider-code #:transport-status
+   #:tool-error #:schema-error
    #:block-overflow #:block-frozen #:bootstrap-pending #:budget-exceeded
    #:duplicate-message #:not-found #:unauthorized #:condition-report-line
    #:turn-cancelled #:turn-busy #:busy-agent
@@ -136,14 +139,22 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
    #:http-request #:make-http-request #:http-request-url #:http-request-body
    #:http-request-headers #:http-request-timeout
    #:http-post #:http-get #:post-with-retries #:merge-headers
-   #:*http-deadline-limit-seconds*
+   #:*http-deadline-limit-seconds* #:*http-retries-override*
+   #:provider-error-code #:quota-exhausted-code-p
    #:*completion-max-tokens* #:*completion-reasoning-effort*
    #:ensure-trailing-slash #:new-session-id #:provider-error-message
    ;; The runtime catalog and the provider table that consumes it.
    #:read-catalog-file #:refresh-catalog #:catalog-providers
    #:provider-models #:resolve-provider #:list-providers #:provider-from-base-url
-   ;; Backends.
-   #:openai-backend #:anthropic-backend #:resolve-backend
+   ;; Backends and multi-model strict-failover router.
+   #:openai-backend #:anthropic-backend #:resolve-backend #:resolve-provider-backend
+   #:model-target #:make-model-target #:model-target-p
+   #:model-target-provider #:model-target-model #:model-target-effort
+   #:model-target-max-tokens #:model-target-cooldown-seconds
+   #:parse-model-targets #:model-spec-label
+   #:router-backend #:make-router-backend #:router-backend-p
+   #:router-record-cooldown #:router-target-available-p #:router-cooldown-until
+   #:router-register-proactive-check #:config-uses-routing-p
    ;; Pure OpenAI wire serialization/parsing and JSON helpers.
    #:completion-request #:parse-completion #:parse-json #:stringify
    ;; Pure Anthropic wire serialization/parsing.

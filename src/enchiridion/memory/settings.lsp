@@ -318,7 +318,10 @@ key by key to the shipped defaults. Return NIL."
           *t2-deriver-batch-chars* (max 1000 (setting :t2-deriver-batch-chars))
           *t2-deriver-concurrency* (max 1 (setting :t2-deriver-concurrency))
           *t2-deriver-model* (let ((own (setting :t2-deriver-model)))
-                               (and (stringp own) (plusp (length own)) own))
+                               (cond
+                                 ((and (stringp own) (plusp (length own))) own)
+                                 ((and (consp own) (not (null own))) own)
+                                 (t nil)))
           *t2-interval-seconds* (setting :t2-interval-seconds)
           *t2-frozen-interval-seconds* (setting :t2-frozen-interval-seconds)
           *compaction-rebase-every* (setting :compaction-rebase-every)

@@ -75,6 +75,22 @@
              (write-string (error-detail condition) stream)))
   (:documentation "An HTTP request reached its wall-clock deadline."))
 
+(define-condition rate-limit-error (transport-error)
+  ((retry-after :initarg :retry-after :initform nil :reader rate-limit-retry-after
+                :documentation "Seconds or universal-time deadline until retry.")
+   (quota-exhausted-p :initarg :quota-exhausted-p :initform nil
+                      :reader rate-limit-quota-exhausted-p
+                      :documentation "True when a subscription or quota window is exhausted.")
+   (provider-code :initarg :provider-code :initform nil :reader rate-limit-provider-code
+                  :documentation "Provider-specific error code string, if reported."))
+  (:report (lambda (condition stream)
+             (format stream "~A"
+                     (or (error-detail condition)
+                         (if (rate-limit-quota-exhausted-p condition)
+                             "Provider usage quota exhausted."
+                             "Provider rate limit reached.")))))
+  (:documentation "Rate limit, overload, or exhausted usage quota from an LLM backend."))
+
 ;;;; Tools.
 
 (define-condition tool-error (enchiridion-error)

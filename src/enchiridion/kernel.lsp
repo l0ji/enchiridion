@@ -1240,7 +1240,7 @@ messages coalesced with TEXT into this turn."
       (enchiridion.log:log-info :kernel "turn start agent=~A channel=~(~A~) session=~A model=~A"
                                 (agent-name agent) channel
                                 (or (and session (session-id session)) "default")
-                                (or model "default"))
+                                (enchiridion.llm:model-spec-label model))
       (persist-input store session channel input-text sent-at user-parts)
       (loop for (body time media) in burst-entries
             do (persist-input store session channel body time media))

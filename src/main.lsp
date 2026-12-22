@@ -490,7 +490,8 @@ When REFRESH-MODELS is T (used by ASK), refresh stale provider catalogs first."
                     (refresh-provider-knowledge config))
                   (open-agent-store config)))
          (backend (when (requirement-p requirements :backend)
-                    (when (and key (plusp (length key)))
+                    (when (or (and key (plusp (length key)))
+                              (enchiridion.llm:config-uses-routing-p config))
                       (enchiridion.llm:resolve-backend :config config :api-key key))))
          (broker (when (requirement-p requirements :agent)
                    (enchiridion.tools.broker:make-broker
@@ -854,8 +855,10 @@ The optional cache fields are built as strings and appended. A ~@[ clause
 keeps the tested value for the body, so it would print the boolean instead of
 the count, which is worse than printing nothing."
   (let ((model (enchiridion.llm:completion-model completion))
-        (fallback (or (enchiridion:config-value config :model-primary)
-                      (enchiridion.llm:primary-model)))
+        (fallback (let ((primary (enchiridion:config-value config :model-primary)))
+                    (if primary
+                        (enchiridion.llm:model-spec-label primary)
+                        (enchiridion.llm:primary-model))))
         (cache-read (enchiridion.llm:completion-cache-read-tokens completion))
         (cache-write (enchiridion.llm:completion-cache-write-tokens completion)))
     (let ((text (enchiridion.llm:completion-text completion)))

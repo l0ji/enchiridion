@@ -103,6 +103,8 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     (:api-key-env nil)
     ;; Per-reply cap (required by Anthropic Messages API; ignored by OpenAI wire).
     (:max-tokens 4096)
+    ;; Default cooldown in seconds after a rate-limit/quota failure when rotating models.
+    (:rotation-cooldown-seconds 300)
 
     ;; Built-in provider rows for offline/uncached operation; same shape as operator overrides.
     (:providers

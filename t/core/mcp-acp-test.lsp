@@ -178,23 +178,11 @@
           (enchiridion.llm:acp-close conn)
           (ignore-errors (delete-file script-path)))))))
 
-(deftest acp-permission-allowlist-handles-direct-and-call-mcp-tool
-  (testing "allows bridge tools and call_mcp_tool targeting enchiridion-bridge, denies built-ins"
-    (let ((conn (enchiridion.llm:acp-backend)))
-      (setf (gethash "enchiridion_ping" (enchiridion.llm::acp-connection-session-allowed-tools conn)) t
-            (gethash "mcp_enchiridion-bridge_enchiridion_ping"
-                     (enchiridion.llm::acp-connection-session-allowed-tools conn)) t)
-      (flet ((req (name &optional raw-input)
-               (let ((p (make-hash-table :test #'equal))
-                     (tc (make-hash-table :test #'equal)))
-                 (setf (gethash "name" tc) name)
-                 (when raw-input (setf (gethash "rawInput" tc) raw-input))
-                 (setf (gethash "toolCall" p) tc)
-                 p)))
-        (ok (enchiridion.llm::acp-permission-allowed-p
-             conn (req "mcp_enchiridion-bridge_enchiridion_ping")))
-        (let ((ri (make-hash-table :test #'equal)))
-          (setf (gethash "ServerName" ri) "enchiridion-bridge"
-                (gethash "ToolName" ri) "enchiridion_ping")
-          (ok (enchiridion.llm::acp-permission-allowed-p conn (req "call_mcp_tool" ri))))
-        (ng (enchiridion.llm::acp-permission-allowed-p conn (req "run_command")))))))
+(deftest acp-permission-auto-approves-active-and-cancels-after-cancel
+  (testing "auto-approves tool permissions while active and rejects once the run is cancelled"
+    (let* ((conn (enchiridion.llm:acp-backend))
+           (run (enchiridion.llm::make-acp-prompt-run :rpc-id 1 :session-id "s1")))
+      (setf (enchiridion.llm::acp-connection-active-run conn) run)
+      (ok (enchiridion.llm::acp-permission-allowed-p conn nil))
+      (setf (enchiridion.llm::acp-prompt-run-cancelled-p run) t)
+      (ng (enchiridion.llm::acp-permission-allowed-p conn nil)))))

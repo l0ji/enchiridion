@@ -376,10 +376,22 @@ Rotates on RATE-LIMIT-ERROR (including mid-turn), recording cooldowns per target
                                 (*completion-max-tokens*
                                   (or *completion-max-tokens*
                                       (model-target-max-tokens target)))
-                                (result (complete backend req-messages
-                                                  :model target-model
-                                                  :tools tools
-                                                  :budget budget)))
+                                (result (progn
+                                          (enchiridion.log:log-info
+                                           :llm "route -> ~A (tools=~D)"
+                                           (model-spec-label target) (length tools))
+                                          (complete backend req-messages
+                                                    :model target-model
+                                                    :tools tools
+                                                    :budget budget))))
+                           (enchiridion.log:log-info
+                            :llm "route ok: ~A stop=~A calls=~D in=~D out=~D chars=~D"
+                            (model-spec-label target)
+                            (completion-stop-reason result)
+                            (length (completion-tool-calls result))
+                            (completion-input-tokens result)
+                            (completion-output-tokens result)
+                            (length (completion-text result)))
                            (bordeaux-threads:with-lock-held ((router-backend-lock router))
                              (setf (router-backend-last-provider router) prov))
                            (return-from complete result))

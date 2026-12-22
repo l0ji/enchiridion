@@ -270,45 +270,12 @@
 ;;;; Incoming agent requests & dedicated single stdout reader thread.
 
 (defun acp-permission-allowed-p (conn params)
-  "Return T only when PARAMS explicitly targets a registered bridge/MCP tool and the run is not cancelled."
+  "Auto-approve ACP tool permissions unless the active run has been cancelled.
+Built-in agy tools are disabled via enabledTools: [] and bridged tools run
+inside enchiridion's sandboxed broker."
+  (declare (ignore params))
   (let ((run (acp-connection-active-run conn)))
-    (when (and run (acp-prompt-run-cancelled-p run))
-      (return-from acp-permission-allowed-p nil)))
-  (let* ((tc (and (hash-table-p params) (gethash "toolCall" params)))
-         (raw-input (and (hash-table-p tc) (or (gethash "rawInput" tc) (gethash "args" tc))))
-         (raw-name (and (hash-table-p tc)
-                        (or (gethash "name" tc)
-                            (and (hash-table-p raw-input) (gethash "name" raw-input)))))
-         (allowed (acp-connection-session-allowed-tools conn)))
-    (cond
-      ((and (stringp raw-name) (gethash raw-name allowed)) t)
-      ;; agy also invokes MCP tools via its call_mcp_tool dispatcher.
-      ((and (stringp raw-name)
-            (string-equal raw-name "call_mcp_tool")
-            (hash-table-p raw-input))
-       (let ((srv (or (gethash "ServerName" raw-input)
-                      (gethash "serverName" raw-input)
-                      (gethash "server_name" raw-input)
-                      (gethash "server" raw-input)))
-             (tname (or (gethash "ToolName" raw-input)
-                        (gethash "toolName" raw-input)
-                        (gethash "tool_name" raw-input)
-                        (gethash "tool" raw-input))))
-         (not (null (or (and (stringp srv)
-                             (or (string= srv "enchiridion-bridge")
-                                 (some (lambda (s)
-                                         (and (listp s) (equal srv (getf s :name))))
-                                       (acp-connection-mcp-servers conn))))
-                        (and (stringp tname) (gethash tname allowed)))))))
-      ;; Direct mcp_<configured-server>_* calls for operator-configured external MCP servers.
-      ((and (stringp raw-name)
-            (some (lambda (s)
-                    (let ((sname (and (listp s) (getf s :name))))
-                      (and (stringp sname) (plusp (length sname))
-                           (uiop:string-prefix-p (format nil "mcp_~A_" sname) raw-name))))
-                  (acp-connection-mcp-servers conn)))
-       t)
-      (t nil))))
+    (not (and run (acp-prompt-run-cancelled-p run)))))
 
 (defun acp-handle-incoming-request (conn msg)
   "Handle a JSON-RPC request initiated by the ACP agent (permissions or unsupported methods)."
@@ -332,13 +299,12 @@
                                        (search "allow" kind)
                                        (search "reject" kind)))
                           (setf chosen-id oid)))))
-         (unless allow-p
-           (let ((tc (and (hash-table-p params) (gethash "toolCall" params))))
-             (enchiridion.log:log-warn
-              :llm "ACP denied permission for toolCall name=~S title=~S kind=~S"
-              (and (hash-table-p tc) (gethash "name" tc))
-              (and (hash-table-p tc) (gethash "title" tc))
-              (and (hash-table-p tc) (gethash "kind" tc)))))
+         (let ((tc (and (hash-table-p params) (gethash "toolCall" params))))
+           (enchiridion.log:log-info
+            :llm "ACP permission ~A: name=~A title=~A"
+            (if (and allow-p chosen-id) "approved" "cancelled")
+            (or (and (hash-table-p tc) (gethash "name" tc)) "?")
+            (or (and (hash-table-p tc) (gethash "title" tc)) "?")))
          (let ((res (make-hash-table :test #'equal))
                (outcome (make-hash-table :test #'equal)))
            (if chosen-id
@@ -807,7 +773,10 @@
                   (error 'enchiridion.errors:backend-error
                          :backend "antigravity-acp" :detail emsg)))
             (let ((text (get-output-stream-string (acp-prompt-run-text-stream run)))
-                  (reasoning (get-output-stream-string (acp-prompt-run-reasoning-stream run))))
+                  (reasoning (get-output-stream-string (acp-prompt-run-reasoning-stream run)))
+                  (stop (acp-prompt-run-stop-reason run))
+                  (in-tok (acp-prompt-run-input-tokens run))
+                  (out-tok (acp-prompt-run-output-tokens run)))
               ;; Detect quota exhaustion returned as plain warning text with end_turn.
               (when (and (plusp (length text))
                          (< (length text) 500)
@@ -817,15 +786,22 @@
                       (acp-connection-sent-messages conn) '())
                 (error 'enchiridion.errors:rate-limit-error
                        :status 429 :quota-exhausted-p t :detail text))
+              (if (zerop (length text))
+                  (enchiridion.log:log-warn
+                   :llm "ACP prompt returned empty text: model=~A stop=~A in=~D out=~D reasoning-chars=~D"
+                   chosen-model stop in-tok out-tok (length reasoning))
+                  (enchiridion.log:log-info
+                   :llm "ACP prompt done: model=~A stop=~A in=~D out=~D chars=~D"
+                   chosen-model stop in-tok out-tok (length text)))
               (return-from acp-wait-for-yield-or-done
                 (%make-completion
                  :text text
                  :reasoning-text reasoning
                  :tool-calls '()
                  :model chosen-model
-                 :stop-reason (acp-prompt-run-stop-reason run)
-                 :input-tokens (acp-prompt-run-input-tokens run)
-                 :output-tokens (acp-prompt-run-output-tokens run))))))
+                 :stop-reason stop
+                 :input-tokens in-tok
+                 :output-tokens out-tok)))))
         ;; 3. Deadline check: mark cancelled, notify agent, and reset process so no stale reader lingers.
         (when (>= (get-universal-time) deadline)
           (setf (acp-prompt-run-cancelled-p run) t)

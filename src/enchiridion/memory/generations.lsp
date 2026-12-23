@@ -559,13 +559,15 @@ single-episode DERIVER."
                                                 (batch-size *t2-deriver-batch-size*)
                                                 (batch-chars *t2-deriver-batch-chars*)
                                                 (concurrency *t2-deriver-concurrency*)
-                                                (attempts +t2-deriver-attempts+))
+                                                (attempts +t2-deriver-attempts+)
+                                                (cancel-p nil))
   "Run derivation across EPISODES with up to CONCURRENCY threads, returning
 (values RESULTS BREAKER-TRIPPED-P). When BATCH-DERIVER is active and
 BATCH-SIZE > 1, packs consecutive episodes into multi-episode chunks up to
 BATCH-CHARS. RESULTS is in input order with cumulative :TOKENS and :COST.
 Failures other than deadline expirations requeue until ATTEMPTS is reached.
-The breaker trips after 2*CONCURRENCY consecutive errors, leaving untried items NIL."
+The breaker trips after 2*CONCURRENCY consecutive errors, leaving untried items NIL.
+When CANCEL-P returns true, workers stop taking new chunks and leave untried items NIL."
   (let* ((items (coerce episodes 'vector))
          (n (length items))
          (results (make-array n :initial-element nil))
@@ -583,8 +585,10 @@ The breaker trips after 2*CONCURRENCY consecutive errors, leaving untried items 
          (lock (bordeaux-threads:make-lock "t2-deriver-queue")))
     (flet ((work ()
              (loop
-               (let ((c (bordeaux-threads:with-lock-held (lock)
-                          (unless (>= streak breaker) (pop queue)))))
+                (let ((c (bordeaux-threads:with-lock-held (lock)
+                           (unless (or (>= streak breaker)
+                                       (and cancel-p (funcall cancel-p)))
+                             (pop queue)))))
                  (unless c (return))
                  (let ((indices (aref chunk-vec c)))
                    (if (= (length indices) 1)
@@ -689,13 +693,39 @@ The breaker trips after 2*CONCURRENCY consecutive errors, leaving untried items 
           (list :assertions accepted :rejected rejected
                 :conflicts conflicts :closed closed :applied t)))))
 
+(defun partition-episode-waves (episodes wave-size)
+  "Split EPISODES into consecutive lists of at most WAVE-SIZE items."
+  (let ((size (max 1 wave-size))
+        (rest episodes)
+        (waves '()))
+    (loop while rest
+          do (let ((wave '()))
+               (loop repeat size
+                     while rest
+                     do (push (pop rest) wave))
+               (push (nreverse wave) waves)))
+    (nreverse waves)))
+
+(defun generation-tokens-used (store generation-id)
+  "Return the cumulative tokens_used for GENERATION-ID, or 0."
+  (let ((row (generation-row store generation-id)))
+    (or (and row (enchiridion.memory.store:field row "tokens_used")) 0)))
+
 (defun build-candidate (store &key (limit *memory-t2-episodes-per-tick*)
                                   (parser-version *memory-parser-version*)
                                   (config-hash *memory-config-hash*)
-                                  (rebuild nil))
+                                  (rebuild nil)
+                                  (cancel-p nil)
+                                  (yield-p nil)
+                                  (yield-sleep 0.2)
+                                  (on-progress nil)
+                                  (wave-size nil))
   "Build or resume a candidate generation under a lease and return a report plist.
 Copies the live layer unless REBUILD is set; returns :REASON :CLAIMED if
-another builder holds the lease, or :NO-DERIVER if *ASSERTION-DERIVER* is NIL."
+another builder holds the lease, or :NO-DERIVER if *ASSERTION-DERIVER* is NIL.
+Processes episodes in waves of WAVE-SIZE (committing progress and billing after
+each wave), checks CANCEL-P for clean early stop, pauses between waves while
+YIELD-P is true, and reports progress to ON-PROGRESS when provided."
   (cond
     ((null store) (list :built nil :reason :no-store))
     ((not (enabled-p)) (list :built nil :reason :disabled))
@@ -718,87 +748,128 @@ another builder holds the lease, or :NO-DERIVER if *ASSERTION-DERIVER* is NIL."
                    :generation-id generation-id
                    :remaining (unprocessed-episode-count store generation-id)))
            (unwind-protect
-                (let ((episodes (candidate-episodes store generation-id limit))
-                      (now (get-universal-time))
-                      (accepted 0) (rejected 0) (conflicts 0) (closed 0)
-                      (tokens 0) (cost 0) (truncated 0) (derived '())
-                      (failure nil) (failure-note nil) (skipped 0))
-                  ;; Derive concurrently, bill tokens upfront, then apply in episode order.
-                  ;; Untried (NIL) slots from a tripped circuit breaker are never marked derived.
-                  ;; If >50% fail or the breaker tripped (outage), stop at the first failure so
-                  ;; outage-failed and untried episodes retry next tick; otherwise mark individual
-                  ;; failed episodes derived with no writes so the batch progresses.
-                  (multiple-value-bind (results breaker-tripped)
-                      (derive-concurrently store episodes)
-                    (dolist (result results)
-                      (incf tokens (or (getf result :tokens) 0))
-                      (incf cost (or (getf result :cost) 0))
-                      (when (getf result :truncated) (incf truncated)))
-                    ;; Billing survives an apply failure: these calls happened
-                    (when (or (plusp tokens) (plusp cost))
-                      (enchiridion.memory.store:exec
-                       store
-                       "UPDATE generations
-                           SET tokens_used = tokens_used + ?,
-                               cost_used = cost_used + ?
-                         WHERE id = ?"
-                       (list tokens cost generation-id)))
-                    (let* ((untried-p (some #'null results))
-                           (breaker-outage-p
-                             (or untried-p
-                                 (and breaker-tripped
-                                      (> (* 2 (max 1 *t2-deriver-concurrency*))
-                                         +t2-deriver-attempts+))))
-                           (outage (or breaker-outage-p
-                                       (> (* 2 (count-if (lambda (r)
-                                                           (or (null r) (getf r :error)))
-                                                         results))
-                                          (length results)))))
-                      (when outage
-                        (enchiridion.log:log-warn
-                         :memory "T2 generation ~D deriver outage detected (~:[>50%% failures~;circuit breaker tripped~] in batch of ~D)"
-                         generation-id breaker-outage-p (length results)))
-                      (loop for episode in episodes
-                            for result in results
-                            for error = (and result (getf result :error))
-                            do (cond
-                                 (failure)
-                                 ((null result)
-                                  ;; Untried because the circuit breaker tripped; leave in remaining.
-                                  (setf failure (or failure-note "deriver circuit breaker tripped")))
-                                 ((and error outage (not (getf result :incomplete)))
-                                  (setf failure error))
-                                 (error
-                                  (unless failure-note
-                                    (setf failure-note error))
-                                  (incf skipped)
-                                  (when (getf (apply-derivation store episode
-                                                                generation-id
-                                                                parser-version now
-                                                                nil nil)
-                                              :applied)
-                                    (push episode derived)))
-                                 (t
-                                  (let ((report (apply-derivation
-                                                 store episode generation-id
-                                                 parser-version now
-                                                 (getf result :assertions)
-                                                 (getf result :events))))
-                                    (when (getf report :applied)
-                                      (push episode derived))
-                                    (incf accepted (getf report :assertions))
-                                    (incf rejected (getf report :rejected))
-                                    (incf conflicts (getf report :conflicts))
-                                    (incf closed (getf report :closed))))))))
+                (let* ((episodes (candidate-episodes store generation-id limit))
+                       (now (get-universal-time))
+                       (effective-wave (max 1 (or wave-size (length episodes))))
+                       (waves (partition-episode-waves episodes effective-wave))
+                       (accepted 0) (rejected 0) (conflicts 0) (closed 0)
+                       (tokens 0) (cost 0) (truncated 0) (derived '())
+                       (failure nil) (failure-note nil) (skipped 0)
+                       (cancelled-p nil))
+                  (flet ((report-progress (phase)
+                           (when on-progress
+                             (ignore-errors
+                               (funcall on-progress
+                                        (list :phase phase
+                                              :generation-id generation-id
+                                              :processed (length derived)
+                                              :remaining (unprocessed-episode-count store generation-id)
+                                              :tokens-used (generation-tokens-used store generation-id)))))))
+                    (dolist (wave waves)
+                      (when (and cancel-p (funcall cancel-p))
+                        (setf cancelled-p t)
+                        (return))
+                      (when (and yield-p (funcall yield-p))
+                        (report-progress :waiting-for-chat)
+                        (loop while (and (funcall yield-p)
+                                         (not (and cancel-p (funcall cancel-p))))
+                              do (sleep yield-sleep))
+                        (when (and cancel-p (funcall cancel-p))
+                          (setf cancelled-p t)
+                          (return)))
+                      (report-progress :deriving)
+                      ;; Derive one wave concurrently, bill tokens upfront, then commit in episode order.
+                      ;; Untried (NIL) slots from a tripped circuit breaker or cancellation are never marked derived.
+                      ;; If >50% fail or the breaker tripped (outage), stop at the first failure so
+                      ;; outage-failed and untried episodes retry next pass; otherwise mark individual
+                      ;; failed episodes derived with no writes so the wave progresses.
+                      (multiple-value-bind (results breaker-tripped)
+                          (derive-concurrently store wave :cancel-p cancel-p)
+                        (let ((wave-tokens 0)
+                              (wave-cost 0)
+                              (wave-cancelled (and cancel-p (funcall cancel-p))))
+                          (when wave-cancelled
+                            (setf cancelled-p t))
+                          (dolist (result results)
+                            (incf wave-tokens (or (getf result :tokens) 0))
+                            (incf wave-cost (or (getf result :cost) 0))
+                            (when (getf result :truncated) (incf truncated)))
+                          (incf tokens wave-tokens)
+                          (incf cost wave-cost)
+                          ;; Billing survives an apply failure: these calls happened
+                          (when (or (plusp wave-tokens) (plusp wave-cost))
+                            (enchiridion.memory.store:exec
+                             store
+                             "UPDATE generations
+                                 SET tokens_used = tokens_used + ?,
+                                     cost_used = cost_used + ?
+                               WHERE id = ?"
+                             (list wave-tokens wave-cost generation-id)))
+                          (let* ((untried-p (and (not wave-cancelled) (some #'null results)))
+                                 (breaker-outage-p
+                                   (and (not wave-cancelled)
+                                        (or untried-p
+                                            (and breaker-tripped
+                                                 (> (* 2 (max 1 *t2-deriver-concurrency*))
+                                                    +t2-deriver-attempts+)))))
+                                 (tried-count (count-if-not #'null results))
+                                 (error-count (count-if (lambda (r)
+                                                          (and r (getf r :error)))
+                                                        results))
+                                 (outage (and (not wave-cancelled)
+                                              (or breaker-outage-p
+                                                  (and (plusp tried-count)
+                                                       (> (* 2 error-count) (length results)))))))
+                            (when outage
+                              (enchiridion.log:log-warn
+                               :memory "T2 generation ~D deriver outage detected (~:[>50%% failures~;circuit breaker tripped~] in batch of ~D)"
+                               generation-id breaker-outage-p (length results)))
+                            (loop for episode in wave
+                                  for result in results
+                                  for error = (and result (getf result :error))
+                                  do (cond
+                                       (failure)
+                                       ((null result)
+                                        ;; Untried because of cancellation or tripped breaker; leave in remaining.
+                                        (unless wave-cancelled
+                                          (setf failure (or failure-note "deriver circuit breaker tripped"))))
+                                       ((and error outage (not (getf result :incomplete)))
+                                        (setf failure error))
+                                       (error
+                                        (unless failure-note
+                                          (setf failure-note error))
+                                        (incf skipped)
+                                        (when (getf (apply-derivation store episode
+                                                                      generation-id
+                                                                      parser-version now
+                                                                      nil nil)
+                                                    :applied)
+                                          (push episode derived)))
+                                       (t
+                                        (let ((report (apply-derivation
+                                                       store episode generation-id
+                                                       parser-version now
+                                                       (getf result :assertions)
+                                                       (getf result :events))))
+                                          (when (getf report :applied)
+                                            (push episode derived))
+                                          (incf accepted (getf report :assertions))
+                                          (incf rejected (getf report :rejected))
+                                          (incf conflicts (getf report :conflicts))
+                                          (incf closed (getf report :closed)))))))
+                          (report-progress :deriving)
+                          (when (or failure cancelled-p)
+                            (return))))))
                   (setf derived (nreverse derived))
                   (let ((remaining (unprocessed-episode-count store generation-id)))
-                    (when (zerop remaining)
+                    (when (and (not cancelled-p) (zerop remaining))
                       (set-generation-status store generation-id "candidate"))
                     (enchiridion.log:log-info
-                     :memory "T2 generation ~D batch: processed=~D skipped=~D remaining=~D assertions=~D rejected=~D conflicts=~D tokens=~D cost=~D truncated=~D status=~(~A~)"
+                     :memory "T2 generation ~D batch: processed=~D skipped=~D remaining=~D assertions=~D rejected=~D conflicts=~D tokens=~D cost=~D truncated=~D status=~(~A~)~:[~; (cancelled)~]"
                      generation-id (length derived) skipped remaining
                      accepted rejected conflicts tokens cost truncated
-                     (if (zerop remaining) :candidate :building))
+                     (if (and (not cancelled-p) (zerop remaining)) :candidate :building)
+                     cancelled-p)
                     (list :built t
                           :generation-id generation-id
                           :processed (length derived)
@@ -812,7 +883,10 @@ another builder holds the lease, or :NO-DERIVER if *ASSERTION-DERIVER* is NIL."
                           :tokens tokens
                           :cost cost
                           :truncated truncated
-                          :status (if (zerop remaining) :candidate :building))))
+                          :cancelled cancelled-p
+                          :status (if (and (not cancelled-p) (zerop remaining))
+                                      :candidate
+                                      :building))))
              (release-generation store generation-id owner)))))))
 
 (defun promote-generation (store generation-id)

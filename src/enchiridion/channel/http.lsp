@@ -818,6 +818,9 @@ callback (200 when ready, 503 otherwise)."
                                 "channels" (map 'vector #'channel-object
                                                 (getf report :channels))
                                 "heartbeat" (json-value (getf report :heartbeat))
+                                "t2" (if (getf report :t2)
+                                         (json-value (getf report :t2))
+                                         +json-null+)
                                 ;; Absent means not paused; null rather than false so
                                 ;; a reader can tell "no pause" from a malformed row.
                                 "paused" (if (getf report :paused)

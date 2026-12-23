@@ -144,6 +144,12 @@
   "Return the heartbeat status hash table from STATUS, or NIL."
   (and (hash-table-p status) (gethash "heartbeat" status)))
 
+(declaim (ftype (function (t) t) status-t2))
+
+(defun status-t2 (status)
+  "Return the T2 worker status hash table from STATUS, or NIL."
+  (and (hash-table-p status) (gethash "t2" status)))
+
 (declaim (ftype (function (t) t) status-paused))
 
 (defun status-paused (status)
@@ -368,6 +374,16 @@ Timed-out requests remain queued and are not cancelled."
   (ticks 0 :type integer)
   (last-tick 0 :type integer)
   (tick-started 0 :type integer)
+  (t2-function nil :type t)
+  (t2-thread nil :type t)
+  (t2-running-p nil :type boolean)
+  (t2-requested-p nil :type boolean)
+  (t2-ok-p t :type boolean)
+  (t2-report "" :type string)
+  (t2-runs 0 :type integer)
+  (t2-last-run 0 :type integer)
+  (t2-started 0 :type integer)
+  (t2-progress nil :type list)
   (last-compacted-turn 0 :type integer)
   (last-sleep-turn 0 :type integer)
   (bootstrap-line "" :type string)
@@ -382,7 +398,7 @@ Timed-out requests remain queued and are not cancelled."
                                 (:broker t) (:generation integer) (:channels list)
                                  (:channel-factory t)
                                 (:heartbeat-p t) (:heartbeat-interval integer)
-                                (:tick-function t) (:bootstrap-line string)
+                                (:tick-function t) (:t2-function t) (:bootstrap-line string)
                                 (:reload-function t))
                           supervisor)
                 make-supervisor))
@@ -391,6 +407,7 @@ Timed-out requests remain queued and are not cancelled."
                              (store nil) (agent nil) (session nil) (broker nil)
                              (generation 0) (channels '()) (channel-factory nil) (heartbeat-p nil)
                              (heartbeat-interval 900) (tick-function nil)
+                             (t2-function nil)
                              (bootstrap-line "") (reload-function nil))
   "Return a SUPERVISOR (stopped until SUPERVISOR-START).
 Non-positive or non-integer HEARTBEAT-INTERVAL falls back to 900 seconds."
@@ -410,6 +427,7 @@ Non-positive or non-integer HEARTBEAT-INTERVAL falls back to 900 seconds."
                                             heartbeat-interval
                                             900)
                     :tick-function tick-function
+                    :t2-function t2-function
                     :bootstrap-line bootstrap-line
                     :reload-function reload-function))
 
@@ -467,6 +485,34 @@ Non-positive or non-integer HEARTBEAT-INTERVAL falls back to 900 seconds."
   "Return T when SUPERVISOR's heartbeat thread is currently alive."
   (let ((thread (supervisor-heartbeat-thread supervisor)))
     (and thread (bordeaux-threads:thread-alive-p thread))))
+
+(declaim (ftype (function (supervisor) boolean) supervisor-t2-live-p))
+
+(defun supervisor-t2-live-p (supervisor)
+  "Return T when SUPERVISOR's async T2 worker thread is currently alive."
+  (let ((thread (supervisor-t2-thread supervisor)))
+    (and thread (bordeaux-threads:thread-alive-p thread))))
+
+(declaim (ftype (function (supervisor) boolean) supervisor-t2-cancel-p))
+
+(defun supervisor-t2-cancel-p (supervisor)
+  "Return T when an in-flight T2 pass should stop cleanly."
+  (or (not (supervisor-running-p supervisor))
+      (supervisor-paused-p supervisor)))
+
+(declaim (ftype (function (supervisor) list) supervisor-busy-channels))
+
+(declaim (ftype (function (supervisor) boolean) supervisor-t2-yield-p))
+
+(defun supervisor-t2-yield-p (supervisor)
+  "Return T when any interactive channel has an in-flight turn."
+  (not (null (supervisor-busy-channels supervisor))))
+
+(declaim (ftype (function (supervisor list) list) supervisor-set-t2-progress))
+
+(defun supervisor-set-t2-progress (supervisor progress)
+  "Record live T2 PROGRESS plist on SUPERVISOR."
+  (setf (supervisor-t2-progress supervisor) progress))
 
 (defvar *status-error-report* nil
   "Last logged write failure as (message . universal-time) for rate-limiting.")
@@ -543,6 +589,33 @@ Non-positive or non-integer HEARTBEAT-INTERVAL falls back to 900 seconds."
             (setf (gethash "report" beat)
                   (enchiridion.llm.secrets:scrub (supervisor-tick-report supervisor)))
             beat))
+    (setf (gethash "t2" table)
+          (let ((t2 (make-hash-table :test #'equal))
+                (progress (supervisor-t2-progress supervisor)))
+            (setf (gethash "enabled" t2) (not (null (supervisor-t2-function supervisor))))
+            (setf (gethash "alive" t2) (supervisor-t2-live-p supervisor))
+            (setf (gethash "running" t2) (supervisor-t2-running-p supervisor))
+            (setf (gethash "requested" t2) (supervisor-t2-requested-p supervisor))
+            (setf (gethash "runs" t2) (supervisor-t2-runs supervisor))
+            (setf (gethash "last-run" t2) (supervisor-t2-last-run supervisor))
+            (setf (gethash "started" t2) (supervisor-t2-started supervisor))
+            (setf (gethash "ok" t2) (supervisor-t2-ok-p supervisor))
+            (setf (gethash "report" t2)
+                  (enchiridion.llm.secrets:scrub (supervisor-t2-report supervisor)))
+            (setf (gethash "phase" t2)
+                  (let ((phase (getf progress :phase)))
+                    (if phase (string-downcase (symbol-name phase)) "idle")))
+            (when (getf progress :generation-id)
+              (setf (gethash "generation-id" t2) (getf progress :generation-id)))
+            (when (integerp (getf progress :processed))
+              (setf (gethash "processed" t2) (getf progress :processed)))
+            (when (integerp (getf progress :remaining))
+              (setf (gethash "remaining" t2) (getf progress :remaining)))
+            (when (integerp (getf progress :tokens-used))
+              (setf (gethash "tokens-used" t2) (getf progress :tokens-used)))
+            (when (integerp (getf progress :tail-pending))
+              (setf (gethash "tail-pending" t2) (getf progress :tail-pending)))
+            t2))
     (setf (gethash "root" table) (supervisor-directory supervisor))
     (setf (gethash "config" table) (enchiridion:config-digest (supervisor-config supervisor)))
     ;; Reports the preceding write
@@ -626,6 +699,8 @@ Initializes LAST-TICK to now so the first scheduled tick waits one interval."
            :name "enchiridion heartbeat")))
   supervisor)
 
+(declaim (ftype (function (supervisor) supervisor) supervisor-ensure-t2-thread))
+
 (declaim (ftype (function (supervisor) supervisor) supervisor-start))
 
 (defun supervisor-start (supervisor)
@@ -639,6 +714,8 @@ Initializes LAST-TICK to now so the first scheduled tick waits one interval."
   ;; Run heartbeat on its own thread so slow ticks do not starve status refreshes.
   (when (supervisor-heartbeat-p supervisor)
     (supervisor-ensure-heartbeat-thread supervisor))
+  (when (supervisor-t2-function supervisor)
+    (supervisor-ensure-t2-thread supervisor))
   (supervisor-write-status supervisor)
   (enchiridion.log:log-info :supervisor "started (generation=~D channels=~D heartbeat=~:[off~;on~])"
                             (supervisor-generation supervisor)
@@ -707,6 +784,24 @@ Initializes LAST-TICK to now so the first scheduled tick waits one interval."
           ;; Clear running flag so the final status does not report a destroyed tick as active.
           (setf (supervisor-tick-running-p supervisor) nil)))
       (setf (supervisor-heartbeat-thread supervisor) nil))
+    (let ((t2 (supervisor-t2-thread supervisor)))
+      (when (and t2 (bordeaux-threads:thread-alive-p t2))
+        (let ((until (min deadline
+                          (+ (get-internal-real-time)
+                             (* +tick-drain-seconds+
+                                internal-time-units-per-second)))))
+          (loop while (and (bordeaux-threads:thread-alive-p t2)
+                           (< (get-internal-real-time) until))
+                do (sleep 0.05)))
+        (when (bordeaux-threads:thread-alive-p t2)
+          (format *error-output*
+                  "~&enchiridion: a T2 derivation pass outlasted its ~D second shutdown share.~%"
+                  +tick-drain-seconds+)
+          (finish-output *error-output*)
+          (ignore-errors (bordeaux-threads:destroy-thread t2))
+          (setf (supervisor-t2-running-p supervisor) nil
+                (supervisor-t2-progress supervisor) nil)))
+      (setf (supervisor-t2-thread supervisor) nil))
     (dolist (channel (supervisor-channels supervisor))
       ;; Skip already-stopped channels (stop may be called from both signal handler and unwind-protect).
       (unless (and (not (enchiridion.channel:channel-live-p channel))
@@ -804,6 +899,96 @@ A paused supervisor runs nothing: the request stays queued for the resume."
            (sleep interval))
   supervisor)
 
+;;;; The async T2 worker.
+
+(declaim (ftype (function (supervisor &key (:interval real)) supervisor)
+                supervisor-t2-loop))
+
+(declaim (ftype (function (supervisor) supervisor) supervisor-ensure-t2-thread))
+
+(defun supervisor-ensure-t2-thread (supervisor)
+  "Start the async T2 worker thread if running with a T2 hook and no live thread."
+  (when (and (supervisor-t2-function supervisor)
+             (supervisor-running-p supervisor)
+             (not (supervisor-t2-live-p supervisor)))
+    (setf (supervisor-t2-thread supervisor)
+          (bordeaux-threads:make-thread
+           (lambda () (supervisor-t2-loop supervisor))
+           :name "enchiridion t2")))
+  supervisor)
+
+(declaim (ftype (function (supervisor) boolean) supervisor-trigger-t2))
+
+(defun supervisor-trigger-t2 (supervisor)
+  "Queue an async T2 pass on SUPERVISOR and return T when a T2 hook is attached."
+  (when (supervisor-t2-function supervisor)
+    (setf (supervisor-t2-requested-p supervisor) t)
+    (when (supervisor-running-p supervisor)
+      (supervisor-ensure-t2-thread supervisor))
+    t))
+
+(declaim (ftype (function (supervisor) boolean) admit-t2))
+
+(defun admit-t2 (supervisor)
+  "Mark a T2 pass as running under ADMISSION-LOCK, or return NIL if paused or not requested."
+  (bordeaux-threads:with-lock-held ((supervisor-admission-lock supervisor))
+    (when (and (not (supervisor-paused-p supervisor))
+               (not (supervisor-admission-changing-p supervisor))
+               (not (supervisor-t2-running-p supervisor))
+               (supervisor-t2-requested-p supervisor))
+      (setf (supervisor-t2-requested-p supervisor) nil
+            (supervisor-t2-running-p supervisor) t
+            (supervisor-t2-started supervisor) (get-universal-time)
+            (supervisor-t2-progress supervisor) (list :phase :starting))
+      t)))
+
+(declaim (ftype (function (supervisor) t) supervisor-run-t2))
+
+(defun supervisor-run-t2 (supervisor)
+  "Run one async T2 pass via the hook, record status, and return its result plist. Never signals."
+  (unless (admit-t2 supervisor)
+    (return-from supervisor-run-t2
+      (list :ok-p nil :report "T2 pass not admitted")))
+  (let ((started (get-internal-real-time)))
+    (unwind-protect
+         (let* ((hook (supervisor-t2-function supervisor))
+                (result (if hook
+                            (handler-case (funcall hook supervisor)
+                              (error (condition)
+                                (list :ok-p nil
+                                      :report (enchiridion.errors:condition-report-line
+                                               condition))))
+                            (list :ok-p nil :report "no T2 hook is attached")))
+                (ok-p (not (null (getf result :ok-p))))
+                (report (or (getf result :report) ""))
+                (elapsed-ms (round (* 1000 (- (get-internal-real-time) started))
+                                   internal-time-units-per-second)))
+           (setf (supervisor-t2-last-run supervisor) (get-universal-time)
+                 (supervisor-t2-runs supervisor) (1+ (supervisor-t2-runs supervisor))
+                 (supervisor-t2-ok-p supervisor) ok-p
+                 (supervisor-t2-report supervisor) report)
+           (when (plusp (length report))
+             (if ok-p
+                 (enchiridion.log:log-info :supervisor "T2 pass #~D ok (~Dms): ~A"
+                                           (supervisor-t2-runs supervisor) elapsed-ms report)
+                 (enchiridion.log:log-warn :supervisor "T2 pass #~D failed (~Dms): ~A"
+                                           (supervisor-t2-runs supervisor) elapsed-ms report)))
+           result)
+      (setf (supervisor-t2-running-p supervisor) nil
+            (supervisor-t2-progress supervisor) nil))))
+
+(declaim (ftype (function (supervisor &key (:interval real)) supervisor)
+                supervisor-t2-loop))
+
+(defun supervisor-t2-loop (supervisor &key (interval 0.5))
+  "Poll every INTERVAL seconds and run queued T2 passes until SUPERVISOR stops."
+  (loop while (supervisor-running-p supervisor)
+        do (when (and (not (supervisor-paused-p supervisor))
+                      (supervisor-t2-requested-p supervisor))
+             (supervisor-run-t2 supervisor))
+           (sleep interval))
+  supervisor)
+
 ;;;; Quiesce.
 ;;;;
 ;;;; Pause cuts admission and resume restores it. Drain is not a step: it is the
@@ -838,6 +1023,7 @@ A pause still walking the channels is not drained either: the channels it has no
 reached yet are still admitting work."
   (and (not (supervisor-admission-changing-p supervisor))
        (not (supervisor-tick-running-p supervisor))
+       (not (supervisor-t2-running-p supervisor))
        (null (supervisor-busy-channels supervisor))))
 
 (declaim (ftype (function (supervisor) hash-table) supervisor-quiesce-row))
@@ -975,6 +1161,8 @@ and so does one whose channels refused the cut."
   (cond
     ((supervisor-tick-running-p supervisor)
      "a background tick is running; retry when it finishes.")
+    ((supervisor-t2-running-p supervisor)
+     "a T2 derivation pass is running; retry when it finishes.")
     ((and (supervisor-tick-requested-p supervisor)
           (not (supervisor-paused-p supervisor)))
      "a background tick is queued; retry when it finishes.")

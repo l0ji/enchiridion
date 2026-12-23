@@ -559,6 +559,12 @@ before text reaches models, transcripts, or channels."))
    #:supervisor-heartbeat-due-p #:supervisor-heartbeat-loop
    #:supervisor-ticks #:supervisor-last-tick #:supervisor-tick-report
    #:supervisor-tick-ok-p #:supervisor-tick-requested-p #:supervisor-tick-running-p
+   #:supervisor-t2-function #:supervisor-t2-live-p #:supervisor-t2-running-p
+   #:supervisor-t2-requested-p #:supervisor-t2-ok-p #:supervisor-t2-report
+   #:supervisor-t2-runs #:supervisor-t2-last-run #:supervisor-t2-started
+   #:supervisor-t2-progress #:supervisor-set-t2-progress
+   #:supervisor-trigger-t2 #:supervisor-run-t2
+   #:supervisor-t2-cancel-p #:supervisor-t2-yield-p
    #:supervisor-last-compacted-turn #:supervisor-last-sleep-turn
    #:supervisor-reload #:find-channel
    ;; Pause, drain, and resume.
@@ -570,7 +576,7 @@ before text reaches models, transcripts, or channels."))
    #:+control-wait-seconds+ #:queue-control
    #:status-generation #:status-channels #:status-bootstrap #:status-pid
    #:status-updated #:status-report #:status-handled #:status-report-ok-p
-   #:status-writes #:status-heartbeat #:status-paused #:status-drained
+   #:status-writes #:status-heartbeat #:status-t2 #:status-paused #:status-drained
    #:status-quiesce)
   (:documentation "Supervisor process owning channels, heartbeats, and run/ control/status files."))
 
@@ -596,7 +602,7 @@ before text reaches models, transcripts, or channels."))
    #:record-spend #:spend #:spend-since #:spend-count #:spend-summary #:reset-spend
    #:budget-exhausted-p #:spend-row #:spend-row-lineage #:classify-usage-verdicts
    #:session #:make-session #:session-id #:session-turns #:end-session
-   #:heartbeat #:task-queue #:enqueue-task #:dequeue-task #:task-queue-length
+   #:heartbeat #:run-t2-worker #:task-queue #:enqueue-task #:dequeue-task #:task-queue-length
    #:sleep-agent #:run-sleep-pass #:extract-pinned-constraints
    #:detect-tool-friction #:detect-repeated-tool-chains
    ;; Proactive messaging during sleep passes.

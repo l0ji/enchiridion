@@ -1468,3 +1468,43 @@ here the way the operator would see it."
                  (ok (search "channel http disabled" text))))))
       (ignore-errors (enchiridion.supervisor:supervisor-stop supervisor))
       (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(deftest health-reports-live-and-idle-async-t2-status ()
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-cli-test-~D/" (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (run (merge-pathnames "run/" directory))
+         (supervisor (enchiridion.supervisor:make-supervisor
+                      :run-directory (namestring run)
+                      :generation 2
+                      :t2-function (lambda (sup)
+                                     (declare (ignore sup))
+                                     (list :ok-p t :report "T2 generation 9 promoted")))))
+    (unwind-protect
+         (progn
+           (enchiridion.supervisor:supervisor-write-status supervisor)
+           (let* ((status (enchiridion.supervisor:read-status run))
+                  (t2 (enchiridion.supervisor:status-t2 status)))
+             (setf (gethash "running" t2) t
+                   (gethash "phase" t2) "deriving"
+                   (gethash "generation-id" t2) 9
+                   (gethash "processed" t2) 450
+                   (gethash "remaining" t2) 60
+                   (gethash "tokens-used" t2) 1266193
+                   (gethash "started" t2) (- (get-universal-time) 12))
+             (with-empty-context
+               (let ((text (with-output-to-string (*standard-output*)
+                             (enchiridion.channel.cli::report-health status))))
+                 (ok (search "t2 deriving gen 9 (450 processed, 60 remaining, 1266193 tokens)" text))))
+             (setf (gethash "running" t2) nil
+                   (gethash "runs" t2) 1
+                   (gethash "last-run" t2) (get-universal-time)
+                   (gethash "report" t2) "T2 generation 9 promoted")
+             (with-empty-context
+               (let ((text (with-output-to-string (*standard-output*)
+                             (enchiridion.channel.cli::report-health status))))
+                 (ok (search "t2 idle, 1 run" text))
+                 (ok (search "T2 generation 9 promoted" text))))))
+      (ignore-errors (enchiridion.supervisor:supervisor-stop supervisor))
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))

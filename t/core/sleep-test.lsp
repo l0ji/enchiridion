@@ -1725,3 +1725,32 @@ for them, so a pass reaches its build."
                                          :validate t
                                          :if-does-not-exist :ignore))))
     (enchiridion.tools:clear-registry)))
+
+(deftest heartbeat-triggers-async-t2-without-blocking-when-worker-is-attached ()
+  (let* ((directory (scratch-directory))
+         (store (enchiridion.memory.store:open-store
+                 :path (merge-pathnames "memory.db" directory)))
+         (agent (enchiridion.kernel:make-agent
+                 :name "async-t2-test"
+                 :backend (make-counting-backend :reply "ok")
+                 :directory (namestring directory)))
+         (t2-ran-synchronously nil)
+         (supervisor (enchiridion.supervisor:make-supervisor
+                      :directory (namestring directory)
+                      :run-directory (namestring (merge-pathnames "run/" directory))
+                      :store store
+                      :agent agent
+                      :t2-function (lambda (sup)
+                                     (declare (ignore sup))
+                                     (setf t2-ran-synchronously t)
+                                     (list :ok-p t :report "ran")))))
+    (unwind-protect
+         (let ((enchiridion.memory:*t2-enabled-p* t)
+               (enchiridion.memory:*t2-interval-seconds* 86400))
+           (let ((report (enchiridion.kernel:heartbeat supervisor)))
+             (ok (getf report :ok-p))
+             (ng t2-ran-synchronously)
+             (ok (enchiridion.supervisor:supervisor-t2-requested-p supervisor))
+             (ok (search "T2 queued" (getf report :report)))))
+      (ignore-errors (enchiridion.memory.store:close-store store))
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))

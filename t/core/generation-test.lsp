@@ -2545,3 +2545,73 @@ shipped schedule."
         ;; Each call has cost = 2000 + 4*500 = 4000; 10 calls * 4 batch = 40 episodes =>
         ;; 40000 / 40 * 5/4 = 1250.
         (ok (= 1250 (enchiridion.memory::t2-observed-episode-cost store)))))))
+
+(deftest build-candidate-commits-waves-and-stops-cleanly-on-cancel ()
+  (with-store (store directory)
+    (let* ((calls 0)
+           (cancelled nil)
+           (phases '())
+           (enchiridion.memory:*t2-deriver-concurrency* 1)
+           (enchiridion.memory:*t2-deriver-batch-size* 1)
+           (enchiridion.memory:*assertion-deriver*
+             (lambda (st ep)
+               (declare (ignore st))
+               (incf calls)
+               (when (= calls 2)
+                 (setf cancelled t))
+               (when enchiridion.memory::*derivation-tokens*
+                 (incf enchiridion.memory::*derivation-tokens* 25))
+               (let ((body (enchiridion.memory:episode-body ep)))
+                 (list (enchiridion.memory:make-assertion
+                        :subject "fact" :relation "says" :object body
+                        :episode-id (enchiridion.memory:episode-id ep)
+                        :span-start 0 :span-end (length body)))))))
+      (dotimes (i 5)
+        (enchiridion.memory.store:record-turn
+         store :channel :cli :session "s" :body (format nil "record ~D" i)))
+      (let ((report (enchiridion.memory:build-candidate
+                     store
+                     :limit 5
+                     :wave-size 2
+                     :cancel-p (lambda () cancelled)
+                     :on-progress (lambda (p) (push (getf p :phase) phases)))))
+        (ok (getf report :built))
+        (ok (getf report :cancelled))
+        (ok (eq :building (getf report :status)))
+        (ok (= 2 (getf report :processed)))
+        (ok (= 3 (getf report :remaining)))
+        (ok (= 50 (getf report :tokens)))
+        (ok (member :deriving phases))
+        ;; Lease was released cleanly so a resumed build can finish immediately.
+        (let ((resumed (enchiridion.memory:build-candidate store :limit 5 :wave-size 2)))
+          (ok (getf resumed :built))
+          (ng (getf resumed :cancelled))
+          (ok (eq :candidate (getf resumed :status)))
+          (ok (= 3 (getf resumed :processed)))
+          (ok (zerop (getf resumed :remaining))))))))
+
+(deftest build-candidate-yields-while-chat-is-busy-and-reports-progress ()
+  (with-store (store directory)
+    (let* ((busy-checks 0)
+           (phases '())
+           (enchiridion.memory:*t2-deriver-concurrency* 1)
+           (enchiridion.memory:*t2-deriver-batch-size* 1)
+           (enchiridion.memory:*assertion-deriver*
+             (lambda (st ep)
+               (declare (ignore st ep))
+               '())))
+      (enchiridion.memory.store:record-turn store :channel :cli :session "s" :body "one")
+      (let ((report (enchiridion.memory:build-candidate
+                     store
+                     :limit 1
+                     :wave-size 1
+                     :yield-sleep 0.01
+                     :yield-p (lambda ()
+                                (incf busy-checks)
+                                (= busy-checks 1))
+                     :on-progress (lambda (p) (push (getf p :phase) phases)))))
+        (ok (getf report :built))
+        (ok (eq :candidate (getf report :status)))
+        (ok (>= busy-checks 2))
+        (ok (member :waiting-for-chat phases))
+        (ok (member :deriving phases))))))

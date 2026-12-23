@@ -46,7 +46,8 @@
 
 (defmacro with-scratch-supervisor ((supervisor &key (channels nil)
                                                 (reload-function nil)
-                                                (tick-function nil))
+                                                (tick-function nil)
+                                                (t2-function nil))
                                    &body body)
   "Bind SUPERVISOR to a started supervisor in a scratch directory, then stop it
 and remove the directory. A failing test must not leave a thread behind."
@@ -59,6 +60,7 @@ and remove the directory. A failing test must not leave a thread behind."
                         :bootstrap-line "bootstrap step 0 of 8"
                         :reload-function ,reload-function
                         :tick-function ,tick-function
+                        :t2-function ,t2-function
                         :heartbeat-p nil
                         :channels ,channels)))
      (unwind-protect
@@ -1542,3 +1544,44 @@ process's permissions."
         (let ((status (poll-control supervisor "reload")))
           (ok (enchiridion.supervisor:status-report-ok-p status))
           (ok (= 4 (enchiridion.supervisor:status-generation status))))))))
+
+(deftest async-t2-worker-runs-independently-reports-progress-and-gates-drain ()
+  (let ((entered nil)
+        (release nil)
+        (finished nil))
+    (with-scratch-supervisor
+        (supervisor
+         :t2-function (lambda (sup)
+                        (enchiridion.supervisor:supervisor-set-t2-progress
+                         sup (list :phase :deriving :generation-id 9
+                                   :processed 450 :remaining 60 :tokens-used 1266193))
+                        (setf entered t)
+                        (loop until (or release
+                                        (enchiridion.supervisor:supervisor-t2-cancel-p sup))
+                              do (sleep 0.01))
+                        (setf finished t)
+                        (list :ok-p t :report "T2 building generation 9 (60 episodes remaining)")))
+      (ok (enchiridion.supervisor:supervisor-t2-live-p supervisor))
+      (ok (enchiridion.supervisor:supervisor-trigger-t2 supervisor))
+      (loop repeat 200 until entered do (sleep 0.01))
+      (ok entered)
+      (ok (enchiridion.supervisor:supervisor-t2-running-p supervisor))
+      (ng (enchiridion.supervisor:supervisor-drained-p supervisor))
+      (enchiridion.supervisor:supervisor-write-status supervisor)
+      (let* ((status (enchiridion.supervisor:read-status
+                      (enchiridion.supervisor:supervisor-run-directory supervisor)))
+             (t2 (enchiridion.supervisor:status-t2 status)))
+        (ok (hash-table-p t2))
+        (ok (eq t (gethash "running" t2)))
+        (ok (string= "deriving" (gethash "phase" t2)))
+        (ok (= 9 (gethash "generation-id" t2)))
+        (ok (= 450 (gethash "processed" t2)))
+        (ok (= 60 (gethash "remaining" t2)))
+        (ok (= 1266193 (gethash "tokens-used" t2))))
+      (setf release t)
+      (loop repeat 200 while (enchiridion.supervisor:supervisor-t2-running-p supervisor)
+            do (sleep 0.01))
+      (ok finished)
+      (ok (enchiridion.supervisor:supervisor-drained-p supervisor))
+      (ok (= 1 (enchiridion.supervisor:supervisor-t2-runs supervisor)))
+      (ok (search "generation 9" (enchiridion.supervisor:supervisor-t2-report supervisor))))))

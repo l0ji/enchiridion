@@ -1011,7 +1011,11 @@ RECOVERED says the candidate was built by an earlier pass and never gated."
 (defun run-t2-pass (store &key (canaries *memory-canaries*)
                                (scorer #'answer-scorer)
                                (limit *memory-t2-episodes-per-tick*)
-                               now)
+                               now
+                               (cancel-p nil)
+                               (yield-p nil)
+                               (on-progress nil)
+                               (wave-size nil))
   "Run one tick of a T2 pass and return a status plist. Order: post-check an
 unchecked live generation (rolling back on failure), run preflight and gate
 any stranded candidate before starting a new build, and mark LAST_T2_TS only when a pass ends.
@@ -1022,9 +1026,19 @@ the cap, so a spent budget can hold a complete candidate back until next tick."
          (building (current-building-generation store))
          (unchecked (and (null building) (live-unchecked-p store live)))
          (caught-up nil))
-    (flet ((prepare-tail (sample pending)
+    (labels ((report-progress (phase &key generation-id tail-pending)
+             (when on-progress
+               (ignore-errors
+                 (funcall on-progress
+                          (list :phase phase
+                                :generation-id generation-id
+                                :tail-pending tail-pending)))))
+           (prepare-tail (sample pending &optional generation-id)
              (when (and (plusp pending) (not caught-up))
                (setf caught-up t)
+               (report-progress :scoring-rarity
+                                :generation-id generation-id
+                                :tail-pending pending)
                (score-pending-tail-answers store)
                (setf (values sample pending) (tail-sample store)))
              (when (plusp pending)
@@ -1045,6 +1059,7 @@ the cap, so a spent budget can hold a complete candidate back until next tick."
           (let ((tail (prepare-tail sample (getf preflight :tail-pending)))
                 (stranded (complete-candidate-generation store)))
             (when stranded
+              (report-progress :gating :generation-id stranded)
               (return-from run-t2-pass
                 (gate-t2-candidate store stranded :canaries canaries :scorer scorer
                                    :now now :tail tail :recovered t))))))
@@ -1060,7 +1075,12 @@ the cap, so a spent budget can hold a complete candidate back until next tick."
                                                                :observed observed))
                               :episode-budget-too-small
                               :pass-budget-spent))))
-        (let ((build (build-candidate store :limit admitted)))
+        (let ((build (build-candidate store
+                                      :limit admitted
+                                      :cancel-p cancel-p
+                                      :yield-p yield-p
+                                      :on-progress on-progress
+                                      :wave-size wave-size)))
           (cond
             ((eq (getf build :reason) :claimed)
              (list :outcome :building
@@ -1074,12 +1094,16 @@ the cap, so a spent budget can hold a complete candidate back until next tick."
                    :generation-id (getf build :generation-id)
                    :remaining (getf build :remaining)
                    :skipped (getf build :skipped)
-                   :failed (getf build :failed)))
+                   :failed (getf build :failed)
+                   :cancelled (getf build :cancelled)))
             (t
-             (multiple-value-bind (sample pending) (tail-sample store)
-               (gate-t2-candidate store (getf build :generation-id)
-                                  :canaries canaries :scorer scorer :now now
-                                  :tail (prepare-tail sample pending))))))))))
+             (let ((gen-id (getf build :generation-id)))
+               (multiple-value-bind (sample pending) (tail-sample store)
+                 (let ((tail (prepare-tail sample pending gen-id)))
+                   (report-progress :gating :generation-id gen-id)
+                   (gate-t2-candidate store gen-id
+                                      :canaries canaries :scorer scorer :now now
+                                      :tail tail)))))))))))
 
 (defun read-replay-probes (path)
   "Read session, channel, cue, and expected evidence from a TSV file at PATH.

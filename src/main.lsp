@@ -1304,6 +1304,28 @@ stayed true is visible rather than looking like a quiet schedule."
           :report (enchiridion.llm.secrets:scrub
                    (enchiridion.supervisor:supervisor-tick-report supervisor)))))
 
+(declaim (ftype (function (t) list) t2-health))
+
+(defun t2-health (supervisor)
+  "Return the async T2 worker row GET /health reports."
+  (let* ((progress (enchiridion.supervisor:supervisor-t2-progress supervisor))
+         (phase (getf progress :phase)))
+    (list :enabled (not (null (enchiridion.supervisor:supervisor-t2-function supervisor)))
+          :alive (not (null (enchiridion.supervisor:supervisor-t2-live-p supervisor)))
+          :running (enchiridion.supervisor:supervisor-t2-running-p supervisor)
+          :requested (enchiridion.supervisor:supervisor-t2-requested-p supervisor)
+          :runs (enchiridion.supervisor:supervisor-t2-runs supervisor)
+          :last-run (enchiridion.supervisor:supervisor-t2-last-run supervisor)
+          :started (enchiridion.supervisor:supervisor-t2-started supervisor)
+          :ok (enchiridion.supervisor:supervisor-t2-ok-p supervisor)
+          :phase (if phase (string-downcase (symbol-name phase)) "idle")
+          :generation-id (or (getf progress :generation-id) :null)
+          :processed (or (getf progress :processed) 0)
+          :remaining (or (getf progress :remaining) 0)
+          :tokens-used (or (getf progress :tokens-used) 0)
+          :report (enchiridion.llm.secrets:scrub
+                   (enchiridion.supervisor:supervisor-t2-report supervisor)))))
+
 (declaim (ftype (function () list) persistence-health))
 
 (defun persistence-health ()
@@ -1362,6 +1384,7 @@ false and read like a real answer."
                                   (enchiridion.supervisor:supervisor-started supervisor)))
                 :channels rows
                 :heartbeat heartbeat
+                :t2 (t2-health supervisor)
                 :assertion-deriver (not (null enchiridion.memory:*assertion-deriver*))
                 :persistence (persistence-health)
                 :providers (provider-health context)
@@ -1533,6 +1556,7 @@ heartbeat, and the kernel owns what a tick does."
      :heartbeat-p (enchiridion:config-setting config :sleep :enabled)
      :heartbeat-interval (heartbeat-interval config)
      :tick-function #'enchiridion.kernel:heartbeat
+     :t2-function #'enchiridion.kernel:run-t2-worker
      :bootstrap-line (bootstrap-line (context-directory context))
      :reload-function (lambda (supervisor) (broker-reload context supervisor)))))
 

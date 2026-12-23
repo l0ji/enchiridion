@@ -2390,6 +2390,31 @@ process."
         (let ((started (gethash "started" beat)))
           (say "  a tick has been running for ~D second~:P."
                (if (integerp started) (max 0 (- (get-universal-time) started)) 0))))))
+  (let ((t2 (enchiridion.supervisor:status-t2 status)))
+    (when (and (hash-table-p t2) (gethash "enabled" t2))
+      (let* ((running (gethash "running" t2))
+             (runs (or (gethash "runs" t2) 0))
+             (phase (or (gethash "phase" t2) "idle"))
+             (gen-id (gethash "generation-id" t2))
+             (processed (gethash "processed" t2))
+             (remaining (gethash "remaining" t2))
+             (tokens (gethash "tokens-used" t2))
+             (report (gethash "report" t2)))
+        (if running
+            (let ((started (gethash "started" t2))
+                  (counts (when (and (integerp processed) (integerp remaining))
+                            (if (integerp tokens)
+                                (format nil " (~D processed, ~D remaining, ~D tokens)"
+                                        processed remaining tokens)
+                                (format nil " (~D processed, ~D remaining)"
+                                        processed remaining)))))
+              (say "t2 ~A~@[ gen ~D~]~@[~A~], running for ~D second~:P."
+                   phase gen-id counts
+                   (if (integerp started) (max 0 (- (get-universal-time) started)) 0)))
+            (say "t2 idle, ~D run~:P, last run: ~A~@[; ~A~]"
+                 runs
+                 (heartbeat-time-line (and (plusp runs) (gethash "last-run" t2)))
+                 (if (and (stringp report) (plusp (length report))) report nil))))))
   (dolist (row (enchiridion.supervisor:status-channels status))
     (say "channel ~A" (status-channel-line row)))
   nil)

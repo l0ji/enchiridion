@@ -1124,12 +1124,13 @@ Limits retries per turn window to +COMPACTION-ATTEMPTS-PER-WINDOW+ without advan
   (let ((id (getf report :generation-id)))
     (let ((line
             (ecase (getf report :outcome)
-              (:building (format nil "T2 building generation ~D (~D episode~:P remaining~@[; ~D skipped after deriver failures~]~@[; a deriver call failed: ~A~]~:[~;; another builder holds it~])"
+              (:building (format nil "T2 building generation ~D (~D episode~:P remaining~@[; ~D skipped after deriver failures~]~@[; a deriver call failed: ~A~]~:[~;; another builder holds it~]~:[~;; paused cleanly~])"
                                  id (getf report :remaining)
                                  (let ((skipped (getf report :skipped)))
                                    (and skipped (plusp skipped) skipped))
                                  (getf report :failed)
-                                 (getf report :claimed)))
+                                 (getf report :claimed)
+                                 (getf report :cancelled)))
               (:promoted (format nil "T2 generation ~D promoted" id))
               (:quarantined (format nil "T2 generation ~D quarantined at the ~A gate"
                                     id (getf report :failed)))
@@ -1152,7 +1153,9 @@ Limits retries per turn window to +COMPACTION-ATTEMPTS-PER-WINDOW+ without advan
           (format nil "~A (a candidate an earlier pass built and never gated)" line)
           line))))
 
-(defun run-t2-phase (store agent start-total tick-index &key start-row)
+(defun run-t2-phase (store agent start-total tick-index &key start-row
+                                                             cancel-p yield-p on-progress
+                                                             wave-size)
   "Run one T2 pass when due and within day budget, returning a report line or NIL when disabled/not due."
   (let ((refusal (or (enchiridion.memory:t2-refusal store)
                      (let ((budget (budget-refusal agent store start-total tick-index
@@ -1163,7 +1166,46 @@ Limits retries per turn window to +COMPACTION-ATTEMPTS-PER-WINDOW+ without advan
       ((member refusal '(:not-due :disabled)) nil)
       ((consp refusal) (format nil "T2 skipped: ~A" (first refusal)))
       (refusal (format nil "T2 skipped: ~A" (t2-refusal-line refusal)))
-      (t (t2-report-line (enchiridion.memory:run-t2-pass store))))))
+      (t (t2-report-line
+          (enchiridion.memory:run-t2-pass store
+                                          :cancel-p cancel-p
+                                          :yield-p yield-p
+                                          :on-progress on-progress
+                                          :wave-size wave-size))))))
+
+(declaim (ftype (function (enchiridion.supervisor:supervisor) list) run-t2-worker))
+
+(defun run-t2-worker (supervisor)
+  "Run one asynchronous T2 derivation/gating pass for SUPERVISOR. Never signals."
+  (let* ((store (enchiridion.supervisor:supervisor-store supervisor))
+         (agent (enchiridion.supervisor:supervisor-agent supervisor))
+         (tick-index (if agent (spend-count agent) 0))
+         (start-row (and store
+                         (handler-case (usage-watermark store)
+                           (error () nil))))
+         (start-total (if (and store (null start-row))
+                          (store-total store)
+                          0)))
+    (if (and store agent)
+        (handler-case
+            (let ((line (run-t2-phase
+                         store agent start-total tick-index
+                         :start-row start-row
+                         :cancel-p (lambda ()
+                                     (enchiridion.supervisor:supervisor-t2-cancel-p supervisor))
+                         :yield-p (lambda ()
+                                    (enchiridion.supervisor:supervisor-t2-yield-p supervisor))
+                         :on-progress (lambda (progress)
+                                        (enchiridion.supervisor:supervisor-set-t2-progress
+                                         supervisor progress))
+                         :wave-size (max 1 (* (max 1 enchiridion.memory:*t2-deriver-concurrency*)
+                                              (max 1 enchiridion.memory:*t2-deriver-batch-size*))))))
+              (list :ok-p t :report (or line "")))
+          (error (condition)
+            (list :ok-p nil
+                  :report (format nil "memory T2 failed: ~A"
+                                  (enchiridion.errors:condition-report-line condition)))))
+        (list :ok-p t :report ""))))
 
 ;;;; The store's own health and size.
 
@@ -1302,10 +1344,20 @@ compaction (first claim on tick cap), T2 (day cap only), embeddings, harness blo
                        (lambda () (compact-when-due supervisor store agent
                                                     :rebase-p rebase-p))))))
       (when (and store agent)
-        ;; T2 runs after maintenance for fresh rarity; counts against day cap only.
-        (attempt "memory T2"
-                 (lambda () (run-t2-phase store agent start-total tick-index
-                                          :start-row start-row))))
+        ;; T2 runs asynchronously on its own worker thread when attached so it
+        ;; never stalls heartbeat ticks or channel interactions; fall back to
+        ;; inline execution only when no async T2 hook is wired.
+        (if (enchiridion.supervisor:supervisor-t2-function supervisor)
+            (attempt "memory T2"
+                     (lambda ()
+                       (unless (or (enchiridion.supervisor:supervisor-t2-running-p supervisor)
+                                   (member (enchiridion.memory:t2-refusal store)
+                                           '(:not-due :disabled)))
+                         (enchiridion.supervisor:supervisor-trigger-t2 supervisor)
+                         "T2 queued")))
+            (attempt "memory T2"
+                     (lambda () (run-t2-phase store agent start-total tick-index
+                                              :start-row start-row)))))
       (when (and store enchiridion.memory:*memory-embedder*)
         ;; Dense embeddings: bounded by remaining tick/day token allowance.
         (let* ((refusal (and agent

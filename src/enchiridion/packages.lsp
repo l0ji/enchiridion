@@ -170,8 +170,8 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
    #:http-post-sse #:*http-post-sse-function* #:parse-sse-text
    #:*http-deadline-limit-seconds* #:*http-retries-override*
    #:provider-error-code #:quota-exhausted-code-p
-   #:*completion-max-tokens* #:*completion-reasoning-effort*
-   #:ensure-trailing-slash #:new-session-id #:provider-error-message
+   #:*completion-max-tokens* #:*completion-reasoning-effort* #:*completion-session-id*
+   #:ensure-trailing-slash #:new-session-id #:derive-session-id #:provider-error-message
    ;; The runtime catalog and the provider table that consumes it.
    #:read-catalog-file #:refresh-catalog #:catalog-providers
    #:provider-models #:resolve-provider #:list-providers #:provider-from-base-url

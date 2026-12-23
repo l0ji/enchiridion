@@ -19,6 +19,16 @@
   "Return a 32-character uppercase hex session ID."
   (format nil "~32,'0X" (random (expt 2 128))))
 
+(declaim (ftype (function (string) string) derive-session-id))
+
+(defun derive-session-id (key)
+  "Return a deterministic 32-character uppercase hex session ID derived from KEY."
+  (string-upcase
+   (subseq (ironclad:byte-array-to-hex-string
+            (ironclad:digest-sequence :sha256
+                                      (enchiridion.compat:encode-utf8 key)))
+           0 32)))
+
 (declaim (ftype (function (list list) list) merge-headers))
 
 (declaim (ftype (function (t) list) beta-list))

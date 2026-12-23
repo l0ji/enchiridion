@@ -1240,7 +1240,13 @@ messages coalesced with TEXT into this turn."
            (silent-p nil)
            (capture-pending t)
            (turn-started (get-internal-real-time))
-           (spend-before (spend-count agent)))
+           (spend-before (spend-count agent))
+           (enchiridion.llm:*completion-session-id*
+             (or enchiridion.llm:*completion-session-id*
+                 (enchiridion.llm:derive-session-id
+                  (format nil "turn:~(~A~):~A"
+                          channel
+                          (or (and session (session-id session)) "default"))))))
       (enchiridion.log:log-info :kernel "turn start agent=~A channel=~(~A~) session=~A model=~A"
                                 (agent-name agent) channel
                                 (or (and session (session-id session)) "default")

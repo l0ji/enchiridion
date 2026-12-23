@@ -180,6 +180,9 @@ NIL or unknown values to :PRIMARY."
   "Optional per-call reasoning effort hint (e.g. \"low\", \"minimal\", \"medium\",
 \"high\", or \"none\") for COMPLETE on dialects that support it.")
 
+(defvar *completion-session-id* nil
+  "Optional per-call OpenCode session ID override for COMPLETE; NIL uses the backend's ID.")
+
 (defgeneric complete (this messages &key model tools budget)
   (:documentation
    "Ask this backend to continue MESSAGES. MODEL names the model to use and NIL

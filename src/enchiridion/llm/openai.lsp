@@ -156,6 +156,27 @@ Supports both nested fields (prompt_tokens_details.cached_tokens) and flat ones.
    (openai-static-headers)
    (cons (cons :x-opencode-session session-id) extra)))
 
+(declaim (ftype (function (openai-connection) boolean) opencode-connection-p))
+
+(defun opencode-connection-p (connection)
+  "Return T when CONNECTION targets OpenCode."
+  (or (not (null (member (openai-connection-provider-id connection)
+                         '(:opencode :opencode-go :opencode-zen))))
+      (let ((url (openai-connection-base-url connection)))
+        (and (stringp url)
+             (not (null (search "opencode.ai" url :test #'char-equal)))))))
+
+(declaim (ftype (function (openai-connection) list) openai-request-headers))
+
+(defun openai-request-headers (connection)
+  "Return request headers for CONNECTION, including x-opencode-session only on OpenCode."
+  (let ((extra (openai-connection-headers connection)))
+    (if (opencode-connection-p connection)
+        (openai-headers (or *completion-session-id*
+                            (openai-connection-session-id connection))
+                        extra)
+        (merge-headers (openai-static-headers) extra))))
+
 ;;;; The request.
 
 (declaim (ftype (function (t) hash-table) tool-call->request))
@@ -434,9 +455,7 @@ Reasoning replay is enabled only for deepseek-v4.1-flash on OpenCode Go."
        (auth-apply dialect
                    (openai-connection-api-key connection)
                    request
-                   :extra (openai-headers
-                           (openai-connection-session-id connection)
-                           (openai-connection-headers connection)))
+                   :extra (openai-request-headers connection))
        (openai-connection-retries connection)))
      :dialect dialect :replay-p replay-p)))
 
@@ -517,9 +536,7 @@ from the connection."
            (auth-apply dialect
                        (openai-connection-api-key connection)
                        request
-                       :extra (openai-headers
-                               (openai-connection-session-id connection)
-                               (openai-connection-headers connection)))
+                       :extra (openai-request-headers connection))
            (openai-connection-retries connection)))
          (length texts)))))
 

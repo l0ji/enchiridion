@@ -194,11 +194,11 @@ overrides the default here rather than losing to it."
            (headers (enchiridion.llm::http-request-headers request))
            (body (enchiridion.llm:parse-json
                   (enchiridion.llm::http-request-body request))))
-      (testing "the path, the bearer token and the session header are unchanged"
+      (testing "the path and bearer token are unchanged, and x-opencode-session is omitted on non-OpenCode hosts"
         (ok (string= "https://api.openai.com/v1/chat/completions"
                      (enchiridion.llm::http-request-url request)))
         (ok (string= "Bearer k" (header :authorization headers)))
-        (ok (= 32 (length (header :x-opencode-session headers)))))
+        (ok (null (header :x-opencode-session headers))))
       (testing "and the body is the generic chat completions shape"
         (ok (string= "a-model" (getf body :model)))
         (ok (null (getf body :stream)))
@@ -735,3 +735,36 @@ overrides the default here rather than losing to it."
                    (header "anthropic-beta"
                            (enchiridion.llm::http-request-headers
                             (car seen))))))))
+
+(deftest opencode-session-header-is-scoped-and-honors-per-call-override ()
+  (let* ((seen (list nil))
+         (enchiridion.llm::*http-post-function* (capture-post *text-reply* seen))
+         (opencode (enchiridion.llm:openai-backend
+                    :base-url "https://opencode.ai/zen/go/v1"
+                    :provider-id :opencode
+                    :api-key "k"
+                    :model "deepseek-v4.1-flash"
+                    :session-id "BACKEND0000000000000000000000000"))
+         (other (enchiridion.llm:openai-backend
+                 :base-url "https://api.example.test/v1"
+                 :provider-id :openai
+                 :api-key "k"
+                 :model "gpt-4o")))
+    (testing "OpenCode backend sends its connection session-id by default"
+      (enchiridion.llm:complete opencode (list (enchiridion.llm:user-message "hi")))
+      (ok (string= "BACKEND0000000000000000000000000"
+                   (header :x-opencode-session
+                           (enchiridion.llm::http-request-headers (car seen))))))
+    (testing "OpenCode backend prefers *completion-session-id* when bound"
+      (let ((enchiridion.llm:*completion-session-id*
+              (enchiridion.llm:derive-session-id "turn:fluxer:session-42")))
+        (enchiridion.llm:complete opencode (list (enchiridion.llm:user-message "hi")))
+        (ok (string= enchiridion.llm:*completion-session-id*
+                     (header :x-opencode-session
+                             (enchiridion.llm::http-request-headers (car seen)))))))
+    (testing "non-OpenCode backend omits x-opencode-session even when *completion-session-id* is bound"
+      (let ((enchiridion.llm:*completion-session-id*
+              (enchiridion.llm:derive-session-id "turn:cli:default")))
+        (enchiridion.llm:complete other (list (enchiridion.llm:user-message "hi")))
+        (ok (null (header :x-opencode-session
+                          (enchiridion.llm::http-request-headers (car seen)))))))))

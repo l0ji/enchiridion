@@ -308,7 +308,11 @@ configured reasoning effort, billing tokens to *DERIVATION-TOKENS*,
   (let* ((completion
            (let ((enchiridion.llm:*http-deadline-limit-seconds* deadline-seconds)
                  (enchiridion.llm:*completion-max-tokens* max-tokens)
-                 (enchiridion.llm:*completion-reasoning-effort* *t2-deriver-reasoning-effort*))
+                 (enchiridion.llm:*completion-reasoning-effort* *t2-deriver-reasoning-effort*)
+                 (enchiridion.llm:*completion-session-id*
+                   (or enchiridion.llm:*completion-session-id*
+                       (enchiridion.llm:derive-session-id
+                        (format nil "t2:~A" (or session "default"))))))
              (enchiridion.llm:complete backend messages :model model)))
          (input (enchiridion.llm:completion-input-tokens completion))
          (output (enchiridion.llm:completion-output-tokens completion)))

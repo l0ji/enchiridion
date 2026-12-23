@@ -698,3 +698,12 @@ previous values are always put back."
              (completion (enchiridion.llm:parse-completion reply :dialect dialect)))
         (ok (string= "" (enchiridion.llm:completion-reasoning-text completion)))
         (ok (= 1 (length (enchiridion.llm:completion-tool-calls completion))))))))
+
+(deftest derive-session-id-is-deterministic-32-char-uppercase-hex ()
+  (let ((a1 (enchiridion.llm:derive-session-id "turn:cli:session-1"))
+        (a2 (enchiridion.llm:derive-session-id "turn:cli:session-1"))
+        (b (enchiridion.llm:derive-session-id "turn:sleep:session-2")))
+    (ok (= 32 (length a1)))
+    (ok (string= a1 a2))
+    (ng (string= a1 b))
+    (ok (every (lambda (ch) (find ch "0123456789ABCDEF")) a1))))

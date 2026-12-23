@@ -54,20 +54,27 @@ least one deftest form was expanded."
 (defun run-suites ()
   "Run every registered suite. Signal when there were none, and signal when
 any of them failed. Return the number of tests that ran."
-  (let ((accessor (suite-tests-accessor)))
-    (let ((names (loop for suite in (rove:all-suites)
-                       append (funcall accessor suite))))
-      (cond
-        ((null names)
-         (error "rove collected no tests. Every suite file defines no deftest, ~
+  (let* ((accessor (suite-tests-accessor))
+         (suites (loop for suite in (rove:all-suites)
+                       for tests = (funcall accessor suite)
+                       when tests collect tests))
+         (total (loop for tests in suites sum (length tests))))
+    (when (zerop total)
+      (error "rove collected no tests. Every suite file defines no deftest, ~
 or the suite was never compiled."))
-        (t
-         (format t "~&Running ~D test~:P in ~D suite~:P.~%"
-                 (length names) (suite-count))
-         (finish-output)
-         (multiple-value-bind (passed result)
-             (rove:run-tests names)
-           (declare (ignore result))
-           (unless passed
-             (error "Tests failed.")))
-         (length names))))))
+    (format t "~&Running ~D test~:P in ~D suite~:P.~%" total (length suites))
+    (finish-output)
+    (let ((failed-suites '()))
+      (dolist (tests suites)
+        (multiple-value-bind (passed result)
+            (rove:run-tests tests)
+          (declare (ignore result))
+          (unless passed
+            (push (package-name (symbol-package (first tests))) failed-suites)))
+        ;; Reclaim per-suite assertion history before the next suite so the full
+        ;; run stays well within SBCL's default 1 GiB dynamic space.
+        #+sbcl (sb-ext:gc :full t))
+      (when failed-suites
+        (error "Tests failed in ~D suite~:P: ~{~A~^, ~}."
+               (length failed-suites) (nreverse failed-suites)))
+      total)))

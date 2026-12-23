@@ -169,7 +169,8 @@
         in
         pkgs.runCommand name
           {
-            nativeBuildInputs = [ sbcl pkgs.sqlite pkgs.bash pkgs.coreutils pkgs.git ];
+            nativeBuildInputs = [ sbcl pkgs.sqlite pkgs.bash pkgs.coreutils pkgs.git ]
+              ++ lib.optionals run-tests [ pkgs.python3 ];
             LD_LIBRARY_PATH = lib.makeLibraryPath [ pkgs.sqlite pkgs.openssl ];
             SBCL_HOME = "${sbcl}/lib/sbcl";
             REGISTRY = registry;
@@ -187,7 +188,7 @@
             export ASDF_OUTPUT_TRANSLATIONS="(:output-translations ((\"$SOURCE_DIR/t/\" :**/ :*.*.*) \"$GATE_DIR/t/\") (t nil) :ignore-inherited-configuration)"
 
             run_sbcl() {
-              ${sbcl}/bin/sbcl ${lib.optionalString run-tests "--dynamic-space-size 3000"} \
+              ${sbcl}/bin/sbcl \
                 --non-interactive --no-userinit --no-sysinit \
                 --eval '(require :asdf)' \
                 --eval "${shellQuoted (muffled "$1")}"

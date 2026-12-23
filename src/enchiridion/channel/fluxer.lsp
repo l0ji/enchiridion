@@ -68,6 +68,9 @@ Prevents rapid retry loops when a gateway reaches READY and immediately closes."
 
 (defparameter +typing-fresh-seconds+ 8)
 
+(defparameter +dm-typing-fresh-seconds+ 11
+  "Freshness window for pre-turn DM typing events; covers 10s mobile TYPING_START intervals.")
+
 (defparameter +typing-timeout-seconds+ 5
   "HTTP timeout in seconds for a single outbound typing indicator request.")
 
@@ -487,6 +490,13 @@ Deny-by-default: NIL/empty/non-list allowlists and non-string entries match noth
   (let ((value (and (consp data) (getf data key))))
     (if (stringp value) value "")))
 
+(defun id-field (data key)
+  "Return string or integer snowflake KEY in DATA as a string, or \"\" if absent."
+  (let ((value (and (consp data) (getf data key))))
+    (cond ((stringp value) value)
+          ((integerp value) (princ-to-string value))
+          (t ""))))
+
 (declaim (ftype (function (t) boolean) direct-message-p))
 
 (defun direct-message-p (data)
@@ -497,9 +507,8 @@ Deny-by-default: NIL/empty/non-list allowlists and non-string entries match noth
 (declaim (ftype (function (t) boolean) guild-event-p))
 
 (defun guild-event-p (data)
-  "Return T when DATA carries a non-NIL :guild_id."
-  (let ((guild (and (consp data) (getf data :guild_id))))
-    (and guild (not (null guild)))))
+  "Return T when DATA carries a non-blank :guild_id."
+  (not (null (non-blank-string (id-field data :guild_id)))))
 
 (declaim (ftype (function (t) boolean) bot-author-p))
 
@@ -1698,17 +1707,29 @@ sequence filter does not drop new-session dispatches (which restart at 1) as rep
                           (:suppress-mentions-p boolean)) list)
                 send-reply))
 
+(declaim (ftype (function (string string) boolean) post-typing))
+
 (defun send-reply (channel target text &key reply-to suppress-mentions-p)
-  "Send scrubbed TEXT in chunks, referencing REPLY-TO on the first chunk only."
+  "Send scrubbed TEXT in chunks, referencing REPLY-TO on the first chunk only.
+When outbound typing is enabled, emits POST /typing strictly before posting so
+the indicator only appears while actively writing a message to the channel."
   (let ((*send-channel* channel)
-        (*send-deadline* (+ (real-seconds) +reply-deadline-seconds+)))
+        (*send-deadline* (+ (real-seconds) +reply-deadline-seconds+))
+        (token (fluxer-channel-token channel))
+        (typing-p (and (channel-outbound-typing-p channel)
+                       (fluxer-channel-typing-worker channel)
+                       (non-blank-string (fluxer-channel-token channel))
+                       (non-blank-string target))))
     (enchiridion.compat:with-deadline
         (+reply-deadline-seconds+
          :on-timeout (error 'enchiridion.errors:transport-error :detail "reply timed out"))
       (loop for piece in (outbound-chunks text +message-limit+)
             for anchor = (non-blank-string reply-to) then nil
-            for id = (post-message (fluxer-channel-token channel) target piece anchor
-                                   :suppress-mentions-p suppress-mentions-p)
+            for id = (progn
+                       (when typing-p
+                         (post-typing token target))
+                       (post-message token target piece anchor
+                                     :suppress-mentions-p suppress-mentions-p))
             when id collect id))))
 
 ;;;; Reaction lifecycle: ⏳ queued -> 🔧 processing -> cleared on delivery (or ⚠️ on failure/eviction).
@@ -2075,7 +2096,9 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
          :body-limit 4096)
         t)
     (error (condition)
-      (note "the typing indicator for ~A failed: ~A" channel-id condition)
+      (note "the typing indicator for ~A failed: ~A"
+            channel-id (or (ignore-errors (enchiridion.errors:condition-report-line condition))
+                           (type-of condition)))
       nil)))
 
 (declaim (ftype (function (fluxer-channel t) null) start-typing-indicator))
@@ -2256,7 +2279,12 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
   (let ((lock (fluxer-channel-pending-lock channel)))
     (bordeaux-threads:with-lock-held (lock)
       (flet ((claim (data)
-               (when track-p (setf (fluxer-channel-handling-p channel) t))
+               (when track-p
+                 (setf (fluxer-channel-handling-p channel) t)
+                 (unless (room-batch-p data)
+                   (let ((route (inbound-route data)))
+                     (when route
+                       (setf (fluxer-channel-active-route channel) route)))))
                data))
         (loop
           (when (fluxer-channel-stopping-p channel)
@@ -2276,9 +2304,9 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
 
 ;;;; The worker: the one thread that runs a turn.
 
-(defun typing-expires-at (channel route)
+(defun typing-expires-at (channel route &optional (fresh +typing-fresh-seconds+))
   (let ((entry (assoc route (fluxer-channel-typing channel) :test #'equal)))
-    (when entry (+ (cdr entry) +typing-fresh-seconds+))))
+    (when entry (+ (cdr entry) fresh))))
 
 (defun claim-followups (channel select route grace
                         &key (clock #'real-seconds) (wait #'bordeaux-threads:condition-wait))
@@ -2320,11 +2348,13 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
                                            (wait #'bordeaux-threads:condition-wait))
   "Wait briefly after INITIAL for rapid follow-up DMs on the same route so a
 burst of small messages enters one turn together. Extends while messages arrive
-or the sender is actively typing, bounded by :TYPING-WAIT-SECONDS (or debounce)."
-  (let ((debounce (dm-debounce-seconds channel))
-        (route (inbound-route initial)))
+or the sender is actively typing, bounded by :TYPING-WAIT-SECONDS (or debounce)
+per message and capped at 30 seconds total."
+  (let* ((debounce (dm-debounce-seconds channel))
+         (typing-wait (status-seconds channel :typing-wait-seconds 0 30))
+         (route (inbound-route initial)))
     (when (and (fluxer-channel-followups-p channel)
-               (plusp debounce)
+               (or (plusp debounce) (plusp typing-wait))
                route)
       (labels ((text (data) (text-field data :content))
                (matches (data)
@@ -2334,9 +2364,10 @@ or the sender is actively typing, bounded by :TYPING-WAIT-SECONDS (or debounce).
         (let* ((lock (fluxer-channel-pending-lock channel))
                (select (enchiridion.channel:make-followup-selector
                         #'matches #'text :count +dm-burst-message-limit+))
-               (max-wait (max debounce (status-seconds channel :typing-wait-seconds 0 30)))
+               (max-wait (max debounce typing-wait))
                (first-at (funcall clock))
-               (hard-deadline (+ first-at max-wait))
+               (burst-ceiling (+ first-at (max max-wait 30)))
+               (hard-deadline (min burst-ceiling (+ first-at max-wait)))
                (quiet-deadline (min hard-deadline (+ first-at debounce)))
                (collected nil))
           (bordeaux-threads:with-lock-held (lock)
@@ -2350,12 +2381,15 @@ or the sender is actively typing, bounded by :TYPING-WAIT-SECONDS (or debounce).
                   (setf (fluxer-channel-pending channel) waiting)
                   (dolist (item claimed)
                     (push item collected))
-                  (setf quiet-deadline (min hard-deadline (+ (funcall clock) debounce)))
+                  (let ((now (funcall clock)))
+                    (setf hard-deadline (min burst-ceiling (+ now max-wait))
+                          quiet-deadline (min hard-deadline (+ now debounce))))
                   (unless room-p
                     (return (nreverse collected))))
                 (unless claimed
                   (let* ((now (funcall clock))
-                         (typing-end (when room-p (typing-expires-at channel route)))
+                         (typing-end (when room-p
+                                       (typing-expires-at channel route +dm-typing-fresh-seconds+)))
                          (wait-until (min hard-deadline
                                           (if (and typing-end (> typing-end quiet-deadline))
                                               typing-end
@@ -2413,7 +2447,6 @@ and pulses the outbound typing indicator after each send so long work stays visi
                              anchor)))
              (send-reply channel target text :reply-to reply-to)
              (incf sent)
-             (pulse-typing-indicator channel)
              "Sent.")))))))
 
 (defun set-active-reactions (channel keys &optional route)
@@ -2453,7 +2486,6 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
            (set-active-reactions channel keys route)
            (dolist (k keys)
              (enqueue-reaction channel k :processing))
-           (start-typing-indicator channel target)
            (cond
              ((not (functionp turn))
               (note "there is no turn function, so ~A was not answered."
@@ -2572,7 +2604,8 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
                     (let ((burst (collect-dm-burst channel data)))
                       (handle-inkbound channel data :burst burst)))
              (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
-               (setf (fluxer-channel-handling-p channel) nil))))
+               (setf (fluxer-channel-handling-p channel) nil
+                     (fluxer-channel-active-route channel) nil))))
   nil)
 
 (defmethod enchiridion.channel:channel-pause ((channel fluxer-channel))
@@ -2859,8 +2892,16 @@ resumed sessions keep their existing cursor."
 
 (defun note-typing (channel data)
   "Record typing only for the sender of an active or queued DM."
-  (let ((route (and (consp data) (not (guild-event-p data))
-                    (dm-route (text-field data :channel_id) (text-field data :user_id)))))
+  (let* ((channel-id (id-field data :channel_id))
+         (user-id (or (non-blank-string (id-field data :user_id))
+                      (let ((user (and (consp data) (getf data :user))))
+                        (and (consp user) (non-blank-string (id-field user :id))))
+                      (let ((member (and (consp data) (getf data :member))))
+                        (and (consp member)
+                             (let ((user (getf member :user)))
+                               (and (consp user) (non-blank-string (id-field user :id))))))))
+         (route (and (consp data) (not (guild-event-p data))
+                     (dm-route channel-id user-id))))
     (when route
       (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
         (when (and (not (fluxer-channel-stopping-p channel))

@@ -2431,3 +2431,81 @@ message: the frame tests do that once, at the edge.")
       (enchiridion.channel:channel-pause channel)
       (ng (enchiridion.channel.fluxer::fluxer-channel-room-flood-muted-p channel))
       (ok (zerop (enchiridion.channel.fluxer::fluxer-channel-room-ambient-chars channel))))))
+
+(deftest mobile-typing-holds-off-new-turn-across-claim-and-10s-interval ()
+  (let* ((channel (enchiridion.channel.fluxer:make-fluxer-channel
+                   :config '(:allowed-users ("u-1")
+                             :dm-debounce-seconds 0
+                             :typing-wait-seconds 15)
+                   :followups-p t))
+         (m1 (list* :id "m-1" :content "hey" +direct-message+))
+         (m2 (list* :id "m-2" :content "full question" +direct-message+)))
+    (enchiridion.channel.fluxer::enqueue-inkbound channel m1)
+    ;; Claiming a DM atomically sets active-route so TYPING_START arriving before
+    ;; collect-dm-burst is not dropped.
+    (let ((claimed (enchiridion.channel.fluxer::claim-inkbound channel :track-p t)))
+      (ok (equal m1 claimed))
+      (ok (equal '("d-1" "u-1")
+                 (enchiridion.channel.fluxer::fluxer-channel-active-route channel)))
+      ;; Blank guild_id or nested user/id still counts as DM typing.
+      (enchiridion.channel.fluxer::note-typing
+       channel '(:channel_id "d-1" :guild_id "" :user (:id "u-1")))
+      (ok (equal '(("d-1" "u-1"))
+                 (mapcar #'car (enchiridion.channel.fluxer::fluxer-channel-typing channel))))
+      ;; Even with dm-debounce-seconds=0, fresh typing holds off the turn and
+      ;; survives a 9.5s mobile TYPING_START gap (freshness window is 11s).
+      (let* ((now 100)
+             (step 0))
+        (setf (cdar (enchiridion.channel.fluxer::fluxer-channel-typing channel)) now)
+        (let ((burst (enchiridion.channel.fluxer::collect-dm-burst
+                      channel claimed
+                      :clock (lambda () now)
+                      :wait (lambda (event lock &key timeout)
+                              (declare (ignore event lock))
+                              (incf step)
+                              (cond
+                                ((= step 1)
+                                 (incf now (min timeout 9.5))
+                                 (setf (cdar (enchiridion.channel.fluxer::fluxer-channel-typing channel))
+                                       now))
+                                ((= step 2)
+                                 (incf now 1)
+                                 (push m2 (enchiridion.channel.fluxer::fluxer-channel-pending channel)))
+                                (t
+                                 (incf now timeout)))))))
+          (ok (= 1 (length burst)))
+          (ok (string= "full question" (getf (first burst) :content))))))))
+
+(deftest outbound-typing-fires-only-when-sending-a-message ()
+  (let ((events '())
+        (channel nil))
+    (setf channel
+          (enchiridion.channel.fluxer:make-fluxer-channel
+           :config '(:allowed-users ("u-1") :outbound-typing t)
+           :turn (lambda (message)
+                   (declare (ignore message))
+                   (push (list :during-turn
+                               (enchiridion.channel.fluxer::fluxer-channel-typing-target
+                                channel))
+                         events)
+                   (list :ok-p t :reply "hello there"))))
+    (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake-token"
+          (enchiridion.channel.fluxer::fluxer-channel-typing-worker channel) :live)
+    (let ((enchiridion.llm::*http-request-function*
+            (lambda (url &rest options)
+              (push (list :http (getf options :method) url) events)
+              "{\"id\":\"reply-1\"}")))
+      (enchiridion.channel.fluxer::handle-inkbound channel +direct-message+)
+      (let ((ordered (nreverse events)))
+        ;; Typing target is NIL while the turn executes (thinking/tools).
+        (ok (equal '(:during-turn nil) (first ordered)))
+        ;; POST /typing fires strictly before POST /messages when writing the reply.
+        (let ((typing-pos (position-if (lambda (e)
+                                         (and (eq :http (first e))
+                                              (search "/typing" (third e))))
+                                       ordered))
+              (msg-pos (position-if (lambda (e)
+                                      (and (eq :http (first e))
+                                           (search "/messages" (third e))))
+                                    ordered)))
+          (ok (and typing-pos msg-pos (< typing-pos msg-pos))))))))

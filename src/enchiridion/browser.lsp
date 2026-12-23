@@ -76,7 +76,8 @@
     (unless (enabled-p)
       (error "Browser support is disabled; set ENCHIRIDION_BROWSER_WORKER."))
     (let ((process (uiop:launch-program
-                    (list "/usr/bin/env" "-i" "PATH=/usr/bin:/bin" "HOME=/tmp"
+                    (list (if (probe-file "/usr/bin/env") "/usr/bin/env" "env")
+                          "-i" "PATH=/usr/bin:/bin" "HOME=/tmp"
                           (worker-command))
                     :input :stream :output :stream
                     :error-output *error-output*

@@ -221,17 +221,36 @@ Non-root processes skip privilege dropping."
 
 (defun child-environment ()
   "Return the allowlisted environment for child processes so supervisor secrets are not inherited."
-  (let ((entries (list (format nil "PATH=~A" "/usr/local/bin:/usr/bin:/bin")
-                       (format nil "HOME=~A" (or (uiop:getenv "ENCHIRIDION_HOME") "/tmp")))))
+  (let* ((agent-home (uiop:getenv "ENCHIRIDION_AGENT_HOME"))
+         (agent-path (or (uiop:getenv "ENCHIRIDION_AGENT_PATH")
+                         "/usr/local/bin:/usr/bin:/bin"))
+         (home (or (and agent-home (plusp (length agent-home)) agent-home)
+                   (uiop:getenv "ENCHIRIDION_HOME")
+                   "/tmp"))
+         (entries (list (format nil "PATH=~A" agent-path)
+                        (format nil "HOME=~A" home))))
     ;; Pass ASDF_OUTPUT_TRANSLATIONS so the child reuses supervisor fasls instead of recompiling.
     (dolist (name '("SBCL_HOME" "CL_SOURCE_REGISTRY" "ASDF_OUTPUT_TRANSLATIONS"
                     "ENCHIRIDION_HOME"
                     "ENCHIRIDION_SOURCE" "ENCHIRIDION_SBCL" "ENCHIRIDION_GIT"
                     "ENCHIRIDION_LOG_LEVEL"
-                    "LD_LIBRARY_PATH" "XDG_CACHE_HOME" "XDG_CONFIG_HOME"))
+                    "LD_LIBRARY_PATH"
+                    "SSL_CERT_FILE" "NIX_SSL_CERT_FILE"
+                    "NIX_REMOTE" "NIX_CONFIG" "NIX_PATH"))
       (let ((value (uiop:getenv name)))
         (when value
           (push (format nil "~A=~A" name value) entries))))
+    ;; Give the unprivileged broker writable XDG dirs when ENCHIRIDION_AGENT_HOME is set
+    ;; (SBCL still reads compiled fasls via ASDF_OUTPUT_TRANSLATIONS).
+    (if (and agent-home (plusp (length agent-home)))
+        (progn
+          (push (format nil "XDG_CACHE_HOME=~A/.cache" agent-home) entries)
+          (push (format nil "XDG_CONFIG_HOME=~A/.config" agent-home) entries)
+          (push (format nil "XDG_STATE_HOME=~A/.local/state" agent-home) entries))
+        (dolist (name '("XDG_CACHE_HOME" "XDG_CONFIG_HOME" "XDG_STATE_HOME"))
+          (let ((value (uiop:getenv name)))
+            (when value
+              (push (format nil "~A=~A" name value) entries)))))
     entries))
 
 (declaim (ftype (function (pathname &key (:uid t) (:gid t) (:timeout t)

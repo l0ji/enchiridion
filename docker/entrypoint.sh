@@ -154,8 +154,8 @@ for name in agents run tmp workspace backups; do
   mkdir -p "$directory"
   chown -hR -P "$AGENT_UID:$AGENT_GID" "$directory"
 done
-mkdir -p /home/agent
-chown "$AGENT_UID:$AGENT_GID" /home/agent
+mkdir -p /home/agent /home/agent/.cache /home/agent/.config /home/agent/.local/state
+chown -R "$AGENT_UID:$AGENT_GID" /home/agent
 
 # Seed persistent /nix volume on first boot when using the nix-runtime image.
 if [ -d /opt/nix-seed ] && [ ! -d /nix/store ]; then
@@ -209,6 +209,8 @@ for nix_bin in /home/agent/.nix-profile/bin /nix/var/nix/profiles/default/bin; d
     AGENT_PATH="$AGENT_PATH:$nix_bin"
   fi
 done
+export ENCHIRIDION_AGENT_HOME=/home/agent
+export ENCHIRIDION_AGENT_PATH="$AGENT_PATH"
 export PATH="$AGENT_PATH"
 
 log "supervisor uid $(id -u), agent uid $(id -u agent)"

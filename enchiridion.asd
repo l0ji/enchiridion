@@ -113,7 +113,8 @@
          (:file "gates")
          (:file "derive")
          (:file "seed")
-         (:file "state")))
+         (:file "state")
+         (:file "backup")))
        (:module "tools"
         :serial t
         :default-component-class "cl-source-file.lsp"
@@ -136,6 +137,7 @@
            (:file "proactive")
            (:file "reply")
            (:file "web")
+           (:file "paperclips")
            (:file "register")))))
        (:file "hooks")
        (:module "plugin"

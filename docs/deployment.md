@@ -100,6 +100,20 @@ docker compose exec -e ENCHIRIDION_CONFIG=/etc/enchiridion/config.lsp \
 Use the same prefix for `tasks`, `usage`, `memory`, `reload`, `channels`, and
 `heartbeat`.
 
+### Modular overlays and Nix support
+
+`compose.yml` persists agent state in `enchiridion-state` (`/var/lib/enchiridion`, including `workspace/` and `backups/`) and agent dotfiles/caches in `enchiridion-home` (`/home/agent`). Stack optional Compose overlays to add capabilities:
+
+| Overlay | Purpose | Command |
+| --- | --- | --- |
+| `compose.nix.yml` | Self-contained single-user Nix (`uid 1000`) with persistent `enchiridion-nix:/nix` store | `docker compose -f compose.yml -f compose.nix.yml up -d --build` |
+| `compose.nix-host.yml` | Share a NixOS host's `/nix/store` (ro) and `nix-daemon` socket | `docker compose -f compose.yml -f compose.nix-host.yml up -d` |
+| `compose.browser.yml` | Isolated Playwright Chromium sidecar | `docker compose -f compose.yml -f compose.browser.yml up -d --build` |
+
+Combine Nix and the browser sidecar with `ENCHIRIDION_BUILD_TARGET=nix-browser-client docker compose -f compose.yml -f compose.browser.yml -f compose.nix.yml up -d --build`.
+
+For safe offline snapshots, run `enchiridion stop-if-idle` (stops only when no turn, tick, or T2 wave is in flight), then `enchiridion backup <dest-dir>` and `enchiridion restore <backup-dir> [--preview | --apply]` or `enchiridion restore --rollback`.
+
 ## Private remote access (Tailscale Serve)
 
 Compose binds HTTP to loopback only, and bearer tokens do not encrypt traffic.

@@ -7,6 +7,8 @@
   (transport :http :type keyword)     ; :HTTP or :STDIO
   (url nil :type (or null string))
   (headers '() :type list)
+  (token-command nil :type list)
+  (cached-token nil :type (or null string))
   (command nil :type (or null string))
   (args '() :type list)
   (env '() :type list)
@@ -15,42 +17,88 @@
   (next-id 0 :type (integer 0 *))
   (lock (bordeaux-threads:make-lock "enchiridion-mcp-client")))
 
-(defun make-mcp-client (&key name (transport :http) url headers command args env)
+(defun make-mcp-client (&key name (transport :http) url headers token-command command args env)
   "Construct an MCP-CLIENT for either :HTTP (Streamable HTTP) or :STDIO."
   (%make-mcp-client :name (or name "mcp")
                     :transport transport
                     :url url
                     :headers headers
+                    :token-command token-command
                     :command command
                     :args args
                     :env env))
 
+(defun mcp-client-fetch-token (client)
+  "Execute CLIENT's :TOKEN-COMMAND argv list (no shell) and cache the trimmed token."
+  (let ((cmd (mcp-client-token-command client)))
+    (unless (and (consp cmd) (every #'stringp cmd))
+      (error 'enchiridion.errors:backend-error
+             :backend (mcp-client-name client)
+             :detail "MCP token-command must be a non-empty list of strings."))
+    (multiple-value-bind (output err-output code)
+        (uiop:run-program cmd
+                          :output :string
+                          :error-output :string
+                          :ignore-error-status t)
+      (declare (ignore err-output))
+      (unless (eql code 0)
+        (error 'enchiridion.errors:backend-error
+               :backend (mcp-client-name client)
+               :detail (format nil "MCP token-command exited with status ~D." code)))
+      (let ((token (string-trim '(#\Space #\Tab #\Newline #\Return) (or output ""))))
+        (when (zerop (length token))
+          (error 'enchiridion.errors:backend-error
+                 :backend (mcp-client-name client)
+                 :detail "MCP token-command produced an empty token."))
+        (setf (mcp-client-cached-token client) token)
+        token))))
+
+(defun mcp-client-auth-headers (client &key refresh-p)
+  "Return dynamic Authorization header alist when CLIENT has :TOKEN-COMMAND."
+  (when (mcp-client-token-command client)
+    (let ((token (if (or refresh-p (null (mcp-client-cached-token client)))
+                     (mcp-client-fetch-token client)
+                     (mcp-client-cached-token client))))
+      (list (cons "Authorization" (format nil "Bearer ~A" token))))))
+
 (defun next-mcp-rpc-id (client)
   (incf (mcp-client-next-id client)))
 
+(defun mcp-client-http-post (client body &key refresh-token-p)
+  "Execute one HTTP POST for CLIENT, capturing Mcp-Session-Id."
+  (let ((headers (append (list (cons :content-type "application/json")
+                               (cons :accept "application/json, text/event-stream")
+                               (cons "MCP-Protocol-Version" +mcp-protocol-version+))
+                         (when (mcp-client-session-id client)
+                           (list (cons "Mcp-Session-Id" (mcp-client-session-id client))))
+                         (mcp-client-auth-headers client :refresh-p refresh-token-p)
+                         (mcp-client-headers client))))
+    (multiple-value-bind (rbody status rheaders)
+        (dexador:post (mcp-client-url client)
+                      :headers headers
+                      :content body
+                      :read-timeout 180
+                      :connect-timeout 15)
+      (declare (ignore status))
+      (when (hash-table-p rheaders)
+        (let ((sid (or (gethash "mcp-session-id" rheaders)
+                       (gethash "Mcp-Session-Id" rheaders))))
+          (when (and (stringp sid) (plusp (length sid)))
+            (setf (mcp-client-session-id client) sid))))
+      rbody)))
+
 (defun mcp-client-rpc-http (client method &optional params)
-  "Send one JSON-RPC request to CLIENT's Streamable HTTP endpoint and return its result."
+  "Send one JSON-RPC request to CLIENT's Streamable HTTP endpoint and return its result.
+When :TOKEN-COMMAND is configured and the server answers HTTP 401, refreshes the token once and retries."
   (let* ((id (next-mcp-rpc-id client))
          (body (make-jsonrpc-request id method params))
-         (headers (append (list (cons :content-type "application/json")
-                                (cons :accept "application/json, text/event-stream")
-                                (cons "MCP-Protocol-Version" +mcp-protocol-version+))
-                          (when (mcp-client-session-id client)
-                            (list (cons "Mcp-Session-Id" (mcp-client-session-id client))))
-                          (mcp-client-headers client)))
-         (reply (multiple-value-bind (rbody status rheaders)
-                    (dexador:post (mcp-client-url client)
-                                  :headers headers
-                                  :content body
-                                  :read-timeout 180
-                                  :connect-timeout 15)
-                  (declare (ignore status))
-                  (when (hash-table-p rheaders)
-                    (let ((sid (or (gethash "mcp-session-id" rheaders)
-                                   (gethash "Mcp-Session-Id" rheaders))))
-                      (when (and (stringp sid) (plusp (length sid)))
-                        (setf (mcp-client-session-id client) sid))))
-                  rbody))
+         (reply (handler-case
+                    (mcp-client-http-post client body)
+                  (dexador.error:http-request-failed (err)
+                    (if (and (eql (dexador.error:response-status err) 401)
+                             (mcp-client-token-command client))
+                        (mcp-client-http-post client body :refresh-token-p t)
+                        (error err)))))
          (msg (parse-jsonrpc-message reply)))
     (unless msg
       (error 'enchiridion.errors:backend-error

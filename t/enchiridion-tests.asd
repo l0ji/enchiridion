@@ -92,7 +92,8 @@
      (:file "belief-canary-test")
      (:file "compaction-tree-test")
      (:file "critic-procedures-audit-test")
-     (:file "extensibility-test"))))
+     (:file "extensibility-test")
+     (:file "connectome-ops-test"))))
 
   ;; Every suite rove collected is run, and the count is checked first. The
   ;; obvious implementation, (rove:run "enchiridion-tests"), finds nothing

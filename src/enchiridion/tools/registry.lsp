@@ -87,11 +87,42 @@ and on-demand JSON conversion."
   (clrhash *registry*)
   nil)
 
+(defvar *denied-tools* nil
+  "List of normalized tool names denied at dispatch and hidden from the model.")
+
+(declaim (ftype (function (t) boolean) tool-denied-p))
+
+(defun tool-denied-p (name)
+  "Return T when NAME is in *DENIED-TOOLS*."
+  (and *denied-tools*
+       (not (null (member (normalize-tool-name name) *denied-tools* :test #'string=)))))
+
+(declaim (ftype (function (t) list) set-denied-tools))
+
+(defun set-denied-tools (names)
+  "Replace *DENIED-TOOLS* with the normalized tool names in NAMES."
+  (setf *denied-tools*
+        (remove-duplicates (mapcar #'normalize-tool-name names) :test #'string=)))
+
+(declaim (ftype (function (t) list) deny-tool))
+
+(defun deny-tool (name)
+  "Add NAME to *DENIED-TOOLS* and return the updated list."
+  (pushnew (normalize-tool-name name) *denied-tools* :test #'string=))
+
+(declaim (ftype (function (t) list) allow-tool))
+
+(defun allow-tool (name)
+  "Remove NAME from *DENIED-TOOLS* and return the updated list."
+  (setf *denied-tools*
+        (remove (normalize-tool-name name) *denied-tools* :test #'string=)))
+
 (defun tool-visible-p (tool)
-  "Return T when TOOL is :PINNED or activated in *ACTIVE-LAZY-TOOLS*."
-  (or (not (eq (tool-visibility tool) :lazy))
-      (and (hash-table-p *active-lazy-tools*)
-           (not (null (gethash (tool-name tool) *active-lazy-tools*))))))
+  "Return T when TOOL is not denied and is :PINNED or activated in *ACTIVE-LAZY-TOOLS*."
+  (and (not (tool-denied-p (tool-name tool)))
+       (or (not (eq (tool-visibility tool) :lazy))
+           (and (hash-table-p *active-lazy-tools*)
+                (not (null (gethash (tool-name tool) *active-lazy-tools*)))))))
 
 (declaim (ftype (function () list) visible-tools))
 
@@ -111,6 +142,10 @@ and on-demand JSON conversion."
 Signals TOOL-ERROR without mutating *ACTIVE-LAZY-TOOLS* if activating NAME would exceed *SCHEMA-BUDGET*."
   (let* ((key (normalize-tool-name name))
          (tool (find-tool key)))
+    (when (tool-denied-p key)
+      (error 'enchiridion.errors:tool-error
+             :tool key
+             :detail (format nil "Tool ~A is denied by policy." key)))
     (when tool
       (when (eq (tool-visibility tool) :lazy)
         (unless (hash-table-p *active-lazy-tools*)
@@ -185,6 +220,11 @@ Signals BUDGET-EXCEEDED if total schema tokens exceed *SCHEMA-BUDGET*."
 (defun dispatch (name arguments &key generation)
   "Look up NAME, optionally check GENERATION, validate ARGUMENTS, and invoke its handler.
 Signals NOT-FOUND, CONFIGURATION-ERROR, SCHEMA-ERROR, or wraps handler errors in TOOL-ERROR."
+  (let ((key (normalize-tool-name name)))
+    (when (tool-denied-p key)
+      (error 'enchiridion.errors:tool-error
+             :tool key
+             :detail (format nil "Tool ~A is denied by policy." key))))
   (let ((tool (find-tool name)))
     (unless tool
       (error 'enchiridion.errors:not-found :kind "tool" :name name))

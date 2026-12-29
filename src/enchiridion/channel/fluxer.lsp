@@ -1003,6 +1003,8 @@ before websocket-driver discards it."))
    (room-wake-time :accessor fluxer-channel-room-wake-time :initform nil)
    (room-ambient-chars :accessor fluxer-channel-room-ambient-chars :initform 0 :type integer)
    (room-flood-muted-p :accessor fluxer-channel-room-flood-muted-p :initform nil :type boolean)
+   (room-judge-failures :accessor fluxer-channel-room-judge-failures :initform 0 :type (integer 0 *))
+   (room-judge-last-error :accessor fluxer-channel-room-judge-last-error :initform nil :type (or null string))
    (reuse :reader fluxer-channel-reuse :initform (enchiridion.channel:make-turn-reuse))
    (followups-p :reader fluxer-channel-followups-p :initarg :followups-p :initform nil
                 :type boolean)
@@ -2560,6 +2562,41 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
 
 (declaim (ftype (function (fluxer-channel room-batch) null) handle-room-batch))
 
+(defparameter +room-judge-failure-alert-threshold+ 3
+  "Consecutive room-judge failures before logging a degraded-judge warning.")
+
+(declaim (ftype (function (fluxer-channel string) (integer 0 *)) record-room-judge-failure))
+
+(defun record-room-judge-failure (channel detail)
+  "Increment CHANNEL's consecutive room-judge failure counter and warn once degraded."
+  (let ((count (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
+                 (setf (fluxer-channel-room-judge-last-error channel) detail)
+                 (incf (fluxer-channel-room-judge-failures channel)))))
+    (when (>= count +room-judge-failure-alert-threshold+)
+      (enchiridion.log:log-warn :fluxer
+                                "room judge degraded (~D consecutive failures; last: ~A)"
+                                count detail))
+    count))
+
+(declaim (ftype (function (fluxer-channel) null) reset-room-judge-failures))
+
+(defun reset-room-judge-failures (channel)
+  "Clear CHANNEL's consecutive room-judge failure counter after a healthy verdict."
+  (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
+    (setf (fluxer-channel-room-judge-failures channel) 0
+          (fluxer-channel-room-judge-last-error channel) nil))
+  nil)
+
+(declaim (ftype (function (fluxer-channel) list) fluxer-room-judge-health))
+
+(defun fluxer-room-judge-health (channel)
+  "Return a plist describing CHANNEL's room-judge health."
+  (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
+    (let ((count (fluxer-channel-room-judge-failures channel)))
+      (list :consecutive-failures count
+            :last-error (fluxer-channel-room-judge-last-error channel)
+            :degraded-p (>= count +room-judge-failure-alert-threshold+)))))
+
 (defun handle-room-batch (channel batch)
   "Reply to the platform route without entering the DM turn or reaction paths."
   (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
@@ -2577,9 +2614,15 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
                    (handler-case
                        (enchiridion.compat:with-deadline
                            (15 :on-timeout
-                               (progn (note "the room judge deadline expired.") t))
-                         (not (null (funcall judge (room-batch-messages batch)))))
+                               (progn
+                                 (record-room-judge-failure channel "deadline expired")
+                                 (note "the room judge deadline expired.")
+                                 t))
+                         (let ((verdict (not (null (funcall judge (room-batch-messages batch))))))
+                           (reset-room-judge-failures channel)
+                           verdict))
                      (error (condition)
+                       (record-room-judge-failure channel (format nil "~A" (type-of condition)))
                        (note "the room judge failed (~A)." (type-of condition))
                        t)))))
         (when speak-p

@@ -133,6 +133,7 @@ CODE, when set, is the stable machine-readable reason a follow-up was refused."
   (turn nil :type t)
   (health nil :type t)
   (usage nil :type t)
+  (context-preview nil :type t)
   (token nil :type t)
   (bind "127.0.0.1" :type string)
   (port 8787 :type (integer 0 65535))
@@ -148,13 +149,13 @@ CODE, when set, is the stable machine-readable reason a follow-up was refused."
   (attachments (make-hash-table :test #'equal) :type hash-table)
   (attachment-lock (bordeaux-threads:make-lock "enchiridion http attachments") :type t))
 
-(declaim (ftype (function (&key (:turn t) (:health t) (:usage t) (:token t)
+(declaim (ftype (function (&key (:turn t) (:health t) (:usage t) (:context-preview t) (:token t)
                                 (:bind string) (:port integer) (:body-limit integer)
                                 (:followups-p boolean) (:paused-p boolean))
                           http-service)
                 make-http-service))
 
-(defun make-http-service (&key turn health usage token (bind "127.0.0.1") (port 8787)
+(defun make-http-service (&key turn health usage context-preview token (bind "127.0.0.1") (port 8787)
                                (body-limit +http-body-limit+) (followups-p nil)
                                (paused-p nil))
   "Construct an HTTP-SERVICE without binding a port. Trims BIND and TOKEN;
@@ -169,7 +170,7 @@ reply_to supplies prior work."
   (let ((bind (string-trim '(#\Space #\Tab) bind))
         (token (and (stringp token)
                     (string-trim '(#\Space #\Tab #\Newline #\Return) token))))
-    (%make-http-service :turn turn :health health :usage usage
+    (%make-http-service :turn turn :health health :usage usage :context-preview context-preview
                         :token (if (and token (plusp (length token))) token nil)
                         :bind (if (plusp (length bind)) bind "127.0.0.1")
                         :port port
@@ -837,6 +838,30 @@ callback (200 when ready, 503 otherwise)."
 (declaim (ftype (function (http-service http-request) (values integer string))
                 usage-response))
 
+(declaim (ftype (function (http-service) (values integer string))
+                debug-context-response))
+
+(defun debug-context-response (service)
+  "Return (VALUES status body) for GET /debug/context, or 404 when disabled."
+  (let ((fn (http-service-context-preview service)))
+    (if (functionp fn)
+        (let ((preview (funcall fn)))
+          (values 200
+                  (json-text
+                   (json-object
+                    "agent" (or (getf preview :agent) "")
+                    "channel" (string-downcase (string (or (getf preview :channel) :http)))
+                    "system_chars" (or (getf preview :system-chars) 0)
+                    "system_tokens_approx" (or (getf preview :system-tokens-approx) 0)
+                    "visible_tool_count" (or (getf preview :visible-tool-count) 0)
+                    "tool_schema_tokens" (or (getf preview :tool-schema-tokens) 0)
+                    "over_cap_blocks" (coerce (mapcar (lambda (s) (string-downcase (string s)))
+                                                      (getf preview :over-cap-blocks))
+                                              'vector)
+                    "denied_tools" (coerce (or (getf preview :denied-tools) '()) 'vector)
+                    "system_prompt" (or (getf preview :system-prompt) "")))))
+        (values 404 (error-body "context preview is not enabled")))))
+
 (defun usage-response (service request)
   "Return (VALUES status body) for GET /usage, or 503 when no store is open or readable."
   (let ((report (and (http-service-usage service)
@@ -1045,7 +1070,9 @@ until an empty :BEFORE-FINAL drain closes admission."
        (health-response service))
       ((and (string= method "GET") (string= path "/usage"))
        (usage-response service request))
-      ((member path '("/message" "/health" "/usage" "/attachment") :test #'string=)
+      ((and (string= method "GET") (string= path "/debug/context"))
+       (debug-context-response service))
+      ((member path '("/message" "/health" "/usage" "/debug/context" "/attachment") :test #'string=)
        (http-fail 405 (format nil "~A takes ~A." path (if (member path '("/message" "/attachment") :test #'string=)
                                                           "POST"
                                                           "GET"))

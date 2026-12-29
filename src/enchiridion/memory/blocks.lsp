@@ -195,16 +195,27 @@ Refuses frozen blocks, exact duplicates, and writes exceeding the block limit."
 
 (declaim (ftype (function (list) string) compile-blocks))
 
+(declaim (ftype (function (list) list) over-cap-blocks))
+
+(defun over-cap-blocks (blocks)
+  "Return the subset of BLOCKS whose character count exceeds their configured limit."
+  (remove-if-not (lambda (block) (minusp (block-slack block))) blocks))
+
 (defun compile-blocks (blocks)
   "Render BLOCKS deterministically as prompt text for prefix caching."
   (with-output-to-string (stream)
     (format stream "Memory blocks:~%~A" (block-summary blocks))
     (dolist (block blocks)
-      (format stream "~%## ~(~A~) (~D/~D characters)~%~A~%"
+      (format stream "~%## ~(~A~) (~D/~D characters)~%"
               (block-label block)
               (block-bytes block)
-              (block-limit block)
-              (block-text block)))))
+              (block-limit block))
+      (when (minusp (block-slack block))
+        (format stream "[OVER CAP: ~D/~D characters (~D over limit). Agent edits are blocked until trimmed.]~%"
+                (block-bytes block)
+                (block-limit block)
+                (- (block-slack block))))
+      (format stream "~A~%" (block-text block)))))
 
 (declaim (ftype (function (list) list) block-descriptions))
 

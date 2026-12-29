@@ -1,0 +1,15 @@
+# Overlay for self-contained full Nix support inside the container.
+# Usage:
+#   docker compose -f compose.yml -f compose.nix.yml up -d --build
+# With browser sidecar:
+#   ENCHIRIDION_BUILD_TARGET=nix-browser-client docker compose -f compose.yml -f compose.browser.yml -f compose.nix.yml up -d --build
+services:
+  enchiridion:
+    image: ${ENCHIRIDION_NIX_IMAGE:-enchiridion:nix-0.1.0}
+    build:
+      target: ${ENCHIRIDION_BUILD_TARGET:-nix-runtime}
+    volumes:
+      - enchiridion-nix:/nix
+
+volumes:
+  enchiridion-nix:

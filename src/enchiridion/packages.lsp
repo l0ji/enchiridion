@@ -115,7 +115,7 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
    #:take-pending-tool-calls #:has-parked-tool-call-p
    #:resolve-parked-tool-call #:abort-all-parked-calls
    ;; Generic MCP client (HTTP + stdio) and ACP mcpServers formatting.
-   #:mcp-client #:make-mcp-client #:mcp-client-initialize
+   #:mcp-client #:make-mcp-client #:mcp-client-initialize #:mcp-client-fetch-token
    #:mcp-client-list-tools #:mcp-client-call-tool #:mcp-client-close
    #:mcp-server-spec->acp-entry)
   (:documentation "Generic Model Context Protocol (MCP) server, client, and shared JSON-RPC 2.0 codec."))
@@ -188,6 +188,8 @@ Root processes run Git via src/git-exec.lsp as the configured agent uid/gid."))
    #:parse-model-targets #:model-spec-label
    #:router-backend #:make-router-backend #:router-backend-p
    #:router-record-cooldown #:router-target-available-p #:router-cooldown-until
+   #:router-active-cooldowns #:router-clear-cooldown
+   #:strip-foreign-tool-reasoning
    #:router-register-proactive-check #:config-uses-routing-p
    ;; Pure OpenAI wire serialization/parsing and JSON helpers.
    #:completion-request #:parse-completion #:parse-json #:stringify
@@ -253,7 +255,7 @@ before text reaches models, transcripts, or channels."))
    #:block-file #:block-writable-p #:block-bytes #:block-full-p #:block-slack
    #:default-block-limit #:canonical-block-label #:scan-block-text
    #:set-block-text #:write-block-file #:compile-blocks #:block-summary
-   #:block-descriptions
+   #:block-descriptions #:over-cap-blocks
    #:*block-limits* #:*unlisted-block-limit*
    ;; The bootstrap state machine.
    #:bootstrap-status #:bootstrap-complete-p #:bootstrap-remaining
@@ -359,7 +361,9 @@ before text reaches models, transcripts, or channels."))
    #:*retrieval-capture-p* #:*retrieval-capture-entries*
    #:capture-retrieval-block #:flush-retrieval-captures
    #:retrieval-capture-database #:retrieval-capture-path
-   #:read-retrieval-capture
+   #:read-retrieval-capture #:retrieve-rows-for-turn
+   #:list-quarantined-derivations #:release-quarantined-derivation
+   #:create-backup #:verify-backup #:restore-backup #:rollback-restore
    #:build-candidate #:promote-generation #:adopt-generation #:rollback-generation #:requeue-generation #:generation-row
    #:start-candidate #:generation-status #:generation-assertion-count
    #:live-assertion-count #:current-generation #:ensure-generation-state
@@ -425,11 +429,12 @@ before text reaches models, transcripts, or channels."))
    #:tool-handler #:tool-self-test #:tool-generation #:tool-broker-side-p
    #:tool-visibility #:tool-tags #:*active-lazy-tools* #:visible-tools
    #:activate-tool #:discover-tools #:normalize-tool-name
+   #:*denied-tools* #:tool-denied-p #:set-denied-tools #:deny-tool #:allow-tool
    #:registry #:register-tool #:define-tool #:find-tool #:tool-names #:list-tools
    #:unregister-tool #:clear-registry #:registry-schema
    #:registry-tool-definitions #:dispatch
    ;; Schema.
-   #:*schema-budget* #:schema-tokens #:schema-budget-report #:validate-arguments
+   #:*schema-budget* #:schema-tokens #:registry-schema-tokens #:schema-budget-report #:validate-arguments
    #:schema-to-json #:schema-json-string #:schema-error-message)
   (:documentation "Tool registry, JSON schema generation/validation, and dispatch."))
 
@@ -455,6 +460,10 @@ before text reaches models, transcripts, or channels."))
    #:register-presence-tools #:+status-moods+ #:status-mood
    #:proactive-run #:register-proactive-tools
    #:reply-run #:register-reply-tools
+   #:*paperclip-directory* #:paperclip-file #:paperclip-run #:register-paperclip-tools
+   #:list-paperclips #:find-paperclip #:create-paperclip
+   #:reply-paperclip #:resolve-paperclip #:dismiss-paperclip
+   #:format-paperclip-line #:format-paperclip-detail
    #:web-fetch #:public-ip-p #:html-to-text #:cap-result #:spill-path)
   (:documentation "Built-in tools with result capping and oversized-output spilling."))
 
@@ -536,7 +545,8 @@ before text reaches models, transcripts, or channels."))
 (defpackage #:enchiridion.channel.fluxer
   (:use #:cl)
   (:export #:start-fluxer #:stop-fluxer #:fluxer-running-p #:allowed-p
-           #:fluxer-channel #:fluxer-last-dm-target #:operator-user #:dm-responder
+           #:fluxer-channel #:fluxer-last-dm-target #:fluxer-room-judge-health
+           #:operator-user #:dm-responder
            #:make-fluxer-channel #:propose-custom-status #:custom-status)
   (:documentation "Fluxer DM channel; allowlist-gated direct messages only."))
 
@@ -569,6 +579,7 @@ before text reaches models, transcripts, or channels."))
    #:supervisor-reload #:find-channel
    ;; Pause, drain, and resume.
    #:supervisor-paused-p #:supervisor-paused-at #:supervisor-pause
+   #:supervisor-idle-p #:supervisor-stop-if-idle
    #:supervisor-resume #:supervisor-drained-p #:supervisor-busy-channels
    #:supervisor-quiesce-row
    ;; File-based control/status IPC under run/.
@@ -598,7 +609,7 @@ before text reaches models, transcripts, or channels."))
    #:*turn-progress-function*
    ;; Agent accessors.
    #:agent-backend #:agent-blocks #:agent-budget #:agent-directory
-   #:conversation-guidance #:compile-prompt #:prompt #:prompt-text #:prompt-tokens #:snapshot-p
+   #:conversation-guidance #:compile-prompt #:preview-turn-context #:prompt #:prompt-text #:prompt-tokens #:snapshot-p
    #:record-spend #:spend #:spend-since #:spend-count #:spend-summary #:reset-spend
    #:budget-exhausted-p #:spend-row #:spend-row-lineage #:classify-usage-verdicts
    #:session #:make-session #:session-id #:session-turns #:end-session

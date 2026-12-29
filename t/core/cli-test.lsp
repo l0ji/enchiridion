@@ -17,7 +17,7 @@
   '("init" "ask" "check" "skills" "tools" "blocks" "persona" "operator" "world"
     "memory" "forget" "sessions" "journey" "undo" "usage" "budget" "tasks"
     "auth" "secrets"
-    "providers" "version" "help" "bootstrap" "doctor" "health" "pause" "resume" "reload"
+    "providers" "version" "help" "bootstrap" "doctor" "health" "paperclips" "context" "router" "quarantine" "backup" "restore" "stop-if-idle" "pause" "resume" "reload"
     "channels" "heartbeat" "chat" "serve")
   "The commands in table order.")
 

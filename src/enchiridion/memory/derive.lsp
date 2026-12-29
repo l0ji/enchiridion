@@ -244,6 +244,36 @@ prompt, reply cap, and reasoning effort so changed settings use a different key.
        "DELETE FROM derivation_cache WHERE created_ts < ?"
        (list (- now +derivation-cache-seconds+))))))
 
+(defun list-quarantined-derivations (store)
+  "Return plists of capped/incomplete derivation_cache entries in STORE."
+  (when store
+    (mapcar (lambda (row)
+              (list :key (enchiridion.memory.store:field row "key")
+                    :model (enchiridion.memory.store:field row "model")
+                    :response (enchiridion.memory.store:field row "response")
+                    :created-ts (enchiridion.memory.store:field row "created_ts")))
+            (enchiridion.memory.store:query-rows
+             store
+             "SELECT key, model, response, created_ts FROM derivation_cache
+               WHERE response = ? ORDER BY created_ts DESC"
+             (list +incomplete-derivation-reply+)))))
+
+(defun release-quarantined-derivation (store &key key)
+  "Delete quarantined derivation_cache row matching KEY, or all quarantined rows when KEY is NIL.
+Return the number of rows released."
+  (if (null store)
+      0
+      (enchiridion.memory.store:with-store-transaction (store)
+        (if key
+            (enchiridion.memory.store:exec
+             store
+             "DELETE FROM derivation_cache WHERE key = ? AND response = ?"
+             (list key +incomplete-derivation-reply+))
+            (enchiridion.memory.store:exec
+             store
+             "DELETE FROM derivation_cache WHERE response = ?"
+             (list +incomplete-derivation-reply+))))))
+
 (defparameter +deriver-context-limit+ 600
   "How much of the turn before a record reaches the deriver's prompt.")
 

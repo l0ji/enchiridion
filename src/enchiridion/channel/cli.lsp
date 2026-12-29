@@ -362,7 +362,9 @@ here: their handlers own that refusal."
      "memory" "forget" "sessions" "journey" "undo" "tasks")
     ("Tools, skills, and providers" "skills" "tools" "providers" "auth" "secrets"
      "usage" "budget")
-    ("Supervisor and diagnostics" "health" "pause" "resume" "reload" "channels" "heartbeat"
+    ("Supervisor and diagnostics" "health" "paperclips" "context" "router"
+     "quarantine" "backup" "restore" "stop-if-idle"
+     "pause" "resume" "reload" "channels" "heartbeat"
      "doctor" "check" "version" "help"))
   "Display order and section headings for `help`.")
 
@@ -455,6 +457,28 @@ here: their handlers own that refusal."
      ("doctor" "Check git, config.lsp, configured provider keys, and the tool broker."))
     ("health"
      ("health" "Show the running supervisor's status, channels, and heartbeat."))
+    ("paperclips"
+     ("paperclips [list [--all]]" "List open (or all) harness feedback vents filed by the agent.")
+     ("paperclips show <id>" "Show the full text, suggestion, reply, and resolution for one paperclip.")
+     ("paperclips reply <id> <text...>" "Reply to a paperclip and mark it acknowledged.")
+     ("paperclips resolve <id> [note...]" "Mark a paperclip resolved with an optional note.")
+     ("paperclips dismiss <id> [note...]" "Dismiss a paperclip with an optional note."))
+    ("context"
+     ("context [preview] [--cue TEXT] [--full]" "Dry-run preview of the next turn's prompt, blocks, tools, and optional retrieval pack."))
+    ("router"
+     ("router [status]" "Show active provider/model cooldowns.")
+     ("router release [provider|*] [model|*]" "Manually clear matching provider/model cooldowns."))
+    ("quarantine"
+     ("quarantine [list]" "List capped or incomplete T2 derivation cache entries.")
+     ("quarantine release [key|all]" "Release one or all quarantined T2 derivation entries for retry."))
+    ("backup"
+     ("backup <dest-dir>" "Create a SHA-256 verified snapshot of memory.db and identity files."))
+    ("restore"
+     ("restore <backup-dir> [--preview]" "Verify a backup and preview additions and replacements.")
+     ("restore <backup-dir> --apply" "Save a verified preimage and apply a backup.")
+     ("restore --rollback" "Roll back the last applied restore from its verified preimage."))
+    ("stop-if-idle"
+     ("stop-if-idle" "Stop the running supervisor only when no turn, tick, or T2 wave is in flight."))
     ("pause"
       ("pause" "Refuse new work and let admitted work finish."))
      ("resume"
@@ -2567,6 +2591,219 @@ and archives BOOTSTRAP.md."
 
 (declaim (ftype (function () list) build-command-table))
 
+(declaim (ftype (function (list) integer) cmd-paperclips))
+
+(defun cmd-paperclips (arguments)
+  "List, inspect, reply to, resolve, or dismiss agent paperclips."
+  (let* ((dir (command-context-directory (context)))
+         (enchiridion.tools.builtin:*paperclip-directory* dir)
+         (action (or (first arguments) "list"))
+         (rest-args (rest arguments)))
+    (cond
+      ((string-equal action "list")
+       (let* ((all-p (member "--all" rest-args :test #'string=))
+              (entries (enchiridion.tools.builtin:list-paperclips
+                        :status (if all-p "all" "open"))))
+         (if (null entries)
+             (say "No ~A paperclips." (if all-p "" "open"))
+             (dolist (entry entries)
+               (say "~A" (enchiridion.tools.builtin:format-paperclip-line entry))))
+         0))
+      ((string-equal action "show")
+       (let ((id (and (first rest-args) (parse-integer (first rest-args) :junk-allowed t))))
+         (unless id
+           (say "paperclips show: give a numeric paperclip id.")
+           (return-from cmd-paperclips 2))
+         (let ((entry (enchiridion.tools.builtin:find-paperclip id)))
+           (if entry
+               (progn
+                 (say "~A" (enchiridion.tools.builtin:format-paperclip-detail entry))
+                 0)
+               (progn
+                 (say "paperclips show: #~D not found." id)
+                 1)))))
+      ((member action '("reply" "resolve" "dismiss") :test #'string-equal)
+       (let ((id (and (first rest-args) (parse-integer (first rest-args) :junk-allowed t)))
+             (text (join-arguments (rest rest-args))))
+         (unless id
+           (say "paperclips ~A: give a numeric paperclip id." action)
+           (return-from cmd-paperclips 2))
+         (when (and (string-equal action "reply") (zerop (length text)))
+           (say "paperclips reply: give reply text.")
+           (return-from cmd-paperclips 2))
+         (let ((updated (cond
+                          ((string-equal action "reply")
+                           (enchiridion.tools.builtin:reply-paperclip id text))
+                          ((string-equal action "resolve")
+                           (enchiridion.tools.builtin:resolve-paperclip id :note text))
+                          (t
+                           (enchiridion.tools.builtin:dismiss-paperclip id :note text)))))
+           (if updated
+               (progn
+                 (say "~A" (enchiridion.tools.builtin:format-paperclip-line updated))
+                 0)
+               (progn
+                 (say "paperclips ~A: #~D not found." action id)
+                 1)))))
+      (t
+       (say "paperclips: use list [--all], show <id>, reply <id> <text>, resolve <id> [note], or dismiss <id> [note].")
+       2))))
+
+(declaim (ftype (function (list) integer) cmd-context))
+
+(defun cmd-context (arguments)
+  "Dry-run preview of what the next turn would send to the model."
+  (let ((agent (command-context-agent (context)))
+        (store (command-context-store (context)))
+        (cue nil)
+        (full-p nil))
+    (unless agent
+      (say "context: no live agent in this command context.")
+      (return-from cmd-context 1))
+    (let ((remaining (if (and arguments (string-equal (first arguments) "preview"))
+                         (rest arguments)
+                         arguments)))
+      (loop while remaining
+            for arg = (pop remaining)
+            do (cond
+                 ((string= arg "--cue")
+                  (setf cue (pop remaining)))
+                 ((string= arg "--full")
+                  (setf full-p t)))))
+    (let ((preview (enchiridion.kernel:preview-turn-context
+                    agent :cue cue :store store)))
+      (say "Agent: ~A (~(~A~))" (getf preview :agent) (getf preview :channel))
+      (say "System prompt: ~D chars (~D est. tokens)"
+           (getf preview :system-chars) (getf preview :system-tokens-approx))
+      (say "Tools: ~D visible (~D est. schema tokens), ~D denied"
+           (getf preview :visible-tool-count)
+           (getf preview :tool-schema-tokens)
+           (length (getf preview :denied-tools)))
+      (dolist (blk (getf preview :blocks))
+        (say "  block ~(~A~): ~D/~D chars~@[ [OVER CAP]~]"
+             (getf blk :label) (getf blk :characters) (getf blk :limit)
+             (minusp (getf blk :slack))))
+      (when (getf preview :retrieval-pack)
+        (say "Retrieval pack: ~D chars" (getf preview :retrieval-chars)))
+      (when full-p
+        (say "---~%~A" (getf preview :system-prompt))))
+    0))
+
+(declaim (ftype (function (list) integer) cmd-router))
+
+(defun cmd-router (arguments)
+  "Show active provider/model cooldowns or release them manually."
+  (let* ((agent (command-context-agent (context)))
+         (backend (and agent (enchiridion.kernel:agent-backend agent)))
+         (action (or (first arguments) "status"))
+         (rest-args (rest arguments)))
+    (unless (and backend (enchiridion.llm:router-backend-p backend))
+      (say "router: active backend is not a multi-provider router.")
+      (return-from cmd-router 0))
+    (cond
+      ((string-equal action "status")
+       (let ((rows (enchiridion.llm:router-active-cooldowns backend)))
+         (if (null rows)
+             (say "No active provider cooldowns.")
+             (dolist (row rows)
+               (say "  ~A / ~A: ~Ds remaining"
+                    (getf row :provider)
+                    (if (plusp (length (getf row :model))) (getf row :model) "*")
+                    (getf row :remaining-seconds))))
+         0))
+      ((string-equal action "release")
+       (let* ((prov (first rest-args))
+              (model (second rest-args))
+              (provider-arg (and prov (not (string= prov "*")) prov))
+              (model-arg (and model (not (string= model "*")) model))
+              (cleared (enchiridion.llm:router-clear-cooldown
+                        backend :provider provider-arg :model model-arg)))
+         (say "Released ~D cooldown~:P." cleared)
+         0))
+      (t
+       (say "router: use status or release [provider|*] [model|*].")
+       2))))
+
+(declaim (ftype (function (list) integer) cmd-backup))
+
+(defun cmd-backup (arguments)
+  "Create a SHA-256 verified backup of the agent directory into DEST-DIR."
+  (let ((dir (command-context-directory (context)))
+        (dest (first arguments)))
+    (unless (and dest (plusp (length dest)))
+      (say "backup: give a destination directory path.")
+      (return-from cmd-backup 2))
+    (handler-case
+        (let ((result (enchiridion.memory:create-backup (pathname dir) (pathname dest))))
+          (say "Backed up ~D file~:P to ~A"
+               (length (getf result :files)) (getf result :directory))
+          0)
+      (error (c)
+        (say "backup: ~A" c)
+        1))))
+
+(declaim (ftype (function (list) integer) cmd-restore))
+
+(defun cmd-restore (arguments)
+  "Verify and preview, apply, or roll back a backup of the agent directory."
+  (let ((dir (command-context-directory (context))))
+    (cond
+      ((member "--rollback" arguments :test #'string=)
+       (handler-case
+           (let ((result (enchiridion.memory:rollback-restore (pathname dir))))
+             (say "Rolled back ~D file~:P from preimage." (length (getf result :files)))
+             0)
+         (error (c)
+           (say "restore --rollback: ~A" c)
+           1)))
+      (t
+       (let ((apply-p (member "--apply" arguments :test #'string=))
+             (src (find-if-not (lambda (a) (uiop:string-prefix-p "--" a)) arguments)))
+         (unless src
+           (say "restore: give <backup-dir> [--preview | --apply] or --rollback.")
+           (return-from cmd-restore 2))
+         (handler-case
+             (let ((result (enchiridion.memory:restore-backup
+                            (pathname src) (pathname dir) :preview-p (not apply-p))))
+               (say "Backup verified (~D additions, ~D replacements)."
+                    (length (getf result :additions))
+                    (length (getf result :replacements)))
+               (if apply-p
+                   (say "Applied restore (preimage saved at ~A)." (getf result :preimage))
+                   (say "Preview only; pass --apply to restore."))
+               0)
+           (error (c)
+             (say "restore: ~A" c)
+             1)))))))
+
+(declaim (ftype (function (list) integer) cmd-quarantine))
+
+(defun cmd-quarantine (arguments)
+  "Inspect or release quarantined (capped/incomplete) T2 derivation entries."
+  (let ((store (command-context-store (context)))
+        (action (or (first arguments) "list"))
+        (arg (second arguments)))
+    (unless store
+      (say "quarantine: no memory store is open.")
+      (return-from cmd-quarantine 1))
+    (cond
+      ((string-equal action "list")
+       (let ((rows (enchiridion.memory:list-quarantined-derivations store)))
+         (if (null rows)
+             (say "No quarantined T2 derivations.")
+             (dolist (row rows)
+               (say "  ~A (~A, ts=~D)"
+                    (getf row :key) (getf row :model) (getf row :created-ts))))
+         0))
+      ((string-equal action "release")
+       (let* ((key (and arg (not (string-equal arg "all")) arg))
+              (count (enchiridion.memory:release-quarantined-derivation store :key key)))
+         (say "Released ~D quarantined T2 derivation~:P." count)
+         0))
+      (t
+       (say "quarantine: use list or release [key|all].")
+       2))))
+
 (defun build-command-table ()
   "Return the shared command table.
 
@@ -2630,6 +2867,20 @@ Each row is (name min-args max-args handler summary requirements)."
    (list "doctor" 0 0 #'cmd-doctor "Check local dependencies, config, and broker"
          '(:default ()))
    (list "health" 0 0 #'cmd-health "Show running supervisor status"
+         '(:default ()))
+   (list "paperclips" 0 nil #'cmd-paperclips "Review, reply to, or resolve agent paperclips"
+         '(:default (:directory)))
+   (list "context" 0 nil #'cmd-context "Dry-run preview of the next turn prompt and tools"
+         '(:default (:config :directory :agent)))
+   (list "router" 0 3 #'cmd-router "Show or release active provider cooldowns"
+         '(:default (:config :directory :backend :agent)))
+   (list "quarantine" 0 2 #'cmd-quarantine "Inspect or release quarantined T2 derivations"
+         '(:default (:directory :store)))
+   (list "backup" 1 1 #'cmd-backup "Create a verified offline backup of agent state"
+         '(:default (:directory)))
+   (list "restore" 1 2 #'cmd-restore "Preview, apply, or roll back a verified backup"
+         '(:default (:directory)))
+   (list "stop-if-idle" 0 0 (make-control-command "stop-if-idle") "Stop supervisor if idle"
          '(:default ()))
    (list "pause" 0 0 (make-control-command "pause") "Pause new supervisor work"
           '(:default ()))

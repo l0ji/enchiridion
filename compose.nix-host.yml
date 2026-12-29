@@ -1,0 +1,16 @@
+# Overlay for sharing a NixOS host's /nix/store and nix-daemon socket.
+# Usage (on a NixOS host such as apollo):
+#   docker compose -f compose.yml -f compose.nix-host.yml up -d
+services:
+  enchiridion:
+    volumes:
+      - enchiridion-home:/home/agent
+      - /nix/store:/nix/store:ro
+      - /nix/var/nix/daemon-socket:/nix/var/nix/daemon-socket:rw
+      - /run/current-system/sw/bin/nix:/usr/local/bin/nix:ro
+    environment:
+      NIX_REMOTE: daemon
+      NIX_CONFIG: "experimental-features = nix-command flakes"
+
+volumes:
+  enchiridion-home:

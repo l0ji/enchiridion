@@ -149,4 +149,37 @@ COPY --chmod=755 docker/browser-start.sh /usr/local/bin/browser-start
 USER 1001:1001
 CMD ["/usr/local/bin/browser-start"]
 
+# Optional self-contained Nix runtime (uid 1000 single-user store, persisted via /nix volume).
+FROM runtime AS nix-runtime
+USER 0:0
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends xz-utils; \
+    rm -rf /var/lib/apt/lists/*; \
+    if ! id agent >/dev/null 2>&1; then \
+      echo 'agent:x:1000:1000:agent:/home/agent:/bin/sh' >> /etc/passwd; \
+      echo 'agent:x:1000:' >> /etc/group; \
+    fi; \
+    mkdir -p /home/agent /nix /etc/nix; \
+    chown 1000:1000 /home/agent /nix; \
+    printf '%s\n' \
+      'experimental-features = nix-command flakes' \
+      'sandbox = false' \
+      'build-users-group =' \
+      'auto-optimise-store = true' \
+      > /etc/nix/nix.conf; \
+    su -s /bin/sh agent -c 'curl -fsSL https://nixos.org/nix/install | sh -s -- --no-daemon --no-modify-profile'; \
+    cp -a /nix /opt/nix-seed
+ENV NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    NIX_PATH=nixpkgs=channel:nixos-unstable
+
+# Optional Nix + browser-client combined stage.
+FROM nix-runtime AS nix-browser-client
+USER 0:0
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends socat \
+ && rm -rf /var/lib/apt/lists/*
+COPY --chmod=755 docker/browser-client.sh /usr/local/bin/enchiridion-browser-client
+ENV ENCHIRIDION_BROWSER_WORKER=/usr/local/bin/enchiridion-browser-client
+
 FROM runtime AS default

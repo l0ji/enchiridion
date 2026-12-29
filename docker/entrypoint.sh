@@ -147,13 +147,27 @@ if [ ! -d "$approvals" ]; then
 fi
 chmod 700 "$approvals"
 
-# Only the agent's repository, runtime sockets and scratch need write access
-for name in agents run tmp; do
+# Only the agent's repository, runtime sockets, scratch, workspace, and backups need write access
+for name in agents run tmp workspace backups; do
   directory="$STATE_DIR/$name"
   [ ! -L "$directory" ] || fail "state directory must not be a symlink: $directory"
   mkdir -p "$directory"
   chown -hR -P "$AGENT_UID:$AGENT_GID" "$directory"
 done
+mkdir -p /home/agent
+chown "$AGENT_UID:$AGENT_GID" /home/agent
+
+# Seed persistent /nix volume on first boot when using the nix-runtime image.
+if [ -d /opt/nix-seed ] && [ ! -d /nix/store ]; then
+  log "seeding persistent /nix store from /opt/nix-seed"
+  mkdir -p /nix
+  cp -a /opt/nix-seed/. /nix/
+  chown -R "$AGENT_UID:$AGENT_GID" /nix
+fi
+if [ -S /nix/var/nix/daemon-socket/socket ]; then
+  export NIX_REMOTE=daemon
+  log "using host nix-daemon socket"
+fi
 mkdir -p /run/enchiridion
 chown "$AGENT_UID:$AGENT_GID" /run/enchiridion
 chmod 700 /run/enchiridion
@@ -188,7 +202,14 @@ export ENCHIRIDION_OAUTH_STORE="$AUTH_DIR/oauth-tokens.json"
 
 # The agent writes only its own state subdirectories
 export ENCHIRIDION_HOME="$STATE_DIR"
-export PATH=/usr/local/bin:/usr/bin:/bin
+export NIX_SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+AGENT_PATH=/usr/local/bin:/usr/bin:/bin
+for nix_bin in /home/agent/.nix-profile/bin /nix/var/nix/profiles/default/bin; do
+  if [ -d "$nix_bin" ]; then
+    AGENT_PATH="$AGENT_PATH:$nix_bin"
+  fi
+done
+export PATH="$AGENT_PATH"
 
 log "supervisor uid $(id -u), agent uid $(id -u agent)"
 log "state   $STATE_DIR"

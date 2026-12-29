@@ -1080,6 +1080,30 @@ stop the pause the operator asked for."
 
 (declaim (ftype (function (supervisor) (values string boolean)) supervisor-pause))
 
+(declaim (ftype (function (supervisor) boolean) supervisor-idle-p))
+
+(defun supervisor-idle-p (supervisor)
+  "Return T when SUPERVISOR has no active channel turns, heartbeat tick, or T2 wave."
+  (and (supervisor-drained-p supervisor)
+       (not (supervisor-tick-running-p supervisor))
+       (not (supervisor-t2-running-p supervisor))))
+
+(declaim (ftype (function (supervisor) (values string boolean)) supervisor-stop-if-idle))
+
+(defun supervisor-stop-if-idle (supervisor)
+  "Stop SUPERVISOR cleanly only if it is currently idle; otherwise report busy and keep serving."
+  (if (not (supervisor-idle-p supervisor))
+      (values "busy: active work in flight" nil)
+      (progn
+        (supervisor-pause supervisor)
+        (if (not (supervisor-idle-p supervisor))
+            (progn
+              (supervisor-resume supervisor)
+              (values "busy: work arrived during idle check" nil))
+            (progn
+              (supervisor-stop supervisor)
+              (values "stopping: supervisor was idle" t))))))
+
 (defun supervisor-pause (supervisor)
   "Cut admission on every channel and stop scheduling ticks.
 Returns (values report ok-p). Channels keep the work they already admitted, so the
@@ -1453,6 +1477,10 @@ is not blocked; results appear in the status file."
        (if (rest parts)
            (values "resume takes no arguments." nil)
            (supervisor-resume supervisor)))
+      ((string= verb "stop-if-idle")
+       (if (rest parts)
+           (values "stop-if-idle takes no arguments." nil)
+           (supervisor-stop-if-idle supervisor)))
       ((string= verb "channels")
        (handle-channels supervisor (rest parts)))
       ((string= verb "heartbeat")

@@ -1,0 +1,21 @@
+#include <tunables/global>
+
+# Load with apparmor_parser -r docker/apparmor-enchiridion-proc.
+# Select with --security-opt apparmor=enchiridion-proc.
+profile enchiridion-proc flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  capability,
+  file,
+  umount,
+  signal (send,receive) peer=enchiridion-proc,
+  signal (receive) peer=unconfined,
+  ptrace (trace,read,tracedby,readby) peer=enchiridion-proc,
+
+  mount options=(remount) -> /proc/,
+  deny @{PROC}/** wklx,
+  deny @{PROC}/kcore rwklx,
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny /sys/** wklx,
+}

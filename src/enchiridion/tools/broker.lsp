@@ -182,37 +182,85 @@ digests, and generation so the supervisor can verify the published snapshot."
                                                      (princ-to-string condition))
                                             "detail" ""))))))))
 
-(defun accept-loop (server)
-  "Accept and serve connections until SERVER is closed.
-Per-connection errors are swallowed so an interrupted client does not terminate the loop."
+#+(and sbcl linux)
+(sb-alien:define-alien-routine ("getsockopt" socket-peer-credentials) sb-alien:int
+  (fd sb-alien:int) (level sb-alien:int) (option sb-alien:int)
+  (credentials (* sb-alien:unsigned-int)) (size (* sb-alien:unsigned-int)))
+
+#+(and sbcl darwin)
+(sb-alien:define-alien-routine ("getpeereid" socket-peer-ids) sb-alien:int
+  (fd sb-alien:int) (uid (* sb-alien:unsigned-int)) (gid (* sb-alien:unsigned-int)))
+
+(defun peer-uid (connection)
+  "Return the authenticated peer UID, or NIL if credentials are unavailable."
+  #+(and sbcl (or linux darwin))
+  (let ((fd (sb-bsd-sockets:socket-file-descriptor (usocket:socket connection))))
+    #+linux
+    (sb-alien:with-alien ((credentials (array sb-alien:unsigned-int 3))
+                          (size sb-alien:unsigned-int 12))
+      ;; Linux SOL_SOCKET and SO_PEERCRED return PID, UID, and GID
+      (when (and (zerop (socket-peer-credentials fd 1 17
+                                               (sb-alien:addr (sb-alien:deref credentials 0))
+                                               (sb-alien:addr size)))
+                 (= size 12))
+        (sb-alien:deref credentials 1)))
+    #+darwin
+    (sb-alien:with-alien ((uid sb-alien:unsigned-int) (gid sb-alien:unsigned-int))
+      (when (zerop (socket-peer-ids fd (sb-alien:addr uid) (sb-alien:addr gid)))
+        uid)))
+  #-(and sbcl (or linux darwin))
+  (progn (declare (ignore connection)) nil))
+
+(defun accept-loop (server supervisor-uid)
+  "Serve only connections from the supervisor UID until SERVER is closed."
   (loop
     (let ((connection (handler-case
                           (usocket:socket-accept server
                                                  :element-type '(unsigned-byte 8))
                         (error () (return nil)))))
       (unwind-protect
-           (handler-case (serve-connection (usocket:socket-stream connection))
+           (handler-case
+               (when (eql (peer-uid connection) supervisor-uid)
+                 (serve-connection (usocket:socket-stream connection)))
              (error (condition)
                (enchiridion.log:log-warn :broker "child connection closed with error: ~A"
-                                         condition)
-               nil))
+                                         condition)))
         (ignore-errors (usocket:socket-close connection))))))
 
-(defun serve-broker (socket &key (uid nil) (gid nil))
-  "Child entry point: drop root privileges (clear supplementary groups, setgid, then setuid)
-when running as root with a positive UID, then bind SOCKET and run ACCEPT-LOOP.
-Non-root processes skip privilege dropping."
-  (when (and uid (plusp uid) (zerop (enchiridion.compat:process-uid)))
-    (enchiridion.compat:clear-supplementary-groups)
-    (when (and gid (plusp gid))
-      (enchiridion.compat:set-process-gid gid))
-    (enchiridion.compat:set-process-uid uid)
-    (enchiridion.log:log-info :broker "dropped privileges to uid=~D gid=~D" uid (or gid 0)))
+(defun broker-listen (socket)
   (let ((server (usocket:socket-listen socket nil :backlog 5 :reuse-address t)))
-    (enchiridion.log:log-info :broker "listening on ~A" socket)
-    (unwind-protect
-         (accept-loop server)
-      (usocket:socket-close server))))
+    (handler-case
+        (progn (sb-posix:chmod (uiop:native-namestring socket) #o600) server)
+      (error (condition)
+        (usocket:socket-close server)
+        (error condition)))))
+
+(defun broker-group (uid gid)
+  (or (and gid (plusp gid) gid)
+      (let* ((account (sb-posix:getpwuid uid))
+             (primary (and account (sb-posix:passwd-gid account))))
+        (if (and primary (plusp primary))
+            primary
+            (error "No unprivileged primary GID is configured for broker UID ~D." uid)))))
+
+(defun serve-broker (socket &key uid gid)
+  "Drop root privileges when requested, then serve the supervisor on SOCKET."
+  (let* ((original-uid (enchiridion.compat:process-uid))
+         (supervisor-uid (or (alexandria:when-let
+                                 ((value (uiop:getenv "ENCHIRIDION_BROKER_SUPERVISOR_UID")))
+                               (parse-integer value))
+                             original-uid)))
+    (when (and uid (plusp uid) (zerop original-uid))
+      (let ((gid (broker-group uid gid)))
+        (enchiridion.compat:clear-supplementary-groups)
+        (enchiridion.compat:set-process-gid gid)
+        (enchiridion.compat:set-process-uid uid)
+        (enchiridion.log:log-info :broker "dropped privileges to uid=~D gid=~D" uid gid)))
+    (let ((server (broker-listen socket)))
+      (enchiridion.log:log-info :broker "listening on ~A" socket)
+      (unwind-protect
+           (accept-loop server supervisor-uid)
+        (usocket:socket-close server)))))
 
 (defun broker-exec-path ()
   "Return the child script path beside the installed source."
@@ -333,12 +381,12 @@ When CHILD is given and exits first, stop at once: a dead child never binds."
 (defun start-local (broker)
   (ensure-directories-exist (broker-socket broker))
   (uiop:delete-file-if-exists (broker-socket broker))
-  (let ((server (usocket:socket-listen (broker-socket broker) nil
-                                       :backlog 5 :reuse-address t)))
+  (let ((server (broker-listen (broker-socket broker)))
+        (uid (enchiridion.compat:process-uid)))
     (setf (broker-server broker) server)
     (setf (broker-server-thread broker)
           (bordeaux-threads:make-thread
-           (lambda () (accept-loop server))
+           (lambda () (accept-loop server uid))
            :name "enchiridion broker test server"))
     (let ((connection (wait-for-connection broker)))
       (setf (broker-stream broker) (usocket:socket-stream connection))
@@ -374,17 +422,26 @@ individually because tool subprocesses lead their own process groups."
     (ensure-directories-exist (broker-log broker)))
   (let* ((program (or (uiop:getenv "ENCHIRIDION_SBCL")
                       (enchiridion.compat:lisp-runtime-path)))
+         (supervisor-uid (enchiridion.compat:process-uid))
+         (gid (if (and (zerop supervisor-uid)
+                       (broker-uid broker)
+                       (plusp (broker-uid broker)))
+                  (broker-group (broker-uid broker) (broker-gid broker))
+                  (broker-gid broker)))
          (arguments (list "--script" (namestring (broker-exec-path))
                           "--socket" (namestring (broker-socket broker))
                           "--uid" (princ-to-string (broker-uid broker))
-                          "--gid" (princ-to-string (broker-gid broker))))
+                          "--gid" (princ-to-string gid)))
          ;; Redirect to file (or NIL), not a pipe, so an unread pipe cannot block startup.
          (child (enchiridion.compat:run-program program arguments
                                                 :output (broker-log broker)
                                                 :if-output-exists :supersede
                                                 :error-output :output
                                                 :wait nil
-                                                :environment (child-environment))))
+                                                :environment
+                                                (cons (format nil "ENCHIRIDION_BROKER_SUPERVISOR_UID=~D"
+                                                              supervisor-uid)
+                                                      (child-environment)))))
     (setf (broker-child broker) child)
     (handler-case
         (let ((connection (wait-for-connection broker child)))

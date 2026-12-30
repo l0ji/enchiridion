@@ -74,7 +74,7 @@ async function act(session, args) {
 }
 
 export function worker(launch = options => chromium.launch(options)) {
-  let browser, proxy;
+  let browser, launching, proxy, stopping;
   const sessions = new Map();
   async function close(route) {
     const session = sessions.get(route);
@@ -88,6 +88,7 @@ export function worker(launch = options => chromium.launch(options)) {
   }, 30000).unref();
 
   async function invoke({ route, arguments: args }) {
+    if (stopping) throw new Error('Browser worker is shutting down');
     if (!/^[a-f0-9]{64}$/.test(required(route))) throw new Error('Invalid route');
     if (args.action === 'close') {
       await close(route);
@@ -99,12 +100,22 @@ export function worker(launch = options => chromium.launch(options)) {
       pageURL(args.url);
       if (sessions.size >= 8) await close(sessions.keys().next().value);
       proxy ??= await startProxy();
+      if (stopping) {
+        proxy.close();
+        throw new Error('Browser worker is shutting down');
+      }
       if (!browser?.isConnected()) {
-        browser = await launch({
+        launching = launch({
           chromiumSandbox: true, headless: true, timeout: 15000,
           proxy: { server: proxy.url, bypass: '<-loopback>' },
           args: ['--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
         });
+        try {
+          browser = await launching;
+        } finally {
+          launching = undefined;
+        }
+        if (stopping) throw new Error('Browser worker is shutting down');
         browser.once('disconnected', () => sessions.clear());
       }
       const context = await browser.newContext({ acceptDownloads: false, serviceWorkers: 'block' });
@@ -115,22 +126,36 @@ export function worker(launch = options => chromium.launch(options)) {
       await context.route('**/*', route => route.request().url().startsWith('https://')
         ? route.continue() : route.abort());
       session = { context };
-      sessions.set(route, session);
     }
     session.used = Date.now();
+    sessions.delete(route);
+    sessions.set(route, session);
     return act(session, args);
   }
-  return { invoke, async shutdown() {
-    clearInterval(expiry);
-    proxy?.close();
-    await browser?.close();
+  return { invoke, shutdown() {
+    stopping ??= (async () => {
+      clearInterval(expiry);
+      proxy?.close();
+      await (await (launching ?? browser))?.close();
+    })().catch(() => {});
+    return stopping;
   } };
 }
 
 async function serve() {
   const runtime = worker();
   let pending = '';
+  const stop = () => { void runtime.shutdown(); };
   process.stdin.setEncoding('utf8');
+  process.stdin.once('end', stop);
+  process.stdout.once('error', () => {
+    stop();
+    process.stdin.destroy();
+  });
+  process.once('SIGTERM', () => {
+    stop();
+    process.stdin.destroy();
+  });
   try {
     for await (const chunk of process.stdin) {
       pending += chunk;

@@ -3,14 +3,6 @@
 
 (in-package #:enchiridion.tools.builtin)
 
-(defun commit-author-change (directory path)
-  "Commit PATH when DIRECTORY is a git repository; return NIL otherwise."
-  (handler-case
-      (enchiridion.git:git-commit-all
-       directory
-       (format nil "Author ~A" (file-namestring path)))
-    (error () nil)))
-
 (defun meta-directory (args)
   "Return the agent repository META acts on."
   (let ((path (argument args "directory")))
@@ -28,6 +20,27 @@
    (enchiridion.git:git-program)
    (cons "-C" (cons (namestring directory) arguments)) :timeout 20))
 
+(defun commit-author-change (directory path)
+  "Commit the authored PATH without committing unrelated staged files."
+  (when (enchiridion.git:repository-p directory)
+    (handler-case
+        (let* ((root (uiop:ensure-directory-pathname
+                      (or (ignore-errors (truename directory)) directory)))
+               (target (or (ignore-errors (truename path)) path))
+               (name (enough-namestring target root)))
+          (when (eql 0 (nth-value 1 (enchiridion.git::git-run
+                                     directory (list "--literal-pathspecs" "add" "--" name))))
+            (multiple-value-bind (output status)
+                (enchiridion.git::git-run directory
+                                         (list "--literal-pathspecs" "commit" "--only" "-m"
+                                               (format nil "Author ~A" (file-namestring path))
+                                               "--" name))
+              (declare (ignore output))
+              (when (eql 0 status)
+                (multiple-value-bind (output status) (enchiridion.git::git-run directory '("rev-parse" "HEAD"))
+                  (when (eql 0 status) (string-right-trim '(#\Newline #\Return) output)))))))
+      (error () nil))))
+
 (defun meta-journey (directory limit)
   "Return the last LIMIT commits in DIRECTORY."
   (multiple-value-bind (output status)
@@ -36,7 +49,7 @@
       ((eq status :timeout)
        (error 'enchiridion.errors:tool-error
               :tool "meta" :detail "git log timed out."))
-      ((not (zerop status))
+      ((not (eql 0 status))
        (error 'enchiridion.errors:tool-error
               :tool "meta" :detail output))
       (t (cap-result output)))))
@@ -118,7 +131,7 @@
          (if (eq status :timeout)
              (error 'enchiridion.errors:tool-error
                     :tool "meta" :detail "git revert timed out.")
-             (if (zerop status)
+             (if (eql 0 status)
                  (cap-result output)
                  (error 'enchiridion.errors:tool-error
                         :tool "meta" :detail output)))))

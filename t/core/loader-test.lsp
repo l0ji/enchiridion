@@ -634,6 +634,53 @@ would not prove it."
           (mapc #'bordeaux-threads:join-thread readers)
           (ok (notany #'identity missed)))))))
 
+(defparameter +generation-scoped-source+
+  "(defun run-tool (args)
+     (declare (ignore args))
+     \"ok\")
+   (defun check-tool ()
+     (string= \"ok\" (run-tool nil)))
+   (enchiridion.plugin:define-plugin loader-test-generation-scoped
+     :tool (enchiridion.tools:make-tool
+            :name \"loader-test-generation-scoped\"
+            :description \"Generation-scoped test tool.\"
+            :schema '(:object :properties ()))
+     :handler #'run-tool
+     :self-test #'check-tool)"
+  "Plugin source without an explicit DEFPACKAGE, so symbols live in the generation package.")
+
+(deftest replaced-and-unloaded-generations-leave-no-packages ()
+  (with-scratch-directory (directory)
+    (with-loader-state ()
+      (let* ((path (write-source directory "tools/generation.lsp" +generation-scoped-source+))
+             (first (enchiridion.plugin:package-name-for-generation 1001))
+             (second (enchiridion.plugin:package-name-for-generation 1002)))
+        (ok (enchiridion.plugin:generation-result-ok-p
+             (enchiridion.plugin:load-generation directory :generation 1001)))
+        (ok (find-package first))
+        (ok (enchiridion.plugin:generation-result-ok-p
+             (enchiridion.plugin:load-generation directory :generation 1002)))
+        (ok (null (find-package first)))
+        (ok (find-package second))
+        (delete-file path)
+        (ok (enchiridion.plugin:generation-result-ok-p
+             (enchiridion.plugin:load-generation directory :generation 1003)))
+        (ok (null (find-package second)))
+        (ok (null (find-package (enchiridion.plugin:package-name-for-generation 1003))))))))
+
+(deftest verify-directory-leaves-no-package-and-keeps-global-policy ()
+  (with-scratch-directory (directory)
+    (with-loader-state ()
+      (write-source directory "tools/verify-check.lsp" +generation-scoped-source+)
+      (let ((before-packages (length (list-all-packages)))
+            (before-policy (copy-tree (sb-c::policy-to-decl-spec sb-c::*policy*))))
+        (ok (enchiridion.plugin:verify-ok-p
+             (enchiridion.plugin:verify-directory directory :generation 2001)))
+        (ok (= before-packages (length (list-all-packages)))
+            "verification deletes its temporary package")
+        (ok (equal before-policy (sb-c::policy-to-decl-spec sb-c::*policy*))
+            "verification does not proclaim global compiler policy")))))
+
 (deftest an-empty-directory-unloads-the-generation-before-it ()
   (with-scratch-directory (directory)
     (with-loader-state ()

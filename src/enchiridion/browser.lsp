@@ -3,6 +3,7 @@
 (in-package #:enchiridion.browser)
 
 (defparameter +rpc-timeout+ 30)
+(defparameter +stop-grace+ 0.5)
 
 (defparameter +request-limit+ (* 1024 1024)
   "Maximum encoded request size in bytes.")
@@ -71,18 +72,38 @@
                              (enchiridion.compat:encode-utf8
                               (format nil "~A~%~S" *route-salt* route)))))
 
+(defun worker-executable (command)
+  (flet ((executable (path)
+           (when (ignore-errors
+                   (and (sb-posix:s-isreg (sb-posix:stat-mode (sb-posix:stat path)))
+                        (zerop (sb-posix:access path sb-posix:x-ok))))
+             (uiop:native-namestring (merge-pathnames path)))))
+    (if (find #\/ command)
+        (executable command)
+        (loop for base in (uiop:split-string (or (uiop:getenv "PATH") "") :separator '(#\:))
+              thereis (when (and (plusp (length base)) (char= (char base 0) #\/))
+                        (executable (merge-pathnames command
+                                                     (uiop:ensure-directory-pathname base))))))))
+
 (defun ensure-worker ()
   (unless *worker*
     (unless (enabled-p)
       (error "Browser support is disabled; set ENCHIRIDION_BROWSER_WORKER."))
-    (let ((process (uiop:launch-program
-                    (list (if (probe-file "/usr/bin/env") "/usr/bin/env" "env")
-                          "-i" "PATH=/usr/bin:/bin" "HOME=/tmp"
-                          (worker-command))
-                    :input :stream :output :stream
-                    :error-output *error-output*
-                    :wait nil)))
-      (setf *worker* process)))
+    (let* ((command (or (worker-executable (worker-command))
+                        (error "The configured browser worker is not executable.")))
+           (node (worker-executable "node"))
+           (node-dir (when node
+                       (let ((dir (string-right-trim
+                                   "/" (uiop:native-namestring
+                                        (uiop:pathname-directory-pathname node)))))
+                         (if (plusp (length dir)) dir "/"))))
+           (path (if node-dir
+                     (format nil "PATH=~A:/usr/bin:/bin" node-dir)
+                     "PATH=/usr/bin:/bin")))
+      ;; SBCL creates a process group for a child started without a PTY
+      (setf *worker* (sb-ext:run-program command nil
+                                         :input :stream :output :stream :error t :wait nil
+                                         :environment (list path "HOME=/tmp")))))
   *worker*)
 
 (defun bounded-line (stream)
@@ -98,11 +119,23 @@
 
 (defun stop-worker ()
   (when *worker*
-    (let ((process *worker*))
+    (let* ((process *worker*)
+           (pid (enchiridion.compat:process-pid process))
+           ;; Playwright may launch Chromium in a separate process group
+           (descendants (and (not (enchiridion.compat:process-exit-code process))
+                             (enchiridion.compat:process-descendants process))))
       (setf *worker* nil)
-      (ignore-errors (uiop:terminate-process process :urgent t))
-      (ignore-errors (uiop:close-streams process))
-      (ignore-errors (uiop:wait-process process)))))
+      (ignore-errors (close (sb-ext:process-input process) :abort t))
+      (let ((deadline (+ (get-internal-real-time)
+                         (round (* +stop-grace+ internal-time-units-per-second)))))
+        (loop until (or (enchiridion.compat:process-exit-code process)
+                        (>= (get-internal-real-time) deadline))
+              do (sleep 0.01)))
+      (dolist (child descendants)
+        (enchiridion.compat:signal-process child :sigkill))
+      (enchiridion.compat:signal-process (- pid) :sigkill)
+      (ignore-errors (close (sb-ext:process-output process)))
+      (enchiridion.compat:process-reap process))))
 
 (defun exchange (request)
   (let ((complete nil))
@@ -110,10 +143,10 @@
          (enchiridion.compat:with-deadline
              (+rpc-timeout+ :on-timeout (error "Browser request timed out."))
            (let* ((process (ensure-worker))
-                  (input (uiop:process-info-input process)))
+                  (input (sb-ext:process-input process)))
              (write-line request input)
              (finish-output input)
-             (prog1 (com.inuoe.jzon:parse (bounded-line (uiop:process-info-output process)))
+             (prog1 (com.inuoe.jzon:parse (bounded-line (sb-ext:process-output process)))
                (setf complete t))))
       (unless complete (stop-worker)))))
 

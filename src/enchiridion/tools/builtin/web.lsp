@@ -2,9 +2,6 @@
 
 (in-package #:enchiridion.tools.builtin)
 
-(defparameter *web-get-function* #'dexador:get
-  "The one HTTP GET the web tools use. Bound in tests so no socket is opened.")
-
 (defparameter *web-allow-private-network* :config
   "When :CONFIG, read :SANDBOX :ALLOW-PRIVATE-NETWORK from CONFIG; otherwise boolean.")
 
@@ -16,6 +13,58 @@
 
 (defparameter +web-timeout+ 20
   "Seconds before one web request is abandoned.")
+
+(defun uri-host-for-address (address)
+  "Format numeric ADDRESS for a URI host (bracketing IPv6 literals)."
+  (let ((bare (string-trim "[]" address)))
+    (if (find #\: bare)
+        (format nil "[~A]" bare)
+        bare)))
+
+(defun pinned-https-stream (uri address)
+  (let* ((connection (usocket:socket-connect (string-trim "[]" address) (quri:uri-port uri)
+                                             :timeout +web-timeout+
+                                             :element-type '(unsigned-byte 8)))
+         (stream nil))
+    (unwind-protect
+         (setf stream (dexador.backend.usocket::make-ssl-stream
+                       (usocket:socket-stream connection) nil nil nil nil
+                       (string-trim "[]" (quri:uri-host uri)) nil))
+      (unless stream (usocket:socket-close connection)))))
+
+(defun merged-web-headers (extra-headers &optional host-authority)
+  (let ((headers (copy-list extra-headers)))
+    (unless (assoc "accept-encoding" headers :test #'string-equal)
+      (push (cons "Accept-Encoding" "identity") headers))
+    (when (and host-authority (not (assoc "host" headers :test #'string-equal)))
+      (push (cons "Host" host-authority) headers))
+    headers))
+
+(defun request-web-page (url &rest options &key address &allow-other-keys)
+  "Connect only to ADDRESS when pinned, without changing HTTP Host or TLS identity."
+  (let* ((opts (copy-list options))
+         (extra-headers (getf opts :headers)))
+    (remf opts :address)
+    (remf opts :headers)
+    (if address
+        (let* ((uri (quri:uri url))
+               (numeric-uri (quri:copy-uri uri :host (uri-host-for-address address)))
+               (stream (when (string= "https" (quri:uri-scheme uri))
+                         (pinned-https-stream uri address)))
+               (returned nil))
+          (unwind-protect
+               ;; Dexador can retry a supplied stream; even the retry uses the numeric host
+               (multiple-value-prog1
+                   (apply #'dexador:get numeric-uri :stream stream :proxy nil :insecure nil
+                          :headers (merged-web-headers extra-headers (quri:uri-authority uri))
+                          opts)
+                 (setf returned t))
+            (when (and stream (not returned)) (ignore-errors (close stream :abort t)))))
+        (apply #'dexador:get url :proxy nil :insecure nil
+               :headers (merged-web-headers extra-headers) opts))))
+
+(defparameter *web-get-function* #'request-web-page
+  "The HTTP GET function; tests may substitute it without opening a socket.")
 
 (defparameter +web-max-redirects+ 10
   "Maximum redirect hops followed for a single fetch.")
@@ -372,16 +421,13 @@ falling back to USOCKET:GET-HOSTS-BY-NAME."
      :test #'string=)))
 
 (defun resolve-host-addresses (host)
-  "Resolve HOST to a list of IP strings, or :SKIP-DNS when mocked without a resolver.
-Note: Dexador does not support host-to-IP pinning without breaking HTTPS TLS SNI
-and certificate verification, so this provides pre-flight validation of all
-resolved IPv4 and IPv6 addresses."
+  "Resolve HOST to a list of IP strings, or :SKIP-DNS when mocked without a resolver."
   (cond
     (*web-resolve-function*
      (remove nil (mapcar #'format-resolved-host
                          (alexandria:ensure-list
                           (funcall *web-resolve-function* host)))))
-    ((eq *web-get-function* #'dexador:get)
+    ((eq *web-get-function* #'request-web-page)
      (handler-case
          (resolve-system-host-addresses host)
        (error (condition)
@@ -401,7 +447,7 @@ resolved IPv4 and IPv6 addresses."
 (declaim (ftype (function (string) t) check-url-allowed))
 
 (defun check-url-allowed (url)
-  "Refuse URL if its scheme is unsupported or (unless allowed) it targets a private/local host."
+  "Validate URL and return the checked numeric destination, or NIL when unpinned."
   (let ((host (extract-url-host url)))
     (unless (and host (plusp (length host)))
       (error 'enchiridion.errors:schema-error
@@ -411,21 +457,17 @@ resolved IPv4 and IPv6 addresses."
                 (uiop:string-suffix-p (string-downcase host) ".localhost")
                 (obfuscated-ipv4-host-p host))
         (refuse-private-url (format nil "Refused private or local host ~A." host)))
-      (cond
-        ((or (parse-ipv4-octets host) (parse-ipv6-groups host))
-         (unless (public-ip-p host)
-           (refuse-private-url (format nil "Refused non-public IP address ~A." host))))
-        (t
-         (let ((resolved (resolve-host-addresses host)))
-           (unless (eq resolved :skip-dns)
-             (when (null resolved)
-               (refuse-private-url (format nil "Host ~A resolved to no addresses." host)))
-             (dolist (address resolved)
-               (unless (public-ip-p address)
-                 (refuse-private-url
-                  (format nil "Host ~A resolved to non-public address ~A."
-                          host address)))))))))
-    host))
+      (let ((addresses (if (or (parse-ipv4-octets host) (parse-ipv6-groups host))
+                           (list host)
+                           (resolve-host-addresses host))))
+        (unless (eq addresses :skip-dns)
+          (unless addresses
+            (refuse-private-url (format nil "Host ~A resolved to no addresses." host)))
+          (dolist (address addresses)
+            (unless (public-ip-p address)
+              (refuse-private-url
+               (format nil "Host ~A resolved to non-public address ~A." host address))))
+          (or (find-if #'parse-ipv4-octets addresses) (first addresses)))))))
 
 ;;;; HTTP transport & manual redirect loop.
 
@@ -487,16 +529,17 @@ resolved IPv4 and IPv6 addresses."
   (when (streamp value)
     (ignore-errors (close value))))
 
-(defun web-get (url &key checked-p)
+(defun web-get (url &key (address (check-url-allowed url)))
   "Return (VALUES text content-type final-url) for URL, validating every redirect hop."
   (let ((current-url url)
         (hops 0))
     (loop
-      (unless (and checked-p (zerop hops))
-        (check-url-allowed current-url))
+      (when (plusp hops)
+        (setf address (check-url-allowed current-url)))
       (handler-case
           (multiple-value-bind (body status headers)
               (funcall *web-get-function* current-url
+                       :address address
                        :read-timeout +web-timeout+
                        :connect-timeout +web-timeout+
                        :want-stream t
@@ -886,7 +929,7 @@ Unclosed hidden opening tags drop only the tag itself rather than swallowing the
   "Return a per-call nonce string for wrapping untrusted fetched content."
   (if *web-boundary-nonce-function*
       (funcall *web-boundary-nonce-function*)
-      (format nil "~8,'0X" (random (expt 2 32)))))
+      (ironclad:byte-array-to-hex-string (ironclad:random-data 16))))
 
 ;;;; Search & paginated fetch entry points.
 
@@ -919,10 +962,10 @@ Unclosed hidden opening tags drop only the tag itself rather than swallowing the
                       (format nil "~{~A~^~%~}" limited)
                       "no results")))))
 
-(defun fetch-normalized-document (url &key checked-p)
+(defun fetch-normalized-document (url address)
   "Fetch URL via WEB-GET and normalize HTML to plain text."
   (multiple-value-bind (text content-type final-url)
-      (web-get url :checked-p checked-p)
+      (web-get url :address address)
     (let ((normalized (if (html-content-p text content-type)
                           (html-to-text text)
                           text)))
@@ -947,8 +990,8 @@ Unclosed hidden opening tags drop only the tag itself rather than swallowing the
          (unless (and (stringp url) (http-scheme-prefix-length url))
            (error 'enchiridion.errors:schema-error
                   :detail "url must start with http:// or https://."))
-         (check-url-allowed url)
-         (let ((stale-note "")
+         (let ((address (check-url-allowed url))
+               (stale-note "")
                (doc nil)
                (display-url url))
            (if (plusp offset)
@@ -957,13 +1000,13 @@ Unclosed hidden opening tags drop only the tag itself rather than swallowing the
                      (setf doc cached
                            display-url (or cached-final-url url))
                      (multiple-value-bind (fresh final-url)
-                         (fetch-normalized-document url :checked-p t)
+                         (fetch-normalized-document url address)
                        (setf doc fresh
                              display-url final-url
                              stale-note "; cached copy expired, parts may not align")
                        (snapshot-put url fresh (get-universal-time) final-url))))
                (multiple-value-bind (fresh final-url)
-                   (fetch-normalized-document url :checked-p t)
+                   (fetch-normalized-document url address)
                  (setf doc fresh
                        display-url final-url)
                  (snapshot-put url fresh (get-universal-time) final-url)))

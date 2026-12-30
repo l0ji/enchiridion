@@ -31,7 +31,7 @@ services:
       HOME: /tmp
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "test -S /run/browser/worker.sock"]
+      test: ["CMD", "socat", "-u", "/dev/null", "UNIX-CONNECT:/run/browser/worker.sock"]
       interval: 2s
       timeout: 1s
       retries: 15

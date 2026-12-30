@@ -27,6 +27,7 @@ research/
 # its nested history, and its runtime state, so the project repository tracks
 # none of it. The nested repository ignores state.json and memory.db itself.
 /agents/
+/enchiridion-state/
 run/
 
 # A workspace-local Nix cache. The host eval cache and fetcher cache stopped

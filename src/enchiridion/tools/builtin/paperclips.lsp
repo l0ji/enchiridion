@@ -115,25 +115,33 @@
               finally (return (remove nil items))))
       '()))
 
+(sb-alien:define-alien-routine ("flock" paperclip-flock) sb-alien:int
+  (fd sb-alien:int) (operation sb-alien:int))
+
+(defun call-with-paperclip-writer (path writer)
+  (bordeaux-threads:with-lock-held (*paperclip-lock*)
+    (ensure-directories-exist path)
+    (let* ((lock (merge-pathnames "paperclips.lock" path))
+           (fd (sb-posix:open (uiop:native-namestring lock)
+                              (logior sb-posix:o-creat sb-posix:o-rdwr sb-posix:o-nofollow)
+                              #o600)))
+      (unwind-protect
+           (progn
+             (loop until (zerop (paperclip-flock fd 2))
+                   unless (= (sb-alien:get-errno) sb-posix:eintr)
+                     do (error "Could not lock ~A (errno ~D)." lock (sb-alien:get-errno)))
+             (funcall writer))
+        (sb-posix:close fd)))))
+
 (declaim (ftype (function (list &optional pathname) pathname) write-paperclips-unlocked))
 
 (defun write-paperclips-unlocked (entries &optional (path (paperclip-file)))
-  "Atomically write ENTRIES to PATH via a sibling temporary file."
-  (ensure-directories-exist path)
-  (let ((tmp (make-pathname :name (format nil ".paperclips.~D.tmp"
-                                          (get-internal-real-time))
-                            :type nil
-                            :defaults path)))
-    (with-open-file (stream tmp
-                            :direction :output
-                            :if-exists :supersede
-                            :if-does-not-exist :create
-                            :external-format :utf-8)
-      (dolist (entry entries)
-        (write-string (com.inuoe.jzon:stringify (paperclip-to-hash entry)) stream)
-        (terpri stream)))
-    (rename-file tmp path)
-    path))
+  "Atomically write ENTRIES to PATH. Caller holds the writer lock."
+  (atomic-write-utf8
+   path (lambda (stream)
+          (dolist (entry entries)
+            (write-string (com.inuoe.jzon:stringify (paperclip-to-hash entry)) stream)
+            (terpri stream)))))
 
 (declaim (ftype (function (&key (:status t) (:path t)) list) list-paperclips))
 
@@ -176,22 +184,24 @@
     (when (zerop (length clean-msg))
       (error 'enchiridion.errors:schema-error
              :detail "Paperclip message must be a non-empty string."))
-    (bordeaux-threads:with-lock-held (*paperclip-lock*)
-      (let* ((existing (read-paperclips-unlocked target))
-             (next-id (1+ (loop for e in existing
-                                maximize (or (getf e :id) 0))))
-             (entry (list :id next-id
-                          :status "open"
-                          :topic norm-topic
-                          :title clean-title
-                          :message clean-msg
-                          :suggestion clean-sug
-                          :created-at now
-                          :updated-at now
-                          :reply ""
-                          :resolution "")))
-        (write-paperclips-unlocked (append existing (list entry)) target)
-        entry))))
+    (call-with-paperclip-writer
+     target
+     (lambda ()
+        (let* ((existing (read-paperclips-unlocked target))
+               (next-id (1+ (loop for e in existing
+                                  maximize (or (getf e :id) 0))))
+               (entry (list :id next-id
+                            :status "open"
+                            :topic norm-topic
+                            :title clean-title
+                            :message clean-msg
+                            :suggestion clean-sug
+                            :created-at now
+                            :updated-at now
+                            :reply ""
+                            :resolution "")))
+          (write-paperclips-unlocked (append existing (list entry)) target)
+          entry)))))
 
 (declaim (ftype (function (integer function &key (:path t)) (or null list))
                 update-paperclip))
@@ -200,18 +210,20 @@
   "Update paperclip ID using MUTATOR (entry -> new-entry), returning updated entry or NIL."
   (let ((target (or path (paperclip-file)))
         (updated nil))
-    (bordeaux-threads:with-lock-held (*paperclip-lock*)
-      (let* ((existing (read-paperclips-unlocked target))
-             (next (mapcar (lambda (entry)
-                             (if (eql (getf entry :id) id)
-                                 (let ((changed (funcall mutator (copy-list entry))))
-                                   (setf (getf changed :updated-at) (paperclip-iso-time)
-                                         updated changed)
-                                   changed)
-                                 entry))
-                           existing)))
-        (when updated
-          (write-paperclips-unlocked next target))))
+    (call-with-paperclip-writer
+     target
+     (lambda ()
+        (let* ((existing (read-paperclips-unlocked target))
+               (next (mapcar (lambda (entry)
+                               (if (eql (getf entry :id) id)
+                                   (let ((changed (funcall mutator (copy-list entry))))
+                                     (setf (getf changed :updated-at) (paperclip-iso-time)
+                                           updated changed)
+                                     changed)
+                                   entry))
+                             existing)))
+          (when updated
+            (write-paperclips-unlocked next target)))))
     updated))
 
 (declaim (ftype (function (integer string &key (:path t)) (or null list)) reply-paperclip))

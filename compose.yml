@@ -23,13 +23,21 @@ services:
     ports:
       - "127.0.0.1:${ENCHIRIDION_PORT:-8787}:8787"
     tmpfs:
-      - /run/secrets:mode=0700
+      - /run/secrets:size=16m,mode=0700
     volumes:
       - enchiridion-state:/var/lib/enchiridion
       - enchiridion-home:/home/agent
       - ./config.lsp:/opt/enchiridion/config.lsp:ro
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/health >/dev/null || exit 1"]
+      test:
+        - CMD-SHELL
+        - >-
+          if [ -n "$${ENCHIRIDION_HTTP_TOKEN:-}" ]; then
+            printf 'header = "Authorization: Bearer %s"\n' "$$ENCHIRIDION_HTTP_TOKEN" |
+              curl -fsS -K - http://127.0.0.1:8787/health >/dev/null;
+          else
+            curl -fsS http://127.0.0.1:8787/health >/dev/null;
+          fi
       interval: 15s
       timeout: 5s
       retries: 4

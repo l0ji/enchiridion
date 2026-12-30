@@ -1,7 +1,6 @@
 ;;;; verify.lsp --- Compile and self-test a generation before activation.
 ;;;;
-;;;; Compiles and loads agent files at (safety 3) (debug 3), treating any
-;;;; warning, error, or falsy self-test as verification failure.
+;;;; Treat warnings, errors, and falsy self-tests as verification failures.
 
 (in-package #:enchiridion.plugin)
 
@@ -34,12 +33,11 @@
 (declaim (ftype (function (t &key (:package t)) t) verify-file))
 
 (defun verify-file (path &key (package nil))
-  "Load PATH at (safety 3) (debug 3) with *READ-EVAL* NIL, muffling and collecting warnings.
+  "Load PATH with *READ-EVAL* NIL, muffling and collecting warnings.
 Returns (values clean-p warnings)."
   (let ((warnings '()))
     (handler-case
         (progn
-          (proclaim '(optimize (safety 3) (debug 3)))
           (handler-bind ((warning (lambda (condition)
                                     (push (princ-to-string condition) warnings)
                                     (muffle-warning condition))))
@@ -104,34 +102,36 @@ Refuses without compiling if SOURCE-DIGESTS does not match the current snapshot.
           (bordeaux-threads:with-lock-held (enchiridion.hooks::*hooks-lock*)
             (copy-list enchiridion.hooks::*hooks*)))
         (*generation* (or generation (1+ (current-generation)))))
-    (let* ((generation *generation*)
-           (sources (agent-source-files directory))
-           (package (ensure-generation-package generation))
+    (let* ((sources (agent-source-files directory))
+           (package (make-package (symbol-name (gensym "ENCHIRIDION.VERIFY.")) :use '(:cl)))
            (before (plugin-registry))
            (failures '())
            (tests '()))
-      (dolist (path sources)
-        (multiple-value-bind (ok-p warnings) (verify-file path :package package)
-          (unless ok-p
-            (push (format nil "~A: ~{~A~^; ~}" (file-namestring path) warnings)
-                  failures))))
-      (let ((added (remove-if (lambda (plugin) (member plugin before))
-                              (plugin-registry))))
-        (when self-tests-p
-          (multiple-value-bind (ok-p results) (run-self-tests added)
-            (unless ok-p
-              (setf failures (append failures results))))
-          (setf tests (mapcar #'plugin-name added))))
-      ;; Discard staged tools so verification leaves no registration side effects.
-      (discard-generation generation)
-      (%make-verify-result
-       :ok-p (null failures)
-       :report (if failures
-                   (format nil "~{~A~^~%~}" (reverse failures))
-                   (format nil "~D file~:P compiled, ~D self-test~:P ran"
-                           (length sources) (length tests)))
-       :tests tests
-       :failures (reverse failures)
-       :digests snapshot
-       :reference-skills (reference-skill-files directory)
-       :directory directory))))
+      (unwind-protect
+           (progn
+              (dolist (path sources)
+                (multiple-value-bind (ok-p warnings) (verify-file path :package package)
+                  (unless ok-p
+                    (push (format nil "~A: ~{~A~^; ~}" (file-namestring path) warnings)
+                          failures))))
+              (let ((added (remove-if (lambda (plugin) (member plugin before))
+                                      (plugin-registry))))
+                (when self-tests-p
+                  (multiple-value-bind (ok-p results) (run-self-tests added)
+                    (unless ok-p
+                      (setf failures (append failures results))))
+                  (setf tests (mapcar #'plugin-name added))))
+              (%make-verify-result
+               :ok-p (null failures)
+               :report (if failures
+                           (format nil "~{~A~^~%~}" (reverse failures))
+                           (format nil "~D file~:P compiled, ~D self-test~:P ran"
+                                   (length sources) (length tests)))
+               :tests tests
+               :failures (reverse failures)
+               :digests snapshot
+               :reference-skills (reference-skill-files directory)
+               :directory directory))
+        (dolist (dependent (package-used-by-list package))
+          (unuse-package package dependent))
+        (delete-package package)))))

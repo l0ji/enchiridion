@@ -28,10 +28,11 @@ A timeout ends the child and everything it started, and the result says so."
     (multiple-value-bind (output status)
         (enchiridion.compat:run-program-capture "/bin/sh" (list "-c" command)
                                                 :timeout timeout)
-      (cap-result
-       (if (eq status :timeout)
-           (format nil "~A~%[timed out after ~A seconds]" output timeout)
-           (format nil "~A~%[exit ~A]" output status))))))
+      (format nil "~A~%~A" (cap-result output)
+              (case status
+                (:timeout (format nil "[timed out after ~A seconds]" timeout))
+                (:truncated "[output limit exceeded; command stopped]")
+                (otherwise (format nil "[exit ~A]" status)))))))
 
 (defparameter +shell-tools+
   (list

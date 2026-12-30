@@ -419,10 +419,18 @@ A SOURCE-SNAPSHOT lists differing files; a digest string reports a generic chang
     (maphash (lambda (name tool) (setf (gethash name copy) tool)) registry)
     copy))
 
-(declaim (ftype (function (integer) integer) discard-generation))
+(defun delete-generation-package (generation)
+  (when (plusp generation)
+    (let ((package (find-package (package-name-for-generation generation))))
+      (when package
+        (dolist (dependent (package-used-by-list package))
+          (unuse-package package dependent))
+        (delete-package package)))))
 
-(defun discard-generation (generation)
-  "Unregister tools, hooks, and plugins for GENERATION (> 0; builtins at 0 are preserved)."
+(declaim (ftype (function (integer &key (:delete-package-p t)) integer) discard-generation))
+
+(defun discard-generation (generation &key (delete-package-p t))
+  "Unregister tools, hooks, and plugins for GENERATION, preserving builtins at zero."
   (dolist (name (enchiridion.tools:tool-names))
     (let ((tool (enchiridion.tools:find-tool name)))
       (when (and tool
@@ -431,6 +439,7 @@ A SOURCE-SNAPSHOT lists differing files; a digest string reports a generic chang
         (enchiridion.tools:unregister-tool name))))
   (enchiridion.hooks:discard-hook-generation generation)
   (setf *plugins* (remove generation *plugins* :key #'plugin-generation))
+  (when delete-package-p (delete-generation-package generation))
   generation)
 
 (defparameter *reload-lock* (bordeaux-threads:make-lock "enchiridion reload")
@@ -520,33 +529,37 @@ Returns (values loaded-paths private-registry private-plugins private-hooks)."
           (bordeaux-threads:with-lock-held (enchiridion.hooks::*hooks-lock*)
             (copy-list enchiridion.hooks::*hooks*)))
         (*generation* generation))
-    (let ((loaded (load-agent-code directory :generation generation)))
-      ;; Discard LIVE only in the private copy after loading the new code.
-      (discard-generation live)
+    (let ((loaded (when (agent-source-files directory)
+                    (load-agent-code directory :generation generation))))
+      (discard-generation live :delete-package-p nil)
       (values loaded enchiridion.tools::*registry* *plugins* enchiridion.hooks::*hooks*))))
 
 (declaim (ftype (function (t t t t t) generation-result) activate-generation))
 
 (defun activate-generation (directory generation snapshot live manifests)
   "Load GENERATION into private copies, check SNAPSHOT once more, and publish."
-  (multiple-value-bind (loaded registry plugins hooks)
-      (private-generation directory generation live)
-    (let ((refusal (source-change-refusal snapshot directory live)))
-      (if refusal
-          refusal
-          (progn
-            (publish-generation registry plugins hooks generation)
-            (enchiridion.log:log-info :plugin "generation ~D published (~D file~:P)"
-                                      generation (length loaded))
-            (%make-generation-result
-             :ok-p t
-             :report (format nil "generation ~D loaded, ~D file~:P"
-                             generation (length loaded))
-             :generation generation
-             :loaded loaded
-             :manifests manifests
-             :reference-skills (reference-skill-files directory)
-             :digests snapshot))))))
+  (let ((published nil))
+    (unwind-protect
+         (multiple-value-bind (loaded registry plugins hooks)
+             (private-generation directory generation live)
+           (or (source-change-refusal snapshot directory live)
+               (let ((result (%make-generation-result
+                              :ok-p t
+                              :report (format nil "generation ~D loaded, ~D file~:P"
+                                              generation (length loaded))
+                              :generation generation
+                              :loaded loaded
+                              :manifests manifests
+                              :reference-skills (reference-skill-files directory)
+                              :digests snapshot)))
+                 (publish-generation registry plugins hooks generation)
+                 (setf published t)
+                 (unless (= generation live) (delete-generation-package live))
+                 (enchiridion.log:log-info :plugin "generation ~D published (~D file~:P)"
+                                           generation (length loaded))
+                 result)))
+      (unless (or published (= generation live))
+        (delete-generation-package generation)))))
 
 (declaim (ftype (function (t t t t t) generation-result)
                 load-verified-generation))

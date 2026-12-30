@@ -344,74 +344,48 @@ SBCL's timeout is a SERIOUS-CONDITION (not ERROR), so UNWIND-PROTECT runs and er
            (declare (ignore process))
            (error "No process status reader is available in ~A." +implementation+)))
 
-(defun run-program-capture (program arguments &key (timeout nil) (environment nil))
-  "Run PROGRAM with ARGUMENTS and return (values combined-output exit-status-or-:TIMEOUT).
-Merges stderr into stdout; TIMEOUT (seconds or NIL) sends SIGTERM then SIGKILL to the process group.
-ENVIRONMENT is a list of \"NAME=VALUE\" strings, or NIL to inherit."
+(defun run-program-capture (program arguments &key timeout environment
+                                                  (max-bytes (* 2 1024 1024)))
+  "Run PROGRAM and return combined UTF-8 output and an exit status, :TIMEOUT, or :TRUNCATED.
+TIMEOUT and MAX-BYTES stop the process group. ENVIRONMENT is a list of NAME=VALUE strings."
   #+sbcl
-  (let* ((directory (temp-directory))
-         (stream nil)
-         (process nil)
-         (deadline (and timeout
-                        (+ (get-internal-real-time)
-                           (* timeout internal-time-units-per-second)))))
+  (let ((process nil)
+        (complete nil)
+        (output (make-array 0 :element-type '(unsigned-byte 8)
+                              :adjustable t :fill-pointer 0)))
+    (check-type max-bytes (integer 0 *))
     (unwind-protect
-         (progn
-           (ensure-directories-exist directory)
-           ;; Use an immediately-unlinked mkstemp file (not a pipe/string-stream): :WAIT NIL
-           ;; doesn't flush string streams on exit, and unlinking prevents symlink/TOCTOU races.
-           (multiple-value-bind (fd name)
-               (sb-posix:mkstemp
-                (uiop:native-namestring
-                 (merge-pathnames "enchiridion-capture-XXXXXX" directory)))
-             (ignore-errors (sb-posix:unlink name))
-             (setf stream (sb-sys:make-fd-stream
-                           fd :input t :output t
-                              :external-format '(:utf-8 :replacement #\?)
-                              :buffering :full
-                              :auto-close t)))
-           (setf process (apply #'sb-ext:run-program program arguments
-                                             :search t
-                                             :output stream
-                                             :error :output
-                                             :wait nil
-                                             (when environment
-                                               (list :environment environment))))
-           ;; Read to EOF because SBCL refuses FILE-LENGTH on an unlinked fd stream.
-           (flet ((captured ()
-                    (file-position stream 0)
-                    (with-output-to-string (text)
-                      (let ((buffer (make-string 4096)))
-                        (loop for count = (read-sequence buffer stream)
-                              while (plusp count)
-                              do (write-string buffer text :end count))))))
-             (loop
-               (let ((code (sb-ext:process-exit-code process)))
-                 (when code
-                   (return (values (captured) code))))
-               (when (and deadline (> (get-internal-real-time) deadline))
-                 ;; Signal the process group so /bin/sh -c children don't outlive the shell.
-                 (ignore-errors (process-kill process :sigterm :process-group))
-                 (sleep 0.1)
-                 (ignore-errors (process-kill process :sigkill :process-group))
-                 (process-reap process)
-                 (return (values (captured) :timeout)))
-               (sleep 0.01))))
+         (let ((status
+                 (with-deadline (timeout :on-timeout :timeout)
+                   (setf process (apply #'sb-ext:run-program program arguments
+                                        :search t :output :stream :error :output :wait nil
+                                        (when environment (list :environment environment))))
+                   (let ((stream (sb-ext:process-output process)))
+                     (loop for byte = (read-byte stream nil)
+                           while byte
+                           when (= (length output) max-bytes)
+                             do (return-from run-program-capture
+                                  (values (decode-utf8-lenient output) :truncated))
+                           do (vector-push-extend
+                               byte output
+                               (min (- max-bytes (length output))
+                                    (max 4096 (length output))))))
+                   (sb-ext:process-wait process)
+                   (setf complete t)
+                   (sb-ext:process-exit-code process))))
+           (values (decode-utf8-lenient output) status))
       (when process
-        ;; Kill and reap the process group on non-local exit.
-        (unless (sb-ext:process-exit-code process)
-          (ignore-errors (process-kill process :sigterm :process-group))
-          (loop repeat 20
-                until (sb-ext:process-exit-code process)
-                do (sleep 0.01))
-          (unless (sb-ext:process-exit-code process)
-            (ignore-errors (process-kill process :sigkill :process-group))))
-        (ignore-errors (process-reap process)))
-      (when stream
-        (ignore-errors (close stream)))))
+        (unless complete
+          ;; SBCL puts each non-PTY child in its own process group
+          (let ((group (- (process-pid process))))
+            (when (signal-process group :sigterm)
+              (sleep 0.1)
+              (signal-process group :sigkill))))
+        (ignore-errors (close (sb-ext:process-output process)))
+        (process-reap process))))
   #-sbcl
   (progn
-    (declare (ignore program arguments timeout environment))
+    (declare (ignore program arguments timeout environment max-bytes))
     (error "No process launcher is available in ~A." +implementation+)))
 
 ;;;; Process identity.

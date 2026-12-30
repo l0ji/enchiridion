@@ -34,6 +34,86 @@
       (ok (search "b.lsp" output))
       (ok (search "beta line" output)))))
 
+(deftest search-ignores-symlinked-and-too-deep-directories ()
+  (with-scratch-directory (scratch)
+    (let* ((root (merge-pathnames "root/" scratch))
+           (external (merge-pathnames "external/" scratch))
+           (deep root))
+      (write-text (merge-pathnames "reachable.txt" root) "needle")
+      (write-text (merge-pathnames "unreachable.txt" external) "needle")
+      (sb-posix:symlink (string-right-trim "/" (namestring external))
+                        (merge-pathnames "linked" root))
+      (dotimes (depth (1+ enchiridion.tools.builtin::+search-max-depth+))
+        (setf deep (merge-pathnames "d/" deep)))
+      (write-text (merge-pathnames "deep.txt" deep) "needle")
+      (let ((output (enchiridion.tools.builtin:search-run
+                     (list :query "needle" :path root))))
+        (ok (search "reachable.txt" output))
+        (ng (search "unreachable.txt" output))
+        (ng (search "deep.txt" output))))))
+
+(deftest the-paperclip-writer-waits-for-another-process ()
+  (with-scratch-directory (scratch)
+    (ensure-directories-exist scratch)
+    (let* ((lock (merge-pathnames "paperclips.lock" scratch))
+           (path (merge-pathnames "paperclips.jsonl" scratch))
+           (script (merge-pathnames "hold-lock.lisp" scratch))
+           (entered nil)
+           (thread nil)
+           (process nil))
+      (write-text script
+                  (format nil "(require :sb-posix)~%(sb-alien:define-alien-routine \"flock\" sb-alien:int~%  (fd sb-alien:int) (operation sb-alien:int))~%(let ((fd (sb-posix:open ~S (logior sb-posix:o-creat sb-posix:o-rdwr) #o600)))~%  (assert (zerop (flock fd 2)))~%  (write-line \"locked\")~%  (finish-output)~%  (read-line *standard-input* nil)~%  (sb-posix:close fd))~%"
+                          (namestring lock)))
+      (unwind-protect
+           (progn
+             (setf process (enchiridion.compat:run-program
+                            (enchiridion.compat:lisp-runtime-path)
+                            (list "--script" (namestring script))
+                            :input :stream :error-output t))
+             (ok (equal "locked" (enchiridion.compat:with-deadline (5 :on-timeout nil)
+                                   (read-line (sb-ext:process-output process) nil))))
+             (setf thread (bordeaux-threads:make-thread
+                           (lambda ()
+                             (enchiridion.tools.builtin::call-with-paperclip-writer
+                              path (lambda () (setf entered t))))))
+             (sleep 0.1)
+             (ok (not entered) "the independent process still holds the lock")
+             (close (sb-ext:process-input process) :abort t)
+             (enchiridion.compat:with-deadline (5 :on-timeout nil)
+               (bordeaux-threads:join-thread thread))
+             (ok entered))
+        (when (and thread (bordeaux-threads:thread-alive-p thread))
+          (ignore-errors (bordeaux-threads:destroy-thread thread)))
+        (when process
+          (ignore-errors (close (sb-ext:process-input process) :abort t))
+          (ignore-errors (enchiridion.compat:process-kill process :sigkill))
+          (enchiridion.compat:process-reap process))))))
+
+(deftest meta-author-does-not-commit-unrelated-changes ()
+  (with-scratch-directory (scratch)
+    (ensure-directories-exist scratch)
+    (flet ((git (&rest arguments)
+             (multiple-value-bind (output status)
+                 (enchiridion.compat:run-program-capture
+                  (enchiridion.git:git-program)
+                  (list* "-C" (namestring scratch) arguments)
+                  :environment (enchiridion.git::git-test-environment) :timeout 5)
+               (unless (eql 0 status) (error "Git failed: ~A" output))
+               output)))
+      (git "init")
+      (git "config" "user.name" "Author test")
+      (git "config" "user.email" "author-test@example.invalid")
+      (git "config" "commit.gpgsign" "false")
+      (write-text (merge-pathnames "staged.txt" scratch) "other staged edit")
+      (git "add" "staged.txt")
+      (write-text (merge-pathnames "unstaged.txt" scratch) "other unstaged edit")
+      (ok (search "and committed"
+                  (enchiridion.tools.builtin:meta-run
+                   (list :action "author" :directory scratch :name "ours" :text "new tool"))))
+      (ok (equal (format nil "tools/ours.lsp~%") (git "ls-tree" "--name-only" "-r" "HEAD")))
+      (ok (equal (format nil "staged.txt~%") (git "diff" "--name-only" "--cached")))
+      (ok (search "?? unstaged.txt" (git "status" "--porcelain"))))))
+
 (deftest search-reads-the-store-when-there-is-one ()
   (with-scratch-directory (scratch)
     (let* ((path (merge-pathnames "memory.db" scratch))
@@ -377,6 +457,43 @@
         (ok (search "ok"
                     (enchiridion.tools.builtin:web-fetch
                      (list :action "fetch" :url "http://127.0.0.1:8787/health"))))))))
+
+(deftest web-redirects-revalidate-and-pin-the-next-hop ()
+  (let* ((resolutions 0)
+         (requests '())
+         (enchiridion.tools.builtin::*web-allow-private-network* nil)
+         (enchiridion.tools.builtin::*web-resolve-function*
+           (lambda (host)
+             (incf resolutions)
+             (cond ((string= host "example.org") '("8.8.8.8"))
+                   ((string= host "redirect.example.org") '("1.1.1.1"))
+                   (t '("127.0.0.1")))))
+         (enchiridion.tools.builtin::*web-get-function*
+           (lambda (url &key address &allow-other-keys)
+             (push (list url address) requests)
+             (cond ((search "start" url)
+                    (values "" 302 '(("location" . "https://redirect.example.org/next"))))
+                   (t (values "" 302 '(("location" . "https://private.example.org/blocked"))))))))
+    (ok (signals (enchiridion.tools.builtin::web-get "https://example.org/start")
+                 'enchiridion.errors:tool-error))
+    (ok (= 3 resolutions))
+    (ok (equal (nreverse requests)
+               '(("https://example.org/start" "8.8.8.8")
+                 ("https://redirect.example.org/next" "1.1.1.1")))))
+  (ok (string= "93.184.216.34"
+               (enchiridion.tools.builtin::uri-host-for-address "93.184.216.34")))
+  (ok (string= "[2606:2800:220:1:248:1893:25c8:1946]"
+               (enchiridion.tools.builtin::uri-host-for-address "2606:2800:220:1:248:1893:25c8:1946")))
+  (let ((headers (enchiridion.tools.builtin::merged-web-headers
+                  '(("X-Test" . "1") ("Accept-Encoding" . "identity"))
+                  "example.org:8443")))
+    (ok (equal "example.org:8443" (cdr (assoc "Host" headers :test #'string-equal))))
+    (ok (= 1 (count "accept-encoding" headers :key #'car :test #'string-equal)))
+    (ok (equal "1" (cdr (assoc "X-Test" headers :test #'string-equal)))))
+  (let ((first (enchiridion.tools.builtin::boundary-nonce))
+        (second (enchiridion.tools.builtin::boundary-nonce)))
+    (ok (cl-ppcre:scan "^[a-f0-9]{32}$" first))
+    (ng (string= first second))))
 
 (deftest web-html-to-text-strips-scripts-styles-and-hidden-injections ()
   (let* ((html "<!doctype html><html><head><title>Doc</title><style>body{color:red}</style></head>

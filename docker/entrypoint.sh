@@ -37,6 +37,10 @@ fail() {
 
 [ "$(id -u)" -eq 0 ] || fail "the supervisor must start as root; it holds the secrets"
 
+[ ! -d /opt/enchiridion/config.lsp ] ||
+  fail "/opt/enchiridion/config.lsp is a directory. Docker created it because the host file was missing." \
+       "Remove the empty host config.lsp directory, run 'cp config.example.lsp config.lsp', and restart."
+
 # The tmpfs is the point. Without it, /run/secrets is an ordinary directory
 # and mode 700 is the only thing between the agent and the key.
 grep -q " $SECRETS_DIR " /proc/mounts 2>/dev/null || {

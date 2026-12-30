@@ -61,6 +61,35 @@
       (ng (enchiridion.tools.broker:broker-running-p broker))
       (enchiridion.tools:clear-registry))))
 
+(deftest broker-authenticates-unix-peers-and-protects-its-socket ()
+  (let* ((path (scratch-socket))
+         (server (enchiridion.tools.broker::broker-listen path))
+         (uid (enchiridion.compat:process-uid))
+         (thread (bordeaux-threads:make-thread
+                  (lambda () (enchiridion.tools.broker::accept-loop server (1+ uid)))))
+         (client (usocket:socket-connect path nil :element-type '(unsigned-byte 8))))
+    (unwind-protect
+         (progn
+           (ok (= #o600 (logand #o777 (sb-posix:stat-mode (sb-posix:stat path)))))
+           (ok (= uid (enchiridion.tools.broker::peer-uid client)))
+           (ok (null (enchiridion.compat:with-deadline (2 :on-timeout :timeout)
+                       (enchiridion.tools.broker::read-frame (usocket:socket-stream client))))
+               "a peer whose UID does not match is disconnected"))
+      (usocket:socket-close client)
+      (usocket:socket-close server)
+      (when (bordeaux-threads:thread-alive-p thread)
+        (ignore-errors (bordeaux-threads:destroy-thread thread)))
+      (uiop:delete-file-if-exists path))))
+
+(deftest broker-group-resolves-primary-gid-and-refuses-root-gid ()
+  (let ((uid (enchiridion.compat:process-uid)))
+    (ok (= 42 (enchiridion.tools.broker::broker-group uid 42)))
+    (when (plusp uid)
+      (let ((gid (enchiridion.tools.broker::broker-group uid nil)))
+        (ok (and (integerp gid) (plusp gid)))))
+    (ok (signals (enchiridion.tools.broker::broker-group 0 nil) 'error))
+    (ok (signals (enchiridion.tools.broker::broker-group 0 0) 'error))))
+
 (deftest broker-tool-results-redact-credential-trees ()
   (enchiridion.tools:clear-registry)
   (enchiridion.tools:register-tool

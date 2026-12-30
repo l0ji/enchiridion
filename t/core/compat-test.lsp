@@ -182,6 +182,23 @@
     (ok (equal before (capture-files))
         "the capture file is never left behind")))
 
+(deftest capture-stops-at-the-byte-limit ()
+  (multiple-value-bind (output status)
+      (enchiridion.compat:run-program-capture
+       "/bin/sh" '("-c" "printf '\\303\\251'; printf x >&2") :max-bytes 3)
+    (ok (eql 0 status) "output at the exact cap is not truncated")
+    (ok (string= "éx" output)))
+  (multiple-value-bind (output status)
+      (enchiridion.compat:run-program-capture
+       "/bin/sh" '("-c" "printf '\\303\\251\\303\\251'") :max-bytes 3)
+    (ok (eq :truncated status))
+    (ok (string= "é?" output) "a partial UTF-8 character is replaced"))
+  (multiple-value-bind (output status)
+      (enchiridion.compat:run-program-capture
+       "/bin/sh" '("-c" "while :; do echo abc; done") :max-bytes 1000 :timeout 5)
+    (ok (eq :truncated status) "a live writer is terminated before the deadline")
+    (ok (= 1000 (length output)))))
+
 (deftest a-timeout-ends-the-commands-children-too ()
   ;; Killing /bin/sh alone left `sleep` running past its timeout.
   (multiple-value-bind (output status)

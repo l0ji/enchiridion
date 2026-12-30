@@ -25,21 +25,86 @@
                                *file-read-byte-limit*)))
       (sb-ext:octets-to-string buffer :external-format :utf-8 :end end))))
 
-(defun spill-path (text &key (directory (enchiridion.compat:temp-directory)))
-  "Write TEXT to a fresh file under DIRECTORY and return the namestring."
-  (let* ((directory (uiop:ensure-directory-pathname directory))
-         (path (merge-pathnames
-                (format nil "spill-~D.txt" (random most-positive-fixnum))
-                directory)))
+(defparameter +spill-max-age+ (* 24 60 60))
+(defparameter +spill-max-count+ 32)
+
+(defun private-spill-directory (directory)
+  "Create or validate an owner-only spill directory."
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (or directory (merge-pathnames "tmp/" (enchiridion:agent-directory)))))
+         (name (string-right-trim "/" (uiop:native-namestring directory))))
+    (ensure-directories-exist (uiop:pathname-parent-directory-pathname directory))
+    (handler-case (sb-posix:mkdir name #o700)
+      (sb-posix:syscall-error (condition)
+        (unless (= (sb-posix:syscall-errno condition) sb-posix:eexist)
+          (error condition))))
+    (let ((stat (sb-posix:lstat name)))
+      (unless (and (sb-posix:s-isdir (sb-posix:stat-mode stat))
+                   (= (sb-posix:stat-uid stat) (enchiridion.compat:process-uid))
+                   (= #o700 (logand #o777 (sb-posix:stat-mode stat))))
+        (error "Spill directory must be owned by this user and have mode 0700: ~A" directory)))
+    directory))
+
+(defun prune-spills (directory retained)
+  (let ((now (get-universal-time))
+        (candidates '()))
+    (dolist (path (directory (merge-pathnames "spill-*.txt" directory) :resolve-symlinks nil))
+      (unless (equal path retained)
+        (when (cl-ppcre:scan "^spill-[a-f0-9]{32}$" (pathname-name path))
+          (let ((date (ignore-errors (file-write-date path))))
+            (when date (push (cons date path) candidates))))))
+    (loop for (date . path) in (sort candidates #'> :key #'car)
+          for rank from 1
+          when (or (>= rank +spill-max-count+) (> (- now date) +spill-max-age+))
+            do (ignore-errors (delete-file path)))))
+
+(defun write-utf8-fd (fd writer &optional mode)
+  (let ((stream nil)
+        (done nil))
+    (unwind-protect
+         (progn
+           (setf stream (sb-sys:make-fd-stream fd :output t :external-format :utf-8))
+           (funcall writer stream)
+           (finish-output stream)
+           (when mode (sb-posix:fchmod fd mode))
+           (setf done t))
+      (if stream (close stream :abort (not done)) (sb-posix:close fd)))))
+
+(defun atomic-write-utf8 (path writer &key mode)
+  "Call WRITER on a private sibling file and replace PATH on success."
+  (let ((path (merge-pathnames path)))
     (ensure-directories-exist path)
-    (with-open-file (stream path :direction :output
-                                 :if-exists :supersede
-                                 :if-does-not-exist :create
-                                 :external-format :utf-8)
-      (write-string text stream))
+    (multiple-value-bind (fd temporary)
+        (sb-posix:mkstemp (uiop:native-namestring
+                          (merge-pathnames ".enchiridion-write-XXXXXX"
+                                           (uiop:pathname-directory-pathname path))))
+      (unwind-protect
+           (progn
+             (write-utf8-fd fd writer mode)
+             (sb-posix:rename temporary (uiop:native-namestring path)))
+        (ignore-errors (sb-posix:unlink temporary)))))
+  path)
+
+(defun spill-path (text &key directory)
+  "Write TEXT to a private spill file and return its namestring."
+  (let* ((directory (private-spill-directory directory))
+         (path (merge-pathnames
+                (format nil "spill-~A.txt"
+                        (ironclad:byte-array-to-hex-string (ironclad:random-data 16)))
+                directory))
+         (fd (sb-posix:open (uiop:native-namestring path)
+                            (logior sb-posix:o-wronly sb-posix:o-creat sb-posix:o-excl)
+                            #o600))
+         (written nil))
+    (unwind-protect
+         (progn
+           (write-utf8-fd fd (lambda (stream) (write-string text stream)) #o600)
+           (setf written t))
+      (unless written (ignore-errors (delete-file path))))
+    (prune-spills directory path)
     (namestring path)))
 
-(defun cap-result (text &key (cap +result-cap+) (spill-directory (enchiridion.compat:temp-directory)))
+(defun cap-result (text &key (cap +result-cap+) spill-directory)
   "Return TEXT when it fits, or its head and a spill path when it does not."
   (if (<= (length text) cap)
       text
@@ -203,6 +268,12 @@ Reads with *READ-EVAL* NIL and a throwaway package to prevent reader eval and sy
            :detail "ADAPT.md is harness-maintained; a maintenance proposal is the only writer."))
   (check-seed-backed-write path))
 
+(defun write-file-atomically (path text)
+  (let* ((target (canonical-pathname path))
+         (stat (and (probe-file target) (sb-posix:stat (uiop:native-namestring target))))
+         (mode (and stat (logand #o777 (sb-posix:stat-mode stat)))))
+    (atomic-write-utf8 target (lambda (stream) (write-string text stream)) :mode mode)))
+
 (defun tool-write (args)
   "Write TEXT to PATH, creating parent directories."
   (let ((path (pathname (argument args "path")))
@@ -210,12 +281,7 @@ Reads with *READ-EVAL* NIL and a throwaway package to prevent reader eval and sy
     (unless (stringp text)
       (error 'enchiridion.errors:schema-error :detail "text must be a string."))
     (check-file-write path "write-file")
-    (ensure-directories-exist path)
-    (with-open-file (stream path :direction :output
-                                 :if-exists :supersede
-                                 :if-does-not-exist :create
-                                 :external-format :utf-8)
-      (write-string text stream))
+    (write-file-atomically path text)
     (format nil "wrote ~D characters to ~A" (length text) (namestring path))))
 
 (defun tool-edit (args)
@@ -243,10 +309,7 @@ Reads with *READ-EVAL* NIL and a throwaway package to prevent reader eval and sy
                                   (subseq text 0 position)
                                   new
                                   (subseq text (+ position (length old))))))
-        (with-open-file (stream path :direction :output
-                                     :if-exists :supersede
-                                     :external-format :utf-8)
-          (write-string updated stream))
+        (write-file-atomically path updated)
         (format nil "edited ~A" (namestring path))))))
 
 (defun tool-glob (args)

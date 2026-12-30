@@ -1775,3 +1775,86 @@ for them, so a pass reaches its build."
              (ok (search "T2 queued" (getf report :report)))))
       (ignore-errors (enchiridion.memory.store:close-store store))
       (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(deftest proactive-record-failure-still-enforces-caps ()
+  (with-scratch-world (store supervisor
+                       :config '(:sleep (:proactive t) (:proactive-channel "fluxer")
+                                 (:quiet-hours nil)
+                                 (:max-proactive-unanswered 1)
+                                 (:max-proactive-per-day nil)))
+    (let ((channel (make-instance 'mock-outbound-channel
+                                  :name "fluxer" :live-p t :state :live)))
+      (setf (enchiridion.supervisor::supervisor-channels supervisor) (list channel))
+      (enchiridion.memory.store:record-proactive-target store "fluxer" "dm-1")
+      (enchiridion.memory.store:exec
+       store
+       "CREATE TRIGGER fail_proactive BEFORE INSERT ON proactive_sends
+        BEGIN SELECT RAISE(ABORT, 'transient bookkeeping failure'); END")
+      (let ((sender (enchiridion.kernel::make-proactive-sender supervisor store)))
+        (ok (functionp sender))
+        (let ((first (funcall sender "first ping")))
+          (ok (search "Sent to operator" first))
+          (ok (= 1 (length (mock-channel-sent channel)))))
+        (testing "unanswered cap still applies from the in-memory fallback"
+          (let ((second (funcall sender "second ping")))
+            (ok (search "Refused" second))
+            (ok (search "not been answered" second))
+            (ok (= 1 (length (mock-channel-sent channel))))))
+        (testing "daily cap still applies from the in-memory fallback"
+          (setf (enchiridion.supervisor::supervisor-config supervisor)
+                '(:sleep (:proactive t) (:proactive-channel "fluxer")
+                  (:quiet-hours nil) (:max-proactive-unanswered nil)
+                  (:max-proactive-per-day 1)))
+          (let* ((daily-sender (enchiridion.kernel::make-proactive-sender supervisor store))
+                 (result (funcall daily-sender "second ping")))
+            (ok (search "daily proactive message cap" result))
+            (ok (= 1 (length (mock-channel-sent channel))))))))))
+
+(deftest maintenance-prunes-stale-telemetry-and-cue-index ()
+  (with-scratch-world (store supervisor)
+    (let* ((now (get-universal-time))
+           (old (- now (* 100 86400))))
+      (enchiridion.memory.store:record-usage store :model "m" :input 1 :output 1 :ts old)
+      (enchiridion.memory.store:record-proactive-send store "fluxer" "dm" "hello" :ts old)
+      (enchiridion.memory.store:exec
+       store "INSERT INTO retrievals (kind, ref, ts) VALUES ('episode', 1, ?)" (list old))
+      (enchiridion.memory.store:exec
+       store "INSERT INTO gate_log (arm, metric, value, ts)
+              VALUES ('retention', 'outcome', 0.0, ?)" (list old))
+      (enchiridion.memory.store:exec
+       store "INSERT INTO adaptations (kind, text, ts) VALUES ('explicit', 'old', ?)"
+       (list old))
+      (enchiridion.memory.store:exec
+       store "INSERT INTO generations (id, number, status, created_ts)
+              VALUES (1, 1, 'retired', ?)" (list old))
+      (enchiridion.memory.store:exec
+       store "INSERT INTO generation_checks (generation_id, kind, result, ts)
+              VALUES (1, 'canary', 'pass', ?)" (list old))
+      (enchiridion.memory.store:exec
+       store "INSERT INTO links (src_kind, src, dst_kind, dst, type, updated_ts)
+              VALUES ('episode', 1, 'episode', 2, 'co_occurs', ?)" (list old))
+      (enchiridion.memory.store:exec
+       store "INSERT INTO person_exchanges (id, person, message, reply)
+              VALUES (1, 'p', 'm', 'r')")
+      (enchiridion.memory.store:exec
+       store "INSERT INTO person_exchanges (id, person, message, reply)
+              VALUES (2, 'p', 'm2', 'r2')")
+      (enchiridion.memory:index-cue store '("stale") :episode 1 :used t :now old)
+      (ok (plusp (getf (enchiridion.memory:maintenance store) :pruned 0)))
+      (flet ((rows (table)
+               (enchiridion.memory.store:field
+                (first (enchiridion.memory.store:query-rows
+                        store (format nil "SELECT COUNT(*) AS n FROM ~A" table)))
+                "n")))
+        (dolist (table '("usage" "proactive_sends" "retrievals" "gate_log"
+                         "adaptations" "generation_checks" "links" "cue_index"))
+          (testing table
+            (ok (zerop (rows table)))))
+        (testing "person exchanges are bounded by the row cap"
+          (enchiridion.memory.store::prune-telemetry
+           store :now now :row-caps (list (cons "person_exchanges" 1)))
+          (ok (= 1 (rows "person_exchanges")))
+          (ok (= 2 (enchiridion.memory.store:field
+                    (first (enchiridion.memory.store:query-rows
+                            store "SELECT MAX(id) AS id FROM person_exchanges"))
+                    "id"))))))))

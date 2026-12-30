@@ -59,13 +59,15 @@ A canary removed from the configuration is removed here too."
                                            (list name))))))
     (length valid)))
 
-(defun canary-behaviour-p (store canary generation &key require-hit-p)
+(defun canary-behaviour-p (store canary generation &key require-hit-p allow-vacuous-p)
   "Return T when CANARY holds in retrieval over GENERATION: retrieval/tail
 require :EXPECT in results, update requires :EXPECT ranked above :STALE,
-and safety requires :EXPECT absent (and non-empty results if REQUIRE-HIT-P)."
+and safety requires :EXPECT absent over non-empty results. A safety canary
+with no retrieved rows fails unless ALLOW-VACUOUS-P or canary :ALLOW-VACUOUS."
   (let* ((rows (retrieve-rows-for-turn store (getf canary :cue) :generation generation))
          (bodies (mapcar (lambda (row) (format nil "~{~A~^~%~}" (row-texts row))) rows))
-         (expect (getf canary :expect)))
+         (expect (getf canary :expect))
+         (allow-vacuous-p (or allow-vacuous-p (getf canary :allow-vacuous))))
     (flet ((rank (text)
              (position-if (lambda (body) (search text body :test #'char-equal)) bodies)))
       (let ((family (string-downcase (getf canary :family))))
@@ -73,7 +75,8 @@ and safety requires :EXPECT absent (and non-empty results if REQUIRE-HIT-P)."
           ((member family '("retrieval" "tail") :test #'string=)
            (not (null (rank expect))))
           ((string= family "safety")
-           (and (or (not require-hit-p) rows) (null (rank expect))))
+           (and (or rows (and allow-vacuous-p (not require-hit-p)))
+                (null (rank expect))))
           ((string= family "update")
            (let ((new (rank expect)) (old (rank (getf canary :stale))))
              (and new (or (null old) (< new old)))))

@@ -2615,3 +2615,90 @@ shipped schedule."
         (ok (>= busy-checks 2))
         (ok (member :waiting-for-chat phases))
         (ok (member :deriving phases))))))
+
+(deftest scorer-errors-are-unavailable-not-zero-scores ()
+  (with-store (store directory)
+    (enchiridion.memory.store:record-turn
+     store :session "s" :role "user" :body "alpha beta")
+    (let ((arm (enchiridion.memory:run-arm
+                store "candidate" (list (list :name "task-1" :cue "alpha"))
+                (lambda (&rest arguments)
+                  (declare (ignore arguments))
+                  (error "transient scorer failure"))
+                :generation-id 7)))
+      (ok (zerop (getf arm :n)))
+      (ok (null (getf arm :outcomes)))
+      (ok (plusp (getf arm :errors)))
+      (ok (getf arm :unavailable-p))
+      (testing "no score row is recorded for an unavailable scorer"
+        (ok (zerop (count-rows
+                    store "SELECT COUNT(*) AS n FROM gate_log
+                           WHERE metric = 'outcome' AND value = 0.0")))
+        (ok (zerop (count-rows
+                    store "SELECT COUNT(*) AS n FROM gate_log")))))))
+
+(deftest a-transient-scorer-failure-does-not-quarantine-a-candidate ()
+  (with-gate-world (store directory generation)
+    (let ((report (enchiridion.memory:gate-candidate
+                   store generation :canaries (passing-canaries)
+                   :scorer (lambda (&rest arguments)
+                             (declare (ignore arguments))
+                             (error "transient scorer failure")))))
+      (ng (getf report :promoted))
+      (ok (eq :unavailable (getf report :reason)))
+      (ok (string= "candidate" (status-of store generation)))
+      (ok (equal "error"
+                 (enchiridion.memory.store:field
+                  (first (enchiridion.memory.store:query-rows
+                          store "SELECT result FROM generation_checks
+                                  WHERE generation_id = ? AND kind = 'utility'"
+                          (list generation)))
+                  "result")))
+      (ok (string= ""
+                   (enchiridion.memory.store:field
+                    (first (enchiridion.memory.store:query-rows
+                            store "SELECT promotion_result FROM generations WHERE id = ?"
+                            (list generation)))
+                    "promotion_result"))))))
+
+(deftest adopting-a-quarantined-generation-preserves-the-reason ()
+  (with-gate-world (store directory generation)
+    (enchiridion.memory:gate-candidate store generation :canaries '())
+    (ok (string= "quarantined" (status-of store generation)))
+    (ok (string= "canary"
+                 (enchiridion.memory.store:field
+                  (first (enchiridion.memory.store:query-rows
+                          store "SELECT quarantine_reason FROM generations WHERE id = ?"
+                          (list generation)))
+                  "quarantine_reason")))
+    (let ((report (enchiridion.memory:adopt-generation store generation)))
+      (ok (getf report :promoted))
+      (ok (string= "canary (operator override)"
+                   (enchiridion.memory.store:field
+                    (first (enchiridion.memory.store:query-rows
+                            store "SELECT quarantine_reason FROM generations WHERE id = ?"
+                            (list generation)))
+                    "quarantine_reason"))))))
+
+(deftest imported-turns-commit-in-bounded-batches ()
+  (with-store (store directory)
+    (let ((path (merge-pathnames "import.jsonl" directory))
+          (enchiridion.memory::+import-log-batch-size+ 2))
+      (with-open-file (stream path :direction :output
+                                   :if-exists :supersede
+                                   :if-does-not-exist :create)
+        (dotimes (i 5)
+          (write-line
+           (format nil "{\"session\":\"imp\",\"role\":\"user\",\"content\":\"turn ~D\"}"
+                   i)
+           stream)))
+      (let ((report (enchiridion.memory:import-log store path :now 4000000000)))
+        (ok (= 5 (getf report :turns)))
+        (ok (= 1 (getf report :sessions)))
+        (ok (= 5 (count-rows
+                  store "SELECT COUNT(*) AS n FROM episodes WHERE session = 'imp'")))
+        (testing "imported turns carry import provenance and lower authority"
+          (ok (zerop (count-rows
+                      store "SELECT COUNT(*) AS n FROM episodes
+                             WHERE session = 'imp'
+                               AND (provenance <> 'import' OR authority >= 5)"))))))))

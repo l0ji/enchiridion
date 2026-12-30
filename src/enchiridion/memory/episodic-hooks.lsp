@@ -73,9 +73,10 @@ Bounded by both LIMIT turns and CHARS total characters; excludes :sleep and memo
   "Return T when sleep and compaction turns are appended to the log."
   (not (null *memory-record-sleep-p*)))
 
-(defun provenance-for-role (role channel)
+(defun provenance-for-role (role channel &optional (private-p t))
   "Return the provenance class for ROLE and CHANNEL: assistant -> \"agent\",
-user on :cli -> \"owner\", user on :http -> \"system\", else \"untrusted\"."
+user on :cli or a private :fluxer/:discord DM -> \"owner\", imported logs
+-> \"import\", other channels -> \"external\", else \"untrusted\"."
   (let ((role (string-downcase (string role)))
         (channel (string-downcase (string channel))))
     (cond
@@ -83,7 +84,13 @@ user on :cli -> \"owner\", user on :http -> \"system\", else \"untrusted\"."
       ((string= role "tool") "untrusted")
       ((string= role "user")
        (cond ((string= channel "cli") "owner")
-             ((string= channel "http") "system")
+             ((and (member channel '("fluxer" "discord") :test #'string=)
+                   private-p)
+              "owner")
+             ((string= channel "import") "import")
+             ((or (string= channel "http")
+                  (member channel '("fluxer" "discord") :test #'string=))
+              "external")
              (t "untrusted")))
       (t "untrusted"))))
 
@@ -1219,17 +1226,28 @@ them (preserves assertion contradiction links). Return the number of episodes ma
          store "UPDATE episodes SET rarity_raw = ?, derived_ts = ? WHERE id = ?"
          (list rarity (get-universal-time) id))))))
 
-(defun maintenance (store &key (limit *memory-maintenance-batch*))
-  "Run the model-free T1a pass on up to LIMIT unscored episodes (oldest first) and
-return a report plist. Never signals."
-  (when (and store (enabled-p))
+(defun maintenance (store &key (limit *memory-maintenance-batch*) (prune-p t))
+  "Run the model-free T1a pass on up to LIMIT unscored episodes (oldest first),
+prune stale telemetry and cue-index rows, and return a report plist. Never signals."
+  (when store
     (handler-case
-        (list :derived
-              (score-rarity-rows
-               store (enchiridion.memory.store:query-rows
-                      store "SELECT id, body, ts FROM episodes
-                              WHERE derived_ts IS NULL ORDER BY id LIMIT ?"
-                      (list (max 1 limit)))))
+        (let* ((memory-on (enabled-p))
+               (derived
+                 (if memory-on
+                     (score-rarity-rows
+                      store (enchiridion.memory.store:query-rows
+                             store "SELECT id, body, ts FROM episodes
+                                     WHERE derived_ts IS NULL ORDER BY id LIMIT ?"
+                             (list (max 1 limit))))
+                     0))
+               (pruned 0))
+          (when prune-p
+            (setf pruned (+ (prune-cue-index store)
+                            (enchiridion.memory.store::prune-telemetry store))))
+          (if memory-on
+              (list :derived derived :pruned pruned)
+              (when (plusp pruned)
+                (list :derived 0 :pruned pruned))))
       (error (c)
         (list :failed (enchiridion.errors:condition-report-line c))))))
 
@@ -1252,19 +1270,39 @@ NIL when it is not one turn. BODY may be spelled content, as most exports do."
           (list :session session :role role :body body
                 :ts (if (and (integerp ts) (plusp ts)) (+ ts +unix-epoch+) nil)))))))
 
+(defparameter +import-log-batch-size+ 200
+  "How many imported turns commit in one store transaction.")
+
 (defun import-log (store path &key (now (get-universal-time)))
   "Import JSONL turns (session, role, body/content, optional Unix ts) from PATH via
 RECORD-TURN on channel :import. Skips sessions already present in STORE; returns a
-report plist."
+report plist. Reads and parses lines outside the write transaction and commits in
+bounded batches."
   (let ((existing (make-hash-table :test #'equal))
         (skipped-sessions (make-hash-table :test #'equal))
         (sessions (make-hash-table :test #'equal))
-        (turns 0) (bad 0) (offset 0))
+        (turns 0) (bad 0) (offset 0)
+        (batch '()))
     (dolist (row (enchiridion.memory.store:query-rows
                   store "SELECT DISTINCT session FROM episodes"))
       (setf (gethash (enchiridion.memory.store:field row "session") existing) t))
-    (with-open-file (stream path :external-format :utf-8)
-      (enchiridion.memory.store:with-store-transaction (store)
+    (labels ((flush ()
+               (when batch
+                 (let ((entries (nreverse batch))
+                       (inserted 0))
+                   (setf batch nil)
+                   (enchiridion.memory.store:with-store-transaction (store)
+                     (dolist (entry entries)
+                       (let ((turn (car entry))
+                             (stamp (cdr entry)))
+                         (enchiridion.memory.store:record-turn
+                          store :session (getf turn :session) :role (getf turn :role)
+                                :body (getf turn :body) :model "import" :channel :import
+                                :ts stamp)
+                         (setf (gethash (getf turn :session) sessions) t)
+                         (incf inserted))))
+                   (incf turns inserted)))))
+      (with-open-file (stream path :external-format :utf-8)
         (loop for line = (read-line stream nil)
               while line
               unless (zerop (length (string-trim '(#\Space #\Tab #\Return) line)))
@@ -1274,13 +1312,12 @@ report plist."
                        ((gethash (getf turn :session) existing)
                         (setf (gethash (getf turn :session) skipped-sessions) t))
                        (t
-                        (enchiridion.memory.store:record-turn
-                         store :session (getf turn :session) :role (getf turn :role)
-                               :body (getf turn :body) :model "import" :channel :import
-                               ;; A line with no time keeps its order a second apart.
-                               :ts (or (getf turn :ts) (+ now (incf offset))))
-                        (setf (gethash (getf turn :session) sessions) t)
-                        (incf turns)))))))
+                        ;; A line with no time keeps its order a second apart.
+                        (let ((stamp (or (getf turn :ts) (+ now (incf offset)))))
+                          (push (cons turn stamp) batch)
+                          (when (>= (length batch) +import-log-batch-size+)
+                            (flush))))))))
+      (flush))
     (list :turns turns :sessions (hash-table-count sessions)
           :skipped-sessions (hash-table-count skipped-sessions)
           :unreadable-lines bad)))

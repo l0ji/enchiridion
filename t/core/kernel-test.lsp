@@ -1202,3 +1202,53 @@
       (enchiridion.hooks:clear-hooks)
       (enchiridion.memory.store:close-store store)
       (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(deftest a-new-tick-resets-per-tick-budget-accounting ()
+  (let* ((agent (enchiridion.kernel:make-agent
+                 :blocks (list (make-test-block "identity"))
+                 :backend (make-fake-backend)
+                 :budget '(:max-tokens-per-tick 5)))
+         (completion (enchiridion.llm::%make-completion
+                      :text "x" :model "fake-model"
+                      :input-tokens 4 :output-tokens 4)))
+    (ng (enchiridion.kernel:budget-exhausted-p agent :window :tick))
+    (enchiridion.kernel:record-spend agent completion)
+    (ok (enchiridion.kernel:budget-exhausted-p agent :window :tick))
+    (ok (= 8 (enchiridion.kernel::spend-total agent :window :tick)))
+    (enchiridion.kernel::mark-tick-start agent)
+    (ng (enchiridion.kernel:budget-exhausted-p agent :window :tick))
+    (ok (zerop (enchiridion.kernel::spend-total agent :window :tick)))
+    (ok (= 8 (enchiridion.kernel::spend-total agent :window :day)))
+    (enchiridion.kernel:record-spend agent completion)
+    (ok (= 8 (enchiridion.kernel::spend-total agent :window :tick)))
+    (ok (= 16 (enchiridion.kernel::spend-total agent :window :day)))))
+
+(deftest channel-turns-record-derived-provenance-and-authority ()
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-provenance-~D/"
+                              (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (store (enchiridion.memory.store:open-store
+                 :path (merge-pathnames "memory.db" directory))))
+    (unwind-protect
+         (let ((agent (enchiridion.kernel:make-agent
+                       :backend (make-fake-backend)
+                       :blocks (list (make-test-block "identity"))
+                       :tools-p nil)))
+           (enchiridion.kernel:run-turn agent "web turn" :channel :http :store store)
+           (enchiridion.kernel:run-turn agent "room turn" :channel :fluxer
+                                        :private-p nil :store store)
+           (enchiridion.kernel:run-turn agent "dm turn" :channel :fluxer :store store)
+           (let ((rows (enchiridion.memory.store::query-rows
+                        store "SELECT provenance, authority FROM episodes
+                               WHERE role = 'user' ORDER BY id")))
+             (ok (= 3 (length rows)))
+             (ok (string= "external" (getf (first rows) :provenance)))
+             (ok (< (getf (first rows) :authority) 5))
+             (ok (string= "external" (getf (second rows) :provenance)))
+             (ok (< (getf (second rows) :authority) 5))
+             (ok (string= "owner" (getf (third rows) :provenance)))
+             (ok (= 5 (getf (third rows) :authority)))))
+      (enchiridion.memory.store:close-store store)
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))

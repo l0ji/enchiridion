@@ -1586,3 +1586,26 @@ process's permissions."
       (ok (enchiridion.supervisor:supervisor-drained-p supervisor))
       (ok (= 1 (enchiridion.supervisor:supervisor-t2-runs supervisor)))
       (ok (search "generation 9" (enchiridion.supervisor:supervisor-t2-report supervisor))))))
+
+(deftest stop-if-idle-checks-idle-under-the-admission-lock ()
+  (with-scratch-supervisor (supervisor)
+    (let ((acquired (bordeaux-threads:make-semaphore :count 0))
+          (admitter nil))
+      (setf admitter
+            (bordeaux-threads:make-thread
+             (lambda ()
+               (bordeaux-threads:with-recursive-lock-held
+                   ((enchiridion.supervisor::supervisor-admission-lock supervisor))
+                 (bordeaux-threads:signal-semaphore acquired)
+                 (sleep 0.15)
+                 (setf (enchiridion.supervisor::supervisor-tick-running-p supervisor) t)))
+             :name "enchiridion stop-if-idle admitter"))
+      (unwind-protect
+           (progn
+             (bordeaux-threads:wait-on-semaphore acquired)
+             (multiple-value-bind (message ok-p)
+                 (enchiridion.supervisor:supervisor-stop-if-idle supervisor)
+               (ng ok-p)
+               (ok (search "busy" message))))
+        (bordeaux-threads:join-thread admitter)
+        (setf (enchiridion.supervisor::supervisor-tick-running-p supervisor) nil)))))

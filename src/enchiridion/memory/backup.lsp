@@ -249,13 +249,87 @@ Return a summary plist (:DIRECTORY :FILES :MANIFEST)."
                    :detail (format nil "Backup self-verification failed: ~{~A~^; ~}" problems))))
         (list :directory dst :files files :manifest manifest-path)))))
 
-(declaim (ftype (function (pathname pathname &key (:preview-p boolean)) list) restore-backup))
+(declaim (ftype (function (pathname) pathname) restore-run-directory))
 
-(defun restore-backup (backup-dir agent-dir &key (preview-p nil))
+(defun restore-run-directory (agent-dir)
+  "Return the run directory next to AGENT-DIR (HOME/run for HOME/agents/<name>/)."
+  (let* ((dir (uiop:ensure-directory-pathname agent-dir))
+         (parent (uiop:pathname-directory-pathname (strip-trailing-slash dir))))
+    (if (string-equal (or (car (last (pathname-directory parent))) "") "agents")
+        (merge-pathnames "run/"
+                         (uiop:pathname-directory-pathname
+                          (strip-trailing-slash parent)))
+        (merge-pathnames "run/" parent))))
+
+(defparameter +restore-status-fresh-seconds+ 30
+  "Maximum status-file age still treated as a live supervisor during restore.")
+
+(declaim (ftype (function (t t) (or null string)) live-supervisor-refusal))
+
+(defun live-supervisor-refusal (agent-dir run-dir)
+  "Return why a live supervisor blocks restore, or NIL when none is found."
+  (let* ((run (uiop:ensure-directory-pathname run-dir))
+         (status-path (merge-pathnames "enchiridion.status" run))
+         (status (when (probe-file status-path)
+                   (handler-case
+                       (com.inuoe.jzon:parse
+                        (uiop:read-file-string status-path :external-format :utf-8))
+                     (error () nil))))
+         (now (get-universal-time)))
+    (when (hash-table-p status)
+      (let ((updated (gethash "updated" status))
+            (pid (gethash "pid" status)))
+        (when (and (gethash "running" status)
+                   (or (null updated)
+                       (and (integerp updated)
+                            (<= 0 (- now updated) +restore-status-fresh-seconds+)))
+                   (or (null pid)
+                       (and (integerp pid)
+                            (enchiridion.compat:process-alive-p pid))))
+          (return-from live-supervisor-refusal
+            (format nil "The supervisor is running against ~A (pid ~A, status ~A). Stop the service before restoring or rolling back."
+                    run pid status-path)))))
+    (dolist (socket (list (merge-pathnames "broker.sock" run)
+                          (merge-pathnames "broker.sock"
+                                           (uiop:ensure-directory-pathname agent-dir))))
+      (when (or (probe-file socket) (enchiridion.compat:file-kind socket))
+        (return-from live-supervisor-refusal
+          (format nil "A broker socket is present at ~A. Stop the service before restoring or rolling back."
+                  socket))))
+    nil))
+
+(defun check-not-live-supervisor (agent-dir run-dir allow-live-p)
+  "Signal CONFIGURATION-ERROR when a live supervisor blocks restore unless ALLOW-LIVE-P."
+  (unless allow-live-p
+    (let ((refusal (live-supervisor-refusal agent-dir run-dir)))
+      (when refusal
+        (error 'enchiridion.errors:configuration-error
+               :key :restore
+               :detail refusal)))))
+
+(declaim (ftype (function (pathname) null) remove-sqlite-sidecars))
+
+(defun remove-sqlite-sidecars (agent-dir)
+  "Remove stale memory.db WAL/SHM/journal sidecars under AGENT-DIR."
+  (let ((dir (uiop:ensure-directory-pathname agent-dir)))
+    (dolist (name '("memory.db-wal" "memory.db-shm" "memory.db-journal"))
+      (let ((path (merge-pathnames name dir)))
+        (when (probe-file path)
+          (ignore-errors (delete-file path)))))
+    nil))
+
+(declaim (ftype (function (pathname pathname &key (:preview-p boolean) (:run-dir t)
+                                            (:allow-live-p boolean))
+                          list)
+                restore-backup))
+
+(defun restore-backup (backup-dir agent-dir &key (preview-p nil) run-dir (allow-live-p nil))
   "Verify BACKUP-DIR and preview or apply restore into AGENT-DIR.
-When PREVIEW-P is NIL, captures a verified preimage in .restore-preimage first."
-  (let ((src (uiop:ensure-directory-pathname backup-dir))
-        (dst (uiop:ensure-directory-pathname agent-dir)))
+When PREVIEW-P is NIL, refuse while a supervisor is live, remove stale SQLite
+WAL/SHM sidecars, and capture a verified preimage in .restore-preimage first."
+  (let* ((src (uiop:ensure-directory-pathname backup-dir))
+         (dst (uiop:ensure-directory-pathname agent-dir))
+         (run (or run-dir (restore-run-directory dst))))
     (multiple-value-bind (ok-p problems) (verify-backup src)
       (unless ok-p
         (error 'enchiridion.errors:configuration-error
@@ -276,11 +350,14 @@ When PREVIEW-P is NIL, captures a verified preimage in .restore-preimage first."
       (setf additions (sort additions #'string<)
             replacements (sort replacements #'string<))
       (unless preview-p
+        (check-not-live-supervisor dst run allow-live-p)
         (let ((pre-dir (uiop:ensure-directory-pathname
                         (merge-pathnames (format nil "~A/" +restore-preimage-dir+) dst))))
           (when (probe-file pre-dir)
             (uiop:delete-directory-tree pre-dir :validate t :if-does-not-exist :ignore))
           (setf preimage (getf (create-backup dst pre-dir) :directory)))
+        (when (member "memory.db" (append additions replacements) :test #'string=)
+          (remove-sqlite-sidecars dst))
         (dolist (fname (append additions replacements))
           (copy-file-bytes (merge-pathnames (pathname fname) src)
                            (merge-pathnames (pathname fname) dst))))
@@ -290,11 +367,14 @@ When PREVIEW-P is NIL, captures a verified preimage in .restore-preimage first."
             :replacements replacements
             :preimage preimage))))
 
-(declaim (ftype (function (pathname) list) rollback-restore))
+(declaim (ftype (function (pathname &key (:run-dir t) (:allow-live-p boolean)) list)
+                rollback-restore))
 
-(defun rollback-restore (agent-dir)
-  "Restore AGENT-DIR from its verified .restore-preimage snapshot."
+(defun rollback-restore (agent-dir &key run-dir (allow-live-p nil))
+  "Restore AGENT-DIR from its verified .restore-preimage snapshot.
+Refuses while a supervisor is live and removes stale SQLite WAL/SHM sidecars."
   (let* ((dst (uiop:ensure-directory-pathname agent-dir))
+         (run (or run-dir (restore-run-directory dst)))
          (pre-dir (uiop:ensure-directory-pathname
                    (merge-pathnames (format nil "~A/" +restore-preimage-dir+) dst))))
     (unless (probe-file (merge-pathnames #p"manifest.json" pre-dir))
@@ -306,13 +386,17 @@ When PREVIEW-P is NIL, captures a verified preimage in .restore-preimage first."
         (error 'enchiridion.errors:configuration-error
                :key :restore
                :detail (format nil "Preimage verification failed: ~{~A~^; ~}" problems))))
+    (check-not-live-supervisor dst run allow-live-p)
     (let* ((manifest (com.inuoe.jzon:parse
                       (uiop:read-file-string (merge-pathnames #p"manifest.json" pre-dir))))
+           (files (gethash "files" manifest))
            (restored '()))
+      (when (nth-value 1 (gethash "memory.db" files))
+        (remove-sqlite-sidecars dst))
       (maphash (lambda (fname expected)
                  (declare (ignore expected))
                  (copy-file-bytes (merge-pathnames (pathname fname) pre-dir)
                                   (merge-pathnames (pathname fname) dst))
                  (push fname restored))
-               (gethash "files" manifest))
+               files)
       (list :rolled-back-p t :files (sort restored #'string<)))))

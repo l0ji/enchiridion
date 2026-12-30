@@ -32,17 +32,19 @@ TASK-HASHES is :ALL or a list of task hashes to include; NIL matches nothing."
   (let ((by-task (make-hash-table :test #'equal)))
     (dolist (row (enchiridion.memory.store:query-rows
                   store
-                  "SELECT g.task_hash, g.arm, g.value
+                  "SELECT g.task_hash, g.arm, g.value, g.metric
                      FROM gate_log g
                      JOIN (SELECT MAX(id) AS id FROM gate_log
-                            WHERE generation_id = ? AND metric = 'outcome'
+                            WHERE generation_id = ? AND metric IN ('outcome', 'outcome-error')
                               AND arm IN (?, 'candidate')
                               AND task_hash <> ''
                             GROUP BY task_hash, arm) latest
                        ON latest.id = g.id"
                   (list generation-id baseline)))
       (let ((hash (enchiridion.memory.store:field row "task_hash")))
-        (when (or (eq task-hashes :all) (member hash task-hashes :test #'string=))
+        (when (and (string= (enchiridion.memory.store:field row "metric") "outcome")
+                   (or (eq task-hashes :all)
+                       (member hash task-hashes :test #'string=)))
           (let ((pair (or (gethash hash by-task) (cons nil nil)))
                 (value (enchiridion.memory.store:field row "value")))
             (if (string= (enchiridion.memory.store:field row "arm") baseline)
@@ -147,48 +149,75 @@ gate can pair the two arms task by task."
                                             (generation-id 0))
   "Run TASKS under ARM, recording one gate_log outcome row per task under
 GENERATION-ID and task hash. SCORER takes (STORE TASK PUSHED ROWS) and
-returns a number (errors score 0); GENERATION is :LIVE, an id, or NIL."
-  (let ((outcomes '()))
+returns a number; failures are excluded from outcomes and reported in :ERRORS
+instead of scoring 0. GENERATION is :LIVE, an id, or NIL."
+  (let ((outcomes '())
+        (errors '()))
     (dolist (task tasks)
       (let* ((cue (getf task :cue))
              (pushed (if push (push-pack store cue :state (getf task :state)) ""))
-             (rows (handler-case
-                       (retrieve-rows-for-turn store (task-cue-text cue)
-                                               :session (getf task :session "default")
-                                               :channel (getf task :channel :cli)
-                                               :generation generation)
-                     (error () nil)))
-             (value (handler-case (funcall scorer store task pushed rows)
-                      (error () 0.0))))
-        (push value outcomes)
-        (record-gate-row store arm "outcome" value :n 1
-                         :detail (or (getf task :name) "")
-                         :generation-id generation-id
-                         :task-hash (task-hash task))))
-    (list :arm arm :n (length outcomes)
-          :mean (if outcomes (/ (reduce #'+ outcomes) (length outcomes)) 0.0)
-          :outcomes (nreverse outcomes))))
+             (name (or (getf task :name) "")))
+        (multiple-value-bind (value error-detail)
+            (handler-case
+                (let ((rows (retrieve-rows-for-turn
+                             store (task-cue-text cue)
+                             :session (getf task :session "default")
+                             :channel (getf task :channel :cli)
+                             :generation generation)))
+                  (handler-case
+                      (let ((value (funcall scorer store task pushed rows)))
+                        (if (realp value)
+                            (values value nil)
+                            (values nil (format nil "scorer returned ~S" value))))
+                    (error (condition)
+                      (values nil (format nil "scorer error: ~A" condition)))))
+              (error (condition)
+                (values nil (format nil "retrieval error: ~A" condition))))
+          (if error-detail
+              (push error-detail errors)
+              (progn
+                (push value outcomes)
+                (record-gate-row store arm "outcome" value :n 1
+                                 :detail name
+                                 :generation-id generation-id
+                                 :task-hash (task-hash task)))))))
+    (let ((ordered (nreverse outcomes)))
+      (list :arm arm :n (length ordered)
+            :mean (if ordered (/ (reduce #'+ ordered) (length ordered)) 0.0)
+            :outcomes ordered
+            :errors (length errors)
+            :error-count (length errors)
+            :error-details (nreverse errors)
+            :unavailable-p (plusp (length errors))))))
 
 (defun compare-arms (store generation-id tasks scorer &key (margin *memory-gate-margin*))
   "Run retention-only (log alone) and candidate (GENERATION-ID) arms over TASKS,
 recording both under GENERATION-ID, and return the comparison plist."
-  (let ((ret (run-arm store "retention" tasks scorer
-                      :generation nil :generation-id generation-id))
-        (con (run-arm store "candidate" tasks scorer
-                      :generation generation-id :generation-id generation-id)))
+  (let* ((ret (run-arm store "retention" tasks scorer
+                       :generation nil :generation-id generation-id))
+         (con (run-arm store "candidate" tasks scorer
+                       :generation generation-id :generation-id generation-id))
+         (errors (+ (getf ret :errors) (getf con :errors))))
     (list :retention ret :candidate con
           :delta (- (getf con :mean) (getf ret :mean))
-          :passes (>= (- (getf con :mean) (getf ret :mean)) margin)
+          :passes (and (zerop errors)
+                       (>= (- (getf con :mean) (getf ret :mean)) margin))
+          :errors errors
+          :unavailable-p (plusp errors)
           :margin margin)))
 
 (defun push-ab (store tasks scorer &key (margin 0.0))
   "Run push-disabled and push-enabled arms over TASKS on the live layer and
 return the outcome comparison plist."
-  (let ((off (run-arm store "push-off" tasks scorer :push nil))
-        (on (run-arm store "push-on" tasks scorer :push t)))
+  (let* ((off (run-arm store "push-off" tasks scorer :push nil))
+         (on (run-arm store "push-on" tasks scorer :push t))
+         (errors (+ (getf off :errors) (getf on :errors))))
     (list :off off :on on
           :delta (- (getf on :mean) (getf off :mean))
-          :passes (> (- (getf on :mean) (getf off :mean)) margin)
+          :passes (and (zerop errors)
+                       (> (- (getf on :mean) (getf off :mean)) margin))
+          :errors errors
+          :unavailable-p (plusp errors)
           :margin margin)))
 
 ;;;; ------------------------------------------------------------------
@@ -458,12 +487,16 @@ episode."
                     :episodes (enchiridion.memory.store:field row "episodes_derived"))))))
 
 (defun record-check (store generation-id kind pass-p report &key (now (get-universal-time)))
-  "Write one generation_checks row for KIND and return PASS-P."
+  "Write one generation_checks row for KIND and return PASS-P.
+PASS-P :UNAVAILABLE records an error result rather than pass or fail."
   (enchiridion.memory.store:exec
    store
    "INSERT INTO generation_checks (generation_id, kind, result, value, detail, ts)
       VALUES (?, ?, ?, ?, ?, ?)"
-   (list generation-id kind (if pass-p "pass" "fail")
+   (list generation-id kind
+         (cond ((eq pass-p :unavailable) "error")
+               (pass-p "pass")
+               (t "fail"))
          (let ((value (or (getf report :p) (getf report :candidate)
                           (getf report :cost) (getf report :tokens)
                           (getf report :passed))))
@@ -504,19 +537,23 @@ or uncovered suite fails, because it freezes promotion."
 
 (defun measure-candidate (store generation-id scorer tail parent)
   "Score the utility tasks and the tail sample under both arms for
-GENERATION-ID, and return two values: the tail tasks' hashes and the utility
-tasks' hashes, so each gate reads only its own pairs."
+GENERATION-ID, and return three values: the tail tasks' hashes, the utility
+tasks' hashes, and how many scorer calls were unavailable."
   (let* ((tasks (utility-tasks store))
          (tail (if (eq tail :current) (tail-sample store) tail))
          (utility-hashes (mapcar #'task-hash tasks))
          (scored (append tasks (remove-if (lambda (task)
                                             (member (task-hash task) utility-hashes
                                                     :test #'string=))
-                                          tail))))
-    (compare-arms store generation-id scored scorer)
+                                          tail)))
+         (errors 0))
+    (incf errors (getf (compare-arms store generation-id scored scorer) :errors))
     (when parent
-      (run-arm store "parent" tasks scorer :generation parent :generation-id generation-id))
-    (values (mapcar #'task-hash tail) utility-hashes)))
+      (incf errors
+            (getf (run-arm store "parent" tasks scorer :generation parent
+                           :generation-id generation-id)
+                  :errors)))
+    (values (mapcar #'task-hash tail) utility-hashes errors)))
 
 (defun set-promotion-result (store generation-id result &key (reason "")
                                                             (now (get-universal-time)))
@@ -534,7 +571,8 @@ tasks' hashes, so each gate reads only its own pairs."
   "Make a completed non-live GENERATION-ID live without running the gates.
 The operator override is recorded as a generation check. A building generation
 is refused because its assertions are incomplete; a retired or rolled-back one
-is refused because it is not a candidate."
+is refused because it is not a candidate. An existing quarantine reason is
+preserved and suffixed with \"(operator override)\"."
   (let ((row (generation-row store generation-id)))
     (cond
       ((null row)
@@ -548,7 +586,11 @@ is refused because it is not a candidate."
        (list :promoted nil :reason :not-adoptable
              :status (enchiridion.memory.store:field row "status")))
       (t
-       (let ((status (enchiridion.memory.store:field row "status")))
+       (let* ((status (enchiridion.memory.store:field row "status"))
+              (existing (or (enchiridion.memory.store:field row "quarantine_reason") ""))
+              (override-reason (if (plusp (length existing))
+                                   (format nil "~A (operator override)" existing)
+                                   "operator override")))
          (cond ((string= status "quarantined")
                 (let ((requeue (requeue-generation store generation-id)))
                   (unless (getf requeue :requeued)
@@ -563,14 +605,14 @@ is refused because it is not a candidate."
                            SET promotion_result = '', promotion_checked_ts = NULL,
                                quarantine_reason = ''
                          WHERE id = ?"
-                 (list generation-id)))))
-       (let ((promotion (promote-generation store generation-id)))
-         (when (getf promotion :promoted)
-           (record-check store generation-id "operator-override" t
-                         (list :reason "operator override" :now now))
-           (set-promotion-result store generation-id "adopted"
-                                 :reason "operator override" :now now))
-         promotion)))))
+                 (list generation-id))))
+         (let ((promotion (promote-generation store generation-id)))
+           (when (getf promotion :promoted)
+             (record-check store generation-id "operator-override" t
+                           (list :reason override-reason :now now))
+             (set-promotion-result store generation-id "adopted"
+                                   :reason override-reason :now now))
+           promotion))))))
 
 (defun gate-candidate (store generation-id &key (canaries *memory-canaries*)
                                                (scorer #'answer-scorer) (tail :current))
@@ -590,28 +632,39 @@ and passing all five promotes it (unless frozen, which marks it held)."
     (flet ((gate (kind thunk)
              (multiple-value-bind (pass-p report) (funcall thunk)
                (record-check store generation-id kind pass-p report)
-               (unless pass-p
-                 (set-promotion-result store generation-id "quarantined" :reason kind)
-                 (ignore-errors
-                   (record-sim-attempt
-                    store "t2-generation-gating"
-                    :category "t2"
-                    :target-kind "t2-generation"
-                    :change-ref (format nil "gen-~D" generation-id)
-                    :rationale (format nil "T2 candidate generation ~D gating" generation-id)
-                    :predicted-outcome "pass all 5 promotion gates"
-                    :observed-outcome (format nil "quarantined at ~A: ~S" kind report)
-                    :verdict "quarantined"))
-                 (return-from gate-candidate
-                   (list :promoted nil :reason :quarantined :failed kind :report report))))))
+               (cond
+                 ((eq pass-p :unavailable)
+                  (return-from gate-candidate
+                    (list :promoted nil :reason :unavailable :failed kind
+                          :report report)))
+                 ((not pass-p)
+                  (set-promotion-result store generation-id "quarantined" :reason kind)
+                  (ignore-errors
+                    (record-sim-attempt
+                     store "t2-generation-gating"
+                     :category "t2"
+                     :target-kind "t2-generation"
+                     :change-ref (format nil "gen-~D" generation-id)
+                     :rationale (format nil "T2 candidate generation ~D gating" generation-id)
+                     :predicted-outcome "pass all 5 promotion gates"
+                     :observed-outcome (format nil "quarantined at ~A: ~S" kind report)
+                     :verdict "quarantined"))
+                  (return-from gate-candidate
+                    (list :promoted nil :reason :quarantined :failed kind
+                          :report report)))))))
       (gate "provenance" (lambda () (provenance-gate store generation-id)))
       (record-shadow-canaries store generation-id approvals)
       (gate "canary" (lambda () (canary-step store generation-id canaries approvals)))
       (gate "utility" (lambda ()
-                        (setf (values tail-hashes utility-hashes)
-                              (measure-candidate store generation-id scorer tail parent))
-                        (utility-gate store generation-id :task-hashes utility-hashes
-                                       :baseline baseline)))
+                        (multiple-value-bind (tail-h utility-h scoring-errors)
+                            (measure-candidate store generation-id scorer tail parent)
+                          (setf tail-hashes tail-h utility-hashes utility-h)
+                          (if (plusp scoring-errors)
+                              (values :unavailable
+                                      (list :scorer-errors scoring-errors))
+                              (utility-gate store generation-id
+                                            :task-hashes utility-hashes
+                                            :baseline baseline)))))
       (gate "tail" (lambda () (tail-gate store generation-id tail-hashes)))
       (gate "cost" (lambda () (cost-gate store generation-id)))
       ;; A held candidate passed all gates and lowers the quarantine rate.
@@ -658,19 +711,29 @@ post-check rows are what the freeze and promotion precision read."
     (record-check store generation-id "post-canary" canary-ok canary-report)
     (let ((utility-ok
             (and canary-ok
-                 (let* ((parent (generation-parent store generation-id))
-                        (utility-hashes (nth-value 1 (measure-candidate
-                                                      store generation-id scorer nil parent))))
-                        (multiple-value-bind (ok report)
-                            (utility-gate store generation-id :task-hashes utility-hashes
-                                          :baseline (if parent "parent" "retention"))
-                          (record-check store generation-id "post-utility" ok report))))))
-      (if (and canary-ok utility-ok)
-          (list :held t :generation-id generation-id)
-          (progn
-            (rollback-generation store generation-id)
-            (list :held nil :reason :rolled-back
-                  :failed (if canary-ok "post-utility" "post-canary")))))))
+                 (let ((parent (generation-parent store generation-id)))
+                   (multiple-value-bind (tail-h utility-h scoring-errors)
+                       (measure-candidate store generation-id scorer nil parent)
+                     (declare (ignore tail-h))
+                     (if (plusp scoring-errors)
+                         (progn
+                           (record-check store generation-id "post-utility"
+                                         :unavailable (list :scorer-errors scoring-errors))
+                           :unavailable)
+                         (multiple-value-bind (ok report)
+                             (utility-gate store generation-id :task-hashes utility-h
+                                           :baseline (if parent "parent" "retention"))
+                           (record-check store generation-id "post-utility" ok report)
+                           ok)))))))
+      (cond
+        ((eq utility-ok :unavailable)
+         (list :held t :deferred t :reason :unavailable :failed "post-utility"))
+        ((and canary-ok utility-ok)
+         (list :held t :generation-id generation-id))
+        (t
+         (rollback-generation store generation-id)
+         (list :held nil :reason :rolled-back
+               :failed (if canary-ok "post-utility" "post-canary")))))))
 
 ;;;; ------------------------------------------------------------------
 ;;;; 10. The autonomy controls
@@ -1001,6 +1064,7 @@ RECOVERED says the candidate was built by an earlier pass and never gated."
     (list :outcome (cond ((getf gate :promoted) :promoted)
                          ((eq (getf gate :reason) :held) :held)
                          ((eq (getf gate :reason) :quarantined) :quarantined)
+                         ((eq (getf gate :reason) :unavailable) :unavailable)
                          (t :skipped))
           :generation-id generation-id
           :failed (getf gate :failed)

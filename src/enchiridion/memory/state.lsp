@@ -118,15 +118,17 @@ and newer schema numbers."
 
 (defun read-state (directory)
   "Read state.json from DIRECTORY, returning DEFAULT-STATE on missing, invalid, or
-unreadable files without signaling."
+unreadable files without signaling. Tightens an existing state.json to #o600."
   (handler-case
       (let ((path (state-file directory)))
         (if (probe-file path)
-            (let ((parsed (com.inuoe.jzon:parse (uiop:read-file-string path
-                                                                       :external-format :utf-8))))
-              (if (hash-table-p parsed)
-                  (normalize-state parsed)
-                  (default-state)))
+            (progn
+              (ignore-errors (enchiridion.compat:set-file-mode path #o600))
+              (let ((parsed (com.inuoe.jzon:parse (uiop:read-file-string path
+                                                                         :external-format :utf-8))))
+                (if (hash-table-p parsed)
+                    (normalize-state parsed)
+                    (default-state))))
             (default-state)))
     (error () (default-state))))
 
@@ -163,7 +165,9 @@ Returns STATE."
                                    :external-format :utf-8)
              (write-string (com.inuoe.jzon:stringify state) stream)
              (terpri stream))
+           (enchiridion.compat:set-file-mode temporary #o600)
            (uiop:rename-file-overwriting-target temporary path)
+           (enchiridion.compat:set-file-mode path #o600)
            (setf renamed-p t)
            state)
       (unless renamed-p

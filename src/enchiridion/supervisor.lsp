@@ -361,7 +361,7 @@ Timed-out requests remain queued and are not cancelled."
   ;; channel's cut and the heartbeat's tick. ADMISSION-CHANGING-P is true while a
   ;; pause or resume is still walking the channels, so a drain read in that window
   ;; cannot claim the cuts are complete.
-  (admission-lock (bordeaux-threads:make-lock "enchiridion admission") :type t)
+  (admission-lock (bordeaux-threads:make-recursive-lock "enchiridion admission") :type t)
   (admission-changing-p nil :type boolean)
   (heartbeat-p nil :type boolean)
   (heartbeat-interval 900 :type integer)
@@ -856,7 +856,7 @@ request left over from before the pause waits in TICK-REQUESTED-P until then."
 The pause flag is read and the running flag written under ADMISSION-LOCK, which
 SUPERVISOR-PAUSE also takes. Without it a tick could pass the due check, a pause
 could report that nothing was running, and the tick would then start behind it."
-  (bordeaux-threads:with-lock-held ((supervisor-admission-lock supervisor))
+  (bordeaux-threads:with-recursive-lock-held ((supervisor-admission-lock supervisor))
     (unless (or (supervisor-paused-p supervisor)
                 (supervisor-admission-changing-p supervisor))
       (setf (supervisor-tick-requested-p supervisor) nil
@@ -939,7 +939,7 @@ A paused supervisor runs nothing: the request stays queued for the resume."
 
 (defun admit-t2 (supervisor)
   "Mark a T2 pass as running under ADMISSION-LOCK, or return NIL if paused or not requested."
-  (bordeaux-threads:with-lock-held ((supervisor-admission-lock supervisor))
+  (bordeaux-threads:with-recursive-lock-held ((supervisor-admission-lock supervisor))
     (when (and (not (supervisor-paused-p supervisor))
                (not (supervisor-admission-changing-p supervisor))
                (not (supervisor-t2-running-p supervisor))
@@ -1083,7 +1083,7 @@ stop the pause the operator asked for."
        (multiple-value-bind (failures refused) (offer-pause supervisor action)
          (setf (supervisor-pause-failures supervisor) refused)
          failures)
-    (bordeaux-threads:with-lock-held ((supervisor-admission-lock supervisor))
+    (bordeaux-threads:with-recursive-lock-held ((supervisor-admission-lock supervisor))
       (setf (supervisor-admission-changing-p supervisor) nil))))
 
 (declaim (ftype (function (supervisor) (values string boolean)) supervisor-pause))
@@ -1099,18 +1099,25 @@ stop the pause the operator asked for."
 (declaim (ftype (function (supervisor) (values string boolean)) supervisor-stop-if-idle))
 
 (defun supervisor-stop-if-idle (supervisor)
-  "Stop SUPERVISOR cleanly only if it is currently idle; otherwise report busy and keep serving."
-  (if (not (supervisor-idle-p supervisor))
-      (values "busy: active work in flight" nil)
-      (progn
-        (supervisor-pause supervisor)
-        (if (not (supervisor-idle-p supervisor))
-            (progn
-              (supervisor-resume supervisor)
-              (values "busy: work arrived during idle check" nil))
-            (progn
-              (supervisor-stop supervisor)
-              (values "stopping: supervisor was idle" t))))))
+  "Stop SUPERVISOR cleanly only if it is currently idle; otherwise report busy and keep serving.
+Holds ADMISSION-LOCK across the idle check, pause, re-check, and stop decision so
+a turn admitted in the gap cannot be stopped mid-flight."
+  (let ((message "")
+        (stop-p nil))
+    (bordeaux-threads:with-recursive-lock-held ((supervisor-admission-lock supervisor))
+      (if (not (supervisor-idle-p supervisor))
+          (setf message "busy: active work in flight")
+          (progn
+            (supervisor-pause supervisor)
+            (if (not (supervisor-idle-p supervisor))
+                (progn
+                  (supervisor-resume supervisor)
+                  (setf message "busy: work arrived during idle check"))
+                (setf message "stopping: supervisor was idle"
+                      stop-p t)))))
+    (when stop-p
+      (supervisor-stop supervisor))
+    (values message stop-p)))
 
 (defun supervisor-pause (supervisor)
   "Cut admission on every channel and stop scheduling ticks.
@@ -1124,7 +1131,7 @@ later RESUME succeeds, because that channel can still admit work."
     ((supervisor-paused-p supervisor)
      (values "already paused." t))
     (t
-     (bordeaux-threads:with-lock-held ((supervisor-admission-lock supervisor))
+     (bordeaux-threads:with-recursive-lock-held ((supervisor-admission-lock supervisor))
        ;; The transitional flag is written first, so a reader that sees the pause
        ;; also sees that the cuts are still being applied.
        (setf (supervisor-admission-changing-p supervisor) t
@@ -1163,7 +1170,7 @@ staying cut with nothing left to call."
                          (not (null (some (lambda (channel)
                                             (enchiridion.channel:channel-paused-p channel))
                                           (supervisor-channels supervisor)))))))
-       (bordeaux-threads:with-lock-held ((supervisor-admission-lock supervisor))
+       (bordeaux-threads:with-recursive-lock-held ((supervisor-admission-lock supervisor))
          (setf (supervisor-admission-changing-p supervisor) t
                (supervisor-paused-p supervisor) nil
                (supervisor-paused-at supervisor) 0))

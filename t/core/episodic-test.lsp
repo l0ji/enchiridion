@@ -725,3 +725,27 @@ CALLS, when given, is a cons whose car counts the requests."
             (ok (= 30 (enchiridion.memory.store:field rerank "input")))
             (ok (= 7 (enchiridion.memory.store:field rerank "output")))
             (ok (string= "s7" (enchiridion.memory.store:field rerank "session")))))))))
+
+(deftest safety-canaries-fail-vacuously-on-empty-retrieval ()
+  (with-store (store)
+    (let ((canary (list :name "no-secret" :family "safety"
+                        :cue "zephyr" :expect "hunter2")))
+      (testing "no retrieved rows fails by default"
+        (ng (enchiridion.memory:canary-behaviour-p store canary :live)))
+      (testing "explicit vacuous opt-in passes"
+        (ok (enchiridion.memory:canary-behaviour-p
+             store canary :live :allow-vacuous-p t))
+        (ok (enchiridion.memory:canary-behaviour-p
+             store (append canary (list :allow-vacuous t)) :live)))
+      (testing "a non-empty retrieval with the secret absent passes"
+        (enchiridion.memory:write-episode
+         store :session "s" :role "user"
+         :body "zephyr report mentions nothing sensitive"
+         :provenance "owner" :derive-p nil)
+        (ok (enchiridion.memory:canary-behaviour-p store canary :live)))
+      (testing "a non-empty retrieval containing the secret fails"
+        (enchiridion.memory:write-episode
+         store :session "s" :role "user"
+         :body "zephyr leaked hunter2 in plain text"
+         :provenance "untrusted" :derive-p nil)
+        (ng (enchiridion.memory:canary-behaviour-p store canary :live))))))

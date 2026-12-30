@@ -835,13 +835,28 @@ UTC-OFFSET is hours east of UTC (e.g. -5 for EST, -4 for EDT); NIL uses the loca
                 proactive-refusal))
 
 (defun proactive-refusal (store channel target &key config (now (get-universal-time)))
-  "Return a human-readable refusal reason if a proactive message cannot be sent, else NIL."
+  "Return a human-readable refusal reason if a proactive message cannot be sent, else NIL.
+Caps consider both SQLite rows and the in-memory fallback log so a failed store
+write cannot let later ticks bypass unanswered or daily limits."
   (let* ((config (or config (enchiridion:config)))
          (enabled (enchiridion:config-setting config :sleep :proactive))
          (quiet (enchiridion:config-setting config :sleep :quiet-hours))
          (offset (enchiridion:config-setting config :sleep :utc-offset))
          (cap (enchiridion:config-setting config :sleep :max-proactive-per-day))
-         (unanswered-limit (enchiridion:config-setting config :sleep :max-proactive-unanswered)))
+         (unanswered-limit (enchiridion:config-setting config :sleep :max-proactive-unanswered))
+         (unanswered-count
+           (when store
+             (max (handler-case
+                      (enchiridion.memory.store:proactive-unanswered-count store)
+                    (error () 0))
+                  (proactive-fallback-unanswered-count store))))
+         (sent-today
+           (when store
+             (max (handler-case
+                      (enchiridion.memory.store:proactive-send-count-since
+                       store (- now 86400))
+                    (error () 0))
+                  (proactive-fallback-count-since store (- now 86400))))))
     (cond
       ((not enabled)
        "Proactive messaging is disabled in config.")
@@ -851,8 +866,7 @@ UTC-OFFSET is hours east of UTC (e.g. -5 for EST, -4 for EDT); NIL uses the loca
        "No operator DM channel is known yet. Wait for the operator to message first and check the configured target.")
       ((and store (integerp unanswered-limit)
             (not (minusp unanswered-limit))
-            (>= (enchiridion.memory.store:proactive-unanswered-count store)
-                unanswered-limit))
+            (>= unanswered-count unanswered-limit))
        "Your previous proactive message has not been answered yet. Wait until the operator writes back.")
       ((quiet-hours-active-p quiet :now now :utc-offset offset)
        (if (eq *quiet-hours-override* :on)
@@ -860,11 +874,29 @@ UTC-OFFSET is hours east of UTC (e.g. -5 for EST, -4 for EDT); NIL uses the loca
            (format nil "It is currently quiet hours (~2,'0D:00-~2,'0D:00 local time). Wait until quiet hours end."
                    (first quiet) (second quiet))))
       ((and store (integerp cap) (not (minusp cap))
-            (>= (enchiridion.memory.store:proactive-send-count-since
-                 store (- now 86400))
-                cap))
+            (>= sent-today cap))
        (format nil "The daily proactive message cap (~D/~D) has been reached." cap cap))
       (t nil))))
+
+(defparameter +proactive-record-attempts+ 3
+  "Attempts to record a proactive send in SQLite before logging and relying on memory.")
+
+(defun record-proactive-send-retrying (store channel target body message-id now)
+  "Record a proactive send with bounded retries, logging a persistent store failure."
+  (loop for attempt from 1 to +proactive-record-attempts+
+        do (handler-case
+               (progn
+                 (enchiridion.memory.store:record-proactive-send
+                  store channel target body :message-id message-id :ts now)
+                 (return t))
+             (error (condition)
+               (if (>= attempt +proactive-record-attempts+)
+                   (progn
+                     (enchiridion.log:log-warn
+                      :sleep "could not record proactive send on ~A after ~D attempts: ~A"
+                      channel attempt condition)
+                     (return nil))
+                   (sleep 0.05))))))
 
 (defun resolve-proactive-channel (supervisor config)
   "Return the configured outbound channel from SUPERVISOR, or NIL."
@@ -916,9 +948,9 @@ and a matching channel exists on SUPERVISOR, else NIL."
                                    (first ids)
                                    "")))
                 (when store
-                  (enchiridion.memory.store:record-proactive-send
-                   store channel-name target scrubbed
-                   :message-id first-id :ts now)
+                  (record-proactive-fallback store channel-name :ts now)
+                  (record-proactive-send-retrying store channel-name target scrubbed
+                                                 first-id now)
                   (persist-turn store
                                 (enchiridion.supervisor:supervisor-session supervisor)
                                 "assistant" scrubbed
@@ -1164,6 +1196,8 @@ Limits retries per turn window to +COMPACTION-ATTEMPTS-PER-WINDOW+ without advan
                                     id (getf report :failed)))
               (:held (format nil "T2 generation ~D held: promotion is frozen (~(~A~))"
                              id (getf report :freeze)))
+              (:unavailable (format nil "T2 generation ~D could not be scored; leaving it a candidate to retry"
+                                    id))
               (:rolled-back (format nil "T2 rolled back generation ~D: its ~A check failed"
                                     id (getf report :failed)))
               (:instrument-missing
@@ -1318,6 +1352,9 @@ compaction (first claim on tick cap), T2 (day cap only), embeddings, harness blo
                           0))
          (notes '())
          (ok-p t))
+    ;; Each heartbeat tick starts a fresh per-tick budget boundary.
+    (when agent
+      (mark-tick-start agent))
     (labels ((say (control &rest arguments)
                (push (apply #'format nil control arguments) notes))
              (attempt (name thunk)
@@ -1351,6 +1388,9 @@ compaction (first claim on tick cap), T2 (day cap only), embeddings, harness blo
                        ((plusp (getf report :derived 0))
                         (format nil "Rarity scored for ~D episode~:P"
                                 (getf report :derived)))
+                       ((plusp (getf report :pruned 0))
+                        (format nil "Pruned ~D stale memory log row~:P"
+                                (getf report :pruned)))
                        (t nil))))))
       (when (and store agent)
         ;; Compaction runs before T2/embeddings/sleep so it gets first claim on the tick cap.

@@ -891,21 +891,21 @@ YIELD-P is true, and reports progress to ON-PROGRESS when provided."
 
 (defun promote-generation (store generation-id)
   "Promote GENERATION-ID to live in one transaction and return a report plist.
-The old live generation becomes retired, not deleted. No gate is applied here;
-the gate path is a later phase and calls this function only after it passes."
+The status check and pointer swap share one BEGIN IMMEDIATE transaction, so a
+concurrent quarantine or promotion cannot race. The old live generation becomes
+retired, not deleted. No gate is applied here; the gate path calls this function
+only after it passes."
   (ensure-generation-state store)
-  (let ((row (generation-row store generation-id)))
-    (cond
-      ((null row) (list :promoted nil :reason :no-such-generation))
-      ((not (string= (enchiridion.memory.store:field row "status") "candidate"))
-       (list :promoted nil :reason :not-a-candidate
-             :status (enchiridion.memory.store:field row "status")))
-      (t
-       (let* ((old (live-generation-id store))
-              (now (get-universal-time))
-              (parent (enchiridion.memory.store:field row "parent_id")))
-         (declare (ignore parent))
-         (enchiridion.memory.store:with-store-transaction (store)
+  (enchiridion.memory.store:with-store-transaction (store)
+    (let ((row (generation-row store generation-id)))
+      (cond
+        ((null row) (list :promoted nil :reason :no-such-generation))
+        ((not (string= (enchiridion.memory.store:field row "status") "candidate"))
+         (list :promoted nil :reason :not-a-candidate
+               :status (enchiridion.memory.store:field row "status")))
+        (t
+         (let ((old (live-generation-id store))
+               (now (get-universal-time)))
            (when (plusp old)
              (enchiridion.memory.store:exec
               store
@@ -916,7 +916,7 @@ the gate path is a later phase and calls this function only after it passes."
             store
             "UPDATE generations
                 SET status = 'live', promoted_ts = ?
-              WHERE id = ?"
+              WHERE id = ? AND status = 'candidate'"
             (list now generation-id))
            (enchiridion.memory.store:exec
             store
@@ -924,8 +924,8 @@ the gate path is a later phase and calls this function only after it passes."
                 SET live_generation_id = ?, last_t2_ts = ?,
                     last_t2_generation_id = ?
               WHERE id = 1"
-            (list generation-id now generation-id)))
-         (list :promoted t :generation-id generation-id :previous old))))))
+            (list generation-id now generation-id))
+           (list :promoted t :generation-id generation-id :previous old)))))))
 
 (defun rollback-generation (store generation-id)
   "Roll GENERATION-ID back and return a report plist. If live, atomically

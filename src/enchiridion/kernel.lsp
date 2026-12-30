@@ -98,6 +98,7 @@ unreadable."
   (snapshot nil :type (or null prompt))
   (spend '() :type list)
   (spend-dropped 0 :type (integer 0 *))
+  (tick-start 0 :type (integer 0 *))
   (turn 0 :type (integer 0 *))
   (budget nil :type list)
   (directory nil :type (or null pathname))
@@ -267,6 +268,79 @@ message-operator refuses, accept the refusal and do not retry.")
 (defvar *proactive-sender* nil
   "Function (text) -> result-string bound during sleep passes when proactive messaging is enabled, or NIL.")
 
+(defvar *proactive-fallback-lock* (bordeaux-threads:make-lock "proactive fallback"))
+(defvar *proactive-fallback-sends* (make-hash-table :test #'equal)
+  "Per-store in-memory proactive send log used when SQLite bookkeeping fails.")
+
+(defun proactive-fallback-key (store)
+  "Return the in-memory fallback key for STORE."
+  (let ((path (ignore-errors (enchiridion.memory.store:store-path store))))
+    (if (pathnamep path) (namestring path) "")))
+
+(defun record-proactive-fallback (store channel &key (ts (get-universal-time)))
+  "Remember a proactive send in memory even when the store record fails."
+  (when store
+    (let ((key (proactive-fallback-key store))
+          (channel (string-downcase (string channel)))
+          (cutoff (- ts (* 7 86400))))
+      (bordeaux-threads:with-lock-held (*proactive-fallback-lock*)
+        (let* ((entries (remove-if (lambda (entry)
+                                     (< (getf entry :ts) cutoff))
+                                   (gethash key *proactive-fallback-sends*)))
+               (entries (cons (list :channel channel :ts ts :answered-p nil)
+                              entries)))
+          (when (> (length entries) 1000)
+            (setf entries (subseq entries 0 1000)))
+          (setf (gethash key *proactive-fallback-sends*) entries)))))
+  ts)
+
+(defun proactive-fallback-entries (store)
+  "Return a snapshot of STORE's in-memory proactive send records."
+  (when store
+    (bordeaux-threads:with-lock-held (*proactive-fallback-lock*)
+      (copy-list (gethash (proactive-fallback-key store) *proactive-fallback-sends*)))))
+
+(defun proactive-fallback-count-since (store since &key channel)
+  "Return proactive sends remembered in memory at or after SINCE."
+  (let ((wanted (and channel (string-downcase (string channel)))))
+    (count-if (lambda (entry)
+                (and (>= (getf entry :ts) since)
+                     (or (null wanted)
+                         (string= wanted (getf entry :channel)))))
+              (proactive-fallback-entries store))))
+
+(defun proactive-fallback-unanswered-count (store &key channel)
+  "Return unanswered proactive sends remembered in memory."
+  (let ((wanted (and channel (string-downcase (string channel)))))
+    (count-if (lambda (entry)
+                (and (not (getf entry :answered-p))
+                     (or (null wanted)
+                         (string= wanted (getf entry :channel)))))
+              (proactive-fallback-entries store))))
+
+(defun mark-proactive-fallback-answered (store &key channel)
+  "Mark STORE's in-memory proactive sends answered."
+  (when store
+    (let ((key (proactive-fallback-key store))
+          (wanted (and channel (string-downcase (string channel)))))
+      (bordeaux-threads:with-lock-held (*proactive-fallback-lock*)
+        (let ((entries (gethash key *proactive-fallback-sends*)))
+          (when entries
+            (setf (gethash key *proactive-fallback-sends*)
+                  (mapcar (lambda (entry)
+                            (if (or (null wanted)
+                                    (string= wanted (getf entry :channel)))
+                                (list :channel (getf entry :channel)
+                                      :ts (getf entry :ts)
+                                      :answered-p t)
+                                entry))
+                          entries)))))))
+  t)
+
+(setf enchiridion.memory.store::*proactive-answered-hook*
+      (lambda (store channel)
+        (mark-proactive-fallback-answered store :channel channel)))
+
 (defvar *turn-sent-count* 0
   "Number of mid-turn messages sent via send-message during the active turn.")
 
@@ -281,6 +355,9 @@ message-operator refuses, accept the refusal and do not retry.")
 
 (defvar *turn-channel* :cli
   "Channel keyword bound during RUN-TURN-LOCKED so mid-turn messages can be persisted.")
+
+(defvar *turn-private-p* t
+  "True while the active turn came from a private operator conversation.")
 
 (defun turn-prompt-text (agent tools channel allow-silence-p steer reuse-p
                          &key (private-p t))
@@ -591,16 +668,28 @@ Accepts SPEND-ROW structs or store USAGE-ROWS plists."
 (defun reset-spend (agent)
   "Forget every row in AGENT's ledger."
   (setf (agent-spend agent) '()
-        (agent-spend-dropped agent) 0)
+        (agent-spend-dropped agent) 0
+        (agent-tick-start agent) 0)
   nil)
 
+(declaim (ftype (function (agent) integer) mark-tick-start))
+
+(defun mark-tick-start (agent)
+  "Start a new budget tick for AGENT and return its boundary spend index."
+  (setf (agent-tick-start agent) (spend-count agent)))
+
 (defun spend-total (agent &key (window :tick))
-  "Return total input+output tokens spent in WINDOW (:TICK or 86400s :DAY)."
+  "Return total input+output tokens spent in WINDOW: :TICK since MARK-TICK-START,
+or the rolling 86400s :DAY window."
   (let ((now (get-universal-time)))
-    (loop for row in (agent-spend agent)
-          when (or (eq window :tick)
-                   (<= (- now (spend-row-time row)) 86400))
-            sum (+ (spend-row-input row) (spend-row-output row)))))
+    (cond
+      ((eq window :tick)
+       (loop for row in (spend-since agent (agent-tick-start agent))
+             sum (+ (spend-row-input row) (spend-row-output row))))
+      (t
+       (loop for row in (agent-spend agent)
+             when (<= (- now (spend-row-time row)) 86400)
+               sum (+ (spend-row-input row) (spend-row-output row)))))))
 
 (defun budget-exhausted-p (agent &key (window :tick))
   "Return T if AGENT's spend meets the configured cap for WINDOW (:TICK or :DAY)."
@@ -946,10 +1035,13 @@ The default writes one line to *ERROR-OUTPUT* and never signals.")
                  (string-downcase (string (spend-row-channel row)))
                  (condition-summary condition)))))))
 
-(defun persist-turn (store session role body &key model name (channel :cli) final-p ts)
+(defun persist-turn (store session role body &key model name (channel :cli) final-p ts
+                                                        (private-p *turn-private-p*)
+                                                        provenance authority)
   "Persist a non-empty turn BODY to STORE; report errors without failing the turn.
 FINAL-P is T for the final assistant reply and 0 for intermediate tool rounds.
-TS, when positive, is the sender's universal time rather than the write time."
+TS, when positive, is the sender's universal time rather than the write time.
+PRIVATE-P, PROVENANCE, and AUTHORITY are passed through to RECORD-TURN."
   (when (and store
              (stringp body)
              (plusp (length body))
@@ -964,6 +1056,9 @@ TS, when positive, is the sender's universal time rather than the write time."
                     :model (or model "")
                     :name (or name "")
                     :channel channel
+                    :private-p (not (null private-p))
+                    :provenance provenance
+                    :authority authority
                     :final-p final-p
                     :ts (if (and (integerp ts) (plusp ts))
                             ts
@@ -1012,7 +1107,8 @@ Silently ignores non-repositories, missing git identity, and clean trees."
 
 (defun persist-input (store session channel text sent-at parts)
   (let ((row (persist-turn store session "user" (summarized-user-text text parts)
-                           :channel channel :ts sent-at)))
+                           :channel channel :ts sent-at
+                           :private-p *turn-private-p*)))
     (when (and row parts)
       (enchiridion.media:remember store *turn-route*
                                   (enchiridion.memory.store:turn-row-id row) parts))))
@@ -1185,6 +1281,7 @@ messages coalesced with TEXT into this turn."
         (*turn-store* store)
         (*turn-session* session)
         (*turn-channel* channel)
+        (*turn-private-p* private-p)
         (*turn-route* route)
         (*turn-media-bytes* 0)
         (*turn-media-count* 0)
@@ -1332,7 +1429,8 @@ messages coalesced with TEXT into this turn."
       (loop for (body time media) in burst-entries
             do (persist-input store session channel body time media))
       (when (and store (not (eq channel :sleep)))
-        (ignore-errors (enchiridion.memory.store:mark-proactive-answered store)))
+        (ignore-errors (enchiridion.memory.store:mark-proactive-answered store))
+        (ignore-errors (mark-proactive-fallback-answered store)))
       (loop
         (block round
           (when (and (plusp rounds) cancel-p (funcall cancel-p))

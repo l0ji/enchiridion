@@ -450,9 +450,9 @@ added columns (version alone can be out of sync after a partial migration)."
 (defun open-store (&key path (mode nil) (busy-timeout 15000))
   "Open (or create) the SQLite store at PATH (defaults to *STORE-PATH* then DEFAULT-STORE-PATH).
 Enables PRAGMA foreign_keys, sets BUSY-TIMEOUT (ms), refuses newer schema versions,
-and runs idempotent schema/migration setup if needed. Applies MODE on new files."
+and runs idempotent schema/migration setup if needed. Tightens the file mode on
+every open (MODE when supplied, else #o600)."
   (let* ((path (pathname (or path *store-path* (default-store-path))))
-         (created-p (null (probe-file path)))
          (connection
            (handler-case
                (progn
@@ -524,8 +524,8 @@ and runs idempotent schema/migration setup if needed. Applies MODE on new files.
                    :key :memory
                    :detail (format nil "Cannot merge the old memory tables in ~A: ~A"
                                    path condition)))))
-      (when (and created-p mode)
-        (enchiridion.compat:set-file-mode path mode))
+      (when (eq (enchiridion.compat:file-kind path) :file)
+        (enchiridion.compat:set-file-mode path (or mode #o600)))
       store)))
 
 (declaim (ftype (function (store) boolean) close-store))
@@ -575,15 +575,52 @@ and runs idempotent schema/migration setup if needed. Applies MODE on new files.
 kept in sync with CONTEXT-KEY-FOR in the memory layer)."
   (format nil ",~A,~A" session (string-downcase (string channel))))
 
+(declaim (ftype (function (string &optional t) integer) turn-authority-for))
+
+(defun turn-authority-for (provenance &optional fallback)
+  "Return the authority ordinal for PROVENANCE, or FALLBACK when unknown."
+  (or (cdr (assoc (string-downcase (string provenance))
+                  '(("owner" . 5) ("system" . 4) ("agent" . 3)
+                    ("external" . 2) ("import" . 1) ("untrusted" . 1))
+                  :test #'string=))
+      fallback
+      1))
+
+(declaim (ftype (function (string keyword &key (:private-p boolean))
+                          (values string integer))
+                turn-provenance-and-authority))
+
+(defun turn-provenance-and-authority (role channel &key (private-p t))
+  "Return (VALUES PROVENANCE AUTHORITY) for ROLE and CHANNEL.
+Only user turns on :CLI or private :FLUXER/:DISCORD DMs carry owner authority."
+  (let ((role (string-downcase (string role)))
+        (channel (string-downcase (string channel))))
+    (cond
+      ((string= role "assistant") (values "agent" 3))
+      ((string= role "user")
+       (cond
+         ((string= channel "cli") (values "owner" 5))
+         ((and (member channel '("fluxer" "discord") :test #'string=) private-p)
+          (values "owner" 5))
+         ((string= channel "import") (values "import" 1))
+         ((or (string= channel "http")
+              (member channel '("fluxer" "discord") :test #'string=))
+          (values "external" 2))
+         (t (values "untrusted" 1))))
+      (t (values "untrusted" 1)))))
+
 (defun record-turn (store &key session (role "user") (body "") model (name "")
-                              (channel :cli) (ts (get-universal-time)) final-p)
+                              (channel :cli) (ts (get-universal-time)) final-p
+                              (private-p t) provenance authority)
   "Scrub and insert one turn into EPISODES, returning it as a TURN-ROW.
 SESSION defaults to \"default\". FINAL-P is T (1) for final replies, 0 for tool-call
-rounds, or NIL when unspecified."
+rounds, or NIL when unspecified. PROVENANCE and AUTHORITY default from ROLE,
+CHANNEL, and PRIVATE-P so non-owner channels keep lower authority."
   (check-type body string)
   (check-type session (or null string))
   (check-type ts integer)
   (check-type final-p (or null (eql t) (integer 0 1)))
+  (check-type private-p boolean)
   (let ((session (scrubbed (or session "default")))
         (role (scrubbed (normalise-role role)))
         (body (scrubbed body))
@@ -591,33 +628,37 @@ rounds, or NIL when unspecified."
         (name (scrubbed (or name "")))
         (channel (normalise-channel (scrubbed (string channel)))))
     (check-type model string)
-    ;; Hold the lock across INSERT and LAST-ROW-ID so concurrent inserts cannot interleave.
-    (with-store-lock (store)
-      (exec store
-            "INSERT INTO episodes
-               (session, role, body, model, name, ts, channel, provenance, authority,
-                cue_type, depth, span, context_key, horizon,
-                source_turn_id, source_memory_id, final_p)
-               VALUES (?, ?, ?, ?, ?, ?, ?,
-                       CASE ? WHEN 'user' THEN 'owner'
-                              WHEN 'assistant' THEN 'agent'
-                              ELSE 'untrusted' END,
-                       CASE ? WHEN 'user' THEN 5
-                              WHEN 'assistant' THEN 3
-                              ELSE 1 END,
-                       'episodic', 0, '', ?, 2592000, NULL, NULL, ?)"
-            (list session role body model name ts (string-downcase (string channel))
-                  role
-                  role
-                  (turn-context-key session channel)
-                  (if (eq final-p t) 1 final-p)))
-      (%make-turn-row :id (last-row-id store)
-                      :session session
-                      :role role
-                      :body body
-                      :model model
-                      :channel channel
-                      :ts ts))))
+    (multiple-value-bind (default-provenance default-authority)
+        (turn-provenance-and-authority role channel :private-p private-p)
+      (let* ((given-provenance provenance)
+             (provenance (if given-provenance
+                             (string-downcase (string given-provenance))
+                             default-provenance))
+             (authority (or authority
+                            (if given-provenance
+                                (turn-authority-for provenance default-authority)
+                                default-authority))))
+        (check-type authority (integer 0 5))
+        ;; Hold the lock across INSERT and LAST-ROW-ID so concurrent inserts cannot interleave.
+        (with-store-lock (store)
+          (exec store
+                "INSERT INTO episodes
+                   (session, role, body, model, name, ts, channel, provenance, authority,
+                    cue_type, depth, span, context_key, horizon,
+                    source_turn_id, source_memory_id, final_p)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
+                           'episodic', 0, '', ?, 2592000, NULL, NULL, ?)"
+                (list session role body model name ts (string-downcase (string channel))
+                      provenance authority
+                      (turn-context-key session channel)
+                      (if (eq final-p t) 1 final-p)))
+          (%make-turn-row :id (last-row-id store)
+                          :session session
+                          :role role
+                          :body body
+                          :model model
+                          :channel channel
+                          :ts ts))))))
 
 (declaim (ftype (function (store) integer) session-count))
 
@@ -1015,6 +1056,80 @@ timestamps for STORE, or NIL."
               :newest-ts newest
               :oldest-age (and oldest (- now oldest)))))))
 
+;;;; Telemetry retention.
+
+(defparameter +telemetry-retention-seconds+ (* 90 86400)
+  "How long high-growth telemetry rows may live before pruning removes them.")
+
+(defparameter +telemetry-row-caps+
+  '(("usage" . 200000)
+    ("retrievals" . 200000)
+    ("gate_log" . 200000)
+    ("generation_checks" . 50000)
+    ("adaptations" . 10000)
+    ("proactive_sends" . 10000)
+    ("person_exchanges" . 20000)
+    ("links" . 200000))
+  "Default newest-row caps for high-growth log tables.")
+
+(declaim (ftype (function (string t) (or null integer)) telemetry-row-cap))
+
+(defun telemetry-row-cap (table row-caps)
+  "Return the configured row cap for TABLE from an alist, plist, or hash table."
+  (cond
+    ((null row-caps) nil)
+    ((hash-table-p row-caps)
+     (or (gethash table row-caps)
+         (gethash (intern (string-upcase table) :keyword) row-caps)))
+    ((and (consp row-caps) (keywordp (first row-caps)))
+     (getf row-caps (intern (string-upcase table) :keyword)))
+    (t
+     (or (cdr (assoc table row-caps :test #'string-equal))
+         (cdr (assoc (intern (string-upcase table) :keyword) row-caps :test #'eq))))))
+
+(defun prune-telemetry (store &key (now (get-universal-time))
+                                      (retention-seconds +telemetry-retention-seconds+)
+                                      (row-caps +telemetry-row-caps+))
+  "Delete stale and excess telemetry rows from high-growth tables and return
+the total number deleted. Tables include usage, retrievals, gate_log,
+generation_checks, adaptations, proactive_sends, person_exchanges, and links."
+  (let ((cutoff (- now retention-seconds))
+        (total 0))
+    (flet ((expire (table column)
+             (incf total
+                   (exec store
+                         (format nil "DELETE FROM ~A WHERE ~A < ?" table column)
+                         (list cutoff))))
+           (cap (table)
+             (let ((limit (telemetry-row-cap table row-caps)))
+               (when (and (integerp limit) (not (minusp limit)))
+                 (incf total
+                       (if (zerop limit)
+                           (exec store (format nil "DELETE FROM ~A" table))
+                           (exec store
+                                 (format nil "DELETE FROM ~A
+                                               WHERE rowid NOT IN
+                                                 (SELECT rowid FROM ~A
+                                                   ORDER BY rowid DESC LIMIT ?)"
+                                         table table)
+                                 (list limit))))))))
+      (expire "usage" "ts")
+      (cap "usage")
+      (expire "retrievals" "ts")
+      (cap "retrievals")
+      (expire "gate_log" "ts")
+      (cap "gate_log")
+      (expire "generation_checks" "ts")
+      (cap "generation_checks")
+      (expire "adaptations" "ts")
+      (cap "adaptations")
+      (expire "proactive_sends" "ts")
+      (cap "proactive_sends")
+      (cap "person_exchanges")
+      (expire "links" "updated_ts")
+      (cap "links"))
+    total))
+
 ;;;; Dropping everything.
 
 (declaim (ftype (function (store) boolean) drop-store))
@@ -1251,19 +1366,25 @@ and return the count updated."
   "Return T when STORE holds an unanswered proactive message (optionally for CHANNEL)."
   (plusp (proactive-unanswered-count store :channel channel)))
 
+(defvar *proactive-answered-hook* nil
+  "Optional (STORE CHANNEL) callback run when proactive messages are marked answered.")
+
 (declaim (ftype (function (store &key (:channel (or null string))) integer)
                 mark-proactive-answered))
 
 (defun mark-proactive-answered (store &key channel)
   "Mark pending proactive messages as answered and return the count updated."
-  (if channel
-      (exec store
-            "UPDATE proactive_sends SET answered_p = 1
-              WHERE answered_p = 0 AND channel = ?"
-            (list (string-downcase channel)))
-      (exec store
-            "UPDATE proactive_sends SET answered_p = 1
-              WHERE answered_p = 0")))
+  (let ((count (if channel
+                   (exec store
+                         "UPDATE proactive_sends SET answered_p = 1
+                           WHERE answered_p = 0 AND channel = ?"
+                         (list (string-downcase channel)))
+                   (exec store
+                         "UPDATE proactive_sends SET answered_p = 1
+                           WHERE answered_p = 0"))))
+    (when *proactive-answered-hook*
+      (ignore-errors (funcall *proactive-answered-hook* store channel)))
+    count))
 
 (declaim (ftype (function (store integer &key (:channel (or null string))) integer)
                 proactive-send-count-since))

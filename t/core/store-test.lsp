@@ -963,3 +963,64 @@ itself is what proves the trigger ran."
     (let ((row (first (enchiridion.memory.store:recent-turns
                        store :limit 1 :body-chars 401))))
       (ok (= 401 (length (enchiridion.memory.store:turn-row-body row)))))))
+
+(deftest non-owner-turns-do-not-receive-owner-authority ()
+  (with-scratch-store (store)
+    (flet ((authority-of (id)
+             (let ((row (first (enchiridion.memory.store::query-rows
+                                store
+                                "SELECT provenance, authority FROM episodes WHERE id = ?"
+                                (list id)))))
+               (values (getf row :provenance) (getf row :authority)))))
+      (flet ((check (role channel keys expected-provenance expected-authority)
+               (let* ((args (append (list :session "s" :role role :body "hello"
+                                           :channel channel)
+                                    keys))
+                      (row (apply #'enchiridion.memory.store:record-turn store args)))
+                 (multiple-value-bind (prov auth) (authority-of
+                                                   (enchiridion.memory.store:turn-row-id row))
+                   (ok (string= expected-provenance prov))
+                   (ok (= expected-authority auth))))))
+        (testing "cli and owner DMs keep owner authority"
+          (check "user" :cli nil "owner" 5)
+          (check "user" :fluxer nil "owner" 5)
+          (check "user" :discord nil "owner" 5))
+        (testing "non-owner channels get lower authority"
+          (check "user" :http nil "external" 2)
+          (check "user" :import nil "import" 1)
+          (check "user" :fluxer (list :private-p nil) "external" 2)
+          (check "user" :discord (list :private-p nil) "external" 2)
+          (check "user" :unknown nil "untrusted" 1))
+        (testing "assistant turns stay agent"
+          (check "assistant" :cli nil "agent" 3))
+        (testing "explicit provenance and authority override defaults"
+          (check "user" :cli (list :provenance "external" :authority 2) "external" 2)
+          (check "user" :cli (list :provenance "external") "external" 2)
+          (check "user" :cli (list :provenance "owner") "owner" 5))))))
+
+(deftest opening-memory-and-state-files-tightens-permissions ()
+  (let* ((directory (scratch-directory))
+         (db (merge-pathnames "memory.db" directory))
+         (state (merge-pathnames "state.json" directory)))
+    (unwind-protect
+         (progn
+           (ensure-directories-exist state)
+           (let ((store (enchiridion.memory.store:open-store :path db)))
+             (enchiridion.memory.store:close-store store))
+           (enchiridion.compat:set-file-mode db #o644)
+           (ok (= #o644 (enchiridion.compat:file-mode db)))
+           (let ((store (enchiridion.memory.store:open-store :path db)))
+             (unwind-protect
+                  (ok (= #o600 (enchiridion.compat:file-mode db)))
+               (enchiridion.memory.store:close-store store)))
+           (with-open-file (stream state :direction :output
+                                         :if-exists :supersede
+                                         :if-does-not-exist :create)
+             (write-string "{}" stream))
+           (enchiridion.compat:set-file-mode state #o644)
+           (enchiridion.memory:read-state directory)
+           (ok (= #o600 (enchiridion.compat:file-mode state)))
+           (delete-file state)
+           (enchiridion.memory:write-state directory (enchiridion.memory:default-state))
+           (ok (= #o600 (enchiridion.compat:file-mode state))))
+      (ignore-errors (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))

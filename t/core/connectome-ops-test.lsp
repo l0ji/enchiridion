@@ -232,3 +232,85 @@
            (ok (null (enchiridion.memory:list-quarantined-derivations store))))
       (enchiridion.memory.store:close-store store)
       (ignore-errors (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore)))))
+
+(deftest restore-refuses-live-supervisor-and-clears-sqlite-sidecars
+  (let* ((agent-dir (make-temp-dir "ench-bk-guard-agent"))
+         (run-dir (make-temp-dir "ench-bk-guard-run"))
+         (bk-dir (make-temp-dir "ench-bk-guard-backup"))
+         (status (merge-pathnames "enchiridion.status" run-dir)))
+    (unwind-protect
+         (progn
+           (with-open-file (s (merge-pathnames #p"SOUL.md" agent-dir)
+                              :direction :output :if-exists :supersede)
+             (write-string "original soul" s))
+           (let ((store (enchiridion.memory.store:open-store
+                         :path (merge-pathnames #p"memory.db" agent-dir))))
+             (enchiridion.memory.store:close-store store))
+           (enchiridion.memory:create-backup agent-dir bk-dir)
+           (with-open-file (s (merge-pathnames #p"SOUL.md" agent-dir)
+                              :direction :output :if-exists :supersede)
+             (write-string "mutated soul" s))
+           (dolist (name '("memory.db-wal" "memory.db-shm"))
+             (with-open-file (s (merge-pathnames name agent-dir)
+                                :direction :output :if-exists :supersede)
+               (write-string "stale" s)))
+           (flet ((write-status ()
+                    (with-open-file (s status :direction :output
+                                              :if-exists :supersede
+                                              :if-does-not-exist :create)
+                      (write-string
+                       (format nil "{\"running\":true,\"updated\":~D,\"pid\":~D}"
+                               (get-universal-time)
+                               (enchiridion.compat:process-id))
+                       s))))
+             (testing "preview succeeds while a supervisor is live"
+               (write-status)
+               (ok (getf (enchiridion.memory:restore-backup
+                          bk-dir agent-dir :preview-p t :run-dir run-dir)
+                         :verified-p)))
+             (testing "apply refuses a live supervisor and leaves files untouched"
+               (ok (signals (enchiridion.memory:restore-backup
+                             bk-dir agent-dir :preview-p nil :run-dir run-dir)
+                            'enchiridion.errors:configuration-error))
+               (ok (string= "mutated soul"
+                            (uiop:read-file-string (merge-pathnames #p"SOUL.md" agent-dir))))
+               (ok (probe-file (merge-pathnames "memory.db-wal" agent-dir))))
+             (testing "a broker socket also blocks restore"
+               (delete-file status)
+               (with-open-file (s (merge-pathnames "broker.sock" run-dir)
+                                  :direction :output :if-exists :supersede
+                                  :if-does-not-exist :create)
+                 (write-string "socket" s))
+               (ok (signals (enchiridion.memory:restore-backup
+                             bk-dir agent-dir :preview-p nil :run-dir run-dir)
+                            'enchiridion.errors:configuration-error))
+               (delete-file (merge-pathnames "broker.sock" run-dir)))
+             (testing "allow-live-p applies, restores files, and removes WAL/SHM sidecars"
+               (write-status)
+               (let ((applied (enchiridion.memory:restore-backup
+                               bk-dir agent-dir :preview-p nil :run-dir run-dir
+                               :allow-live-p t)))
+                 (ok (getf applied :preimage))
+                 (ok (string= "original soul"
+                              (uiop:read-file-string (merge-pathnames #p"SOUL.md" agent-dir))))
+                 (ng (probe-file (merge-pathnames "memory.db-wal" agent-dir)))
+                 (ng (probe-file (merge-pathnames "memory.db-shm" agent-dir)))))
+             (testing "rollback refuses a live supervisor and clears sidecars once stopped"
+               (dolist (name '("memory.db-wal" "memory.db-shm"))
+                 (with-open-file (s (merge-pathnames name agent-dir)
+                                    :direction :output :if-exists :supersede)
+                   (write-string "stale" s)))
+               (ok (signals (enchiridion.memory:rollback-restore
+                             agent-dir :run-dir run-dir)
+                            'enchiridion.errors:configuration-error))
+               (delete-file status)
+               (let ((rb (enchiridion.memory:rollback-restore
+                          agent-dir :run-dir run-dir)))
+                 (ok (getf rb :rolled-back-p))
+                 (ok (string= "mutated soul"
+                              (uiop:read-file-string (merge-pathnames #p"SOUL.md" agent-dir))))
+                 (ng (probe-file (merge-pathnames "memory.db-wal" agent-dir)))
+                 (ng (probe-file (merge-pathnames "memory.db-shm" agent-dir)))))))
+      (ignore-errors (uiop:delete-directory-tree agent-dir :validate t :if-does-not-exist :ignore))
+      (ignore-errors (uiop:delete-directory-tree run-dir :validate t :if-does-not-exist :ignore))
+      (ignore-errors (uiop:delete-directory-tree bk-dir :validate t :if-does-not-exist :ignore)))))

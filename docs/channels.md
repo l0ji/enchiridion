@@ -186,11 +186,15 @@ to 6 seconds.)*
     (:custom-status-cooldown-seconds 60))
    ```
 
-3. Run `enchiridion serve` and DM the bot. Only the sole allowed user or the
-   allowlisted `:operator-user` can run commands or start private turns. Startup
-   registers global DM-only commands (`contexts: [1]`, `integration_types: [0]`)
-   so slash commands work in operator DMs with the bot, and with `:guild-id` set
-   also replaces **all of this app's commands in that guild**.
+3. Run `enchiridion serve` and DM the bot. Only the explicit `:operator-user`
+   (or sole `:allowed-users` entry) can run slash commands or start private
+   operator turns. Set `(:open-dms t)` to let anyone DM the bot for isolated
+   text-only replies (separate per-person memory, no tools or operator context)
+   while keeping all slash commands restricted to the operator. Startup
+   registers all commands globally for bot DMs (`contexts: [1]`,
+   `integration_types: [0]`, `default_member_permissions: "0"`), and with
+   `:guild-id` set registers only `/ask`, `/recall`, `/digest`, and `/stop` in
+   that guild (also with `default_member_permissions: "0"`).
 
 ### Commands
 

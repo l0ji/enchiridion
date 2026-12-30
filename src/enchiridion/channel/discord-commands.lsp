@@ -229,9 +229,9 @@
                      :description "Quiet action (default status)"
                      :max-length 20 :choices '("status" "on" "off" "reset"))))
    (list :name "config" :description "Show a safe summary of startup config")
-   (list :name "stop" :description "Cancel the turn in flight")
+   (list :name "stop" :description "Cancel the turn in flight" :guild t)
    (list :name "ask" :description "Run one turn from the channel"
-         :ephemeral nil
+         :guild t :ephemeral nil
          :options
          (list (list :type :string :name "prompt"
                      :description "Prompt text"
@@ -240,13 +240,13 @@
                      :description "Reply only to you"
                      :role :ephemeral)))
    (list :name "recall" :description "Search memory and files to answer a question"
-         :ephemeral nil
+         :guild t :ephemeral nil
          :options
          (list (list :type :string :name "question"
                      :description "Question to search and answer"
                      :required t :max-length 4000)))
    (list :name "digest" :description "Summarize messages since your last message"
-         :ephemeral nil))
+         :guild t :ephemeral nil))
   "Slash command specifications shared by registration and parsing.")
 
 ;;;; Schema conversion.
@@ -298,7 +298,7 @@
               (coerce (mapcar #'option-definition options) 'vector))))
     table))
 
-(defun command-definition (spec &key integration-types contexts)
+(defun command-definition (spec &key integration-types contexts default-member-permissions)
   "Return SPEC as a Discord application command hash table."
   (let ((table (make-hash-table :test #'equal)))
     (setf (gethash "name" table) (getf spec :name)
@@ -308,20 +308,27 @@
       (setf (gethash "integration_types" table) integration-types))
     (when contexts
       (setf (gethash "contexts" table) contexts))
+    (when default-member-permissions
+      (setf (gethash "default_member_permissions" table) default-member-permissions))
     (let ((options (getf spec :options)))
       (when options
         (setf (gethash "options" table)
               (coerce (mapcar #'option-definition options) 'vector))))
     table))
 
-(defun command-definitions (&key integration-types contexts)
-  "Return the Discord application command definitions as a vector of hash tables."
-  (coerce (mapcar (lambda (spec)
-                    (command-definition spec
-                                        :integration-types integration-types
-                                        :contexts contexts))
-                  +commands+)
-          'vector))
+(defun command-definitions (&key guild-only-p integration-types contexts default-member-permissions)
+  "Return the Discord application command definitions as a vector of hash tables.
+When GUILD-ONLY-P is true, include only commands marked :GUILD T."
+  (let ((specs (if guild-only-p
+                   (remove-if-not (lambda (spec) (getf spec :guild)) +commands+)
+                   +commands+)))
+    (coerce (mapcar (lambda (spec)
+                      (command-definition spec
+                                          :integration-types integration-types
+                                          :contexts contexts
+                                          :default-member-permissions default-member-permissions))
+                    specs)
+            'vector)))
 
 ;;;; Interaction parsing.
 

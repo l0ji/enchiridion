@@ -80,7 +80,10 @@
 
 ;;;; Command registration and interaction webhooks.
 
-(declaim (ftype (function (&key (:integration-types t) (:contexts t)) vector) command-definitions)
+(declaim (ftype (function (&key (:guild-only-p t) (:integration-types t) (:contexts t)
+                                        (:default-member-permissions t))
+                                  vector)
+                        command-definitions)
          (ftype (function (t) (values string list boolean &rest t)) parse-command)
          (ftype (function (t) string) digest-prompt)
          (ftype (function (t t string list) string) run-admin-command)
@@ -156,12 +159,14 @@
                    (unless guild-done
                      (request :put (format nil "/applications/~A/guilds/~A/commands" application guild)
                               :token (gateway::fluxer-channel-token channel)
-                              :data (command-definitions))
+                              :data (command-definitions :guild-only-p t
+                                                         :default-member-permissions "0"))
                      (setf guild-done t))
                    (unless dm-done
                      (request :put (format nil "/applications/~A/commands" application)
                               :token (gateway::fluxer-channel-token channel)
-                              :data (command-definitions :integration-types #(0) :contexts #(1)))
+                              :data (command-definitions :integration-types #(0) :contexts #(1)
+                                                         :default-member-permissions "0"))
                      (setf dm-done t))
                    (bordeaux-threads:with-lock-held ((gateway::fluxer-channel-pending-lock channel))
                      (setf (registered channel) key
@@ -537,13 +542,17 @@
 
 (defun offer-dm (channel data)
   ;; Discord omits channel_type on direct MESSAGE_CREATE events
-  (when (and (not (getf data :guild_id)) (not (getf data :webhook_id))
-             (eql 1 (getf data :channel_type 1)) (member (getf data :type 0) '(0 19))
-             (snowflake-p (getf data :channel_id)) (snowflake-p (getf data :id))
-             (not (gateway::bot-author-p data))
-             (not (gateway::own-author-p data (gateway::fluxer-channel-self-id channel)))
-             (operator-p channel (gateway::author-id data)))
-    (gateway::offer-message channel (list* :channel_type 1 data))))
+  (let ((author (gateway::author-id data))
+        (options (gateway::channel-options channel)))
+    (when (and (not (getf data :guild_id)) (not (getf data :webhook_id))
+               (eql 1 (getf data :channel_type 1)) (member (getf data :type 0) '(0 19))
+               (snowflake-p (getf data :channel_id)) (snowflake-p (getf data :id))
+               (not (gateway::bot-author-p data))
+               (not (gateway::own-author-p data (gateway::fluxer-channel-self-id channel)))
+               (or (operator-p channel author)
+                   (and (getf options :open-dms)
+                        (gateway::non-blank-string author))))
+      (gateway::offer-message channel (list* :channel_type 1 data)))))
 
 (defun schedule-registration (channel)
   (let ((app (application channel))

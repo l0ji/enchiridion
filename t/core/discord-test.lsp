@@ -64,13 +64,24 @@
                            :key (lambda (c) (getf c :url)) :test #'search)))
         (ok (and guild-call (eq :put (getf guild-call :method))))
         (ok (and dm-call (eq :put (getf dm-call :method))))
-        (let ((guild-ask (find "ask" (body guild-call) :key (lambda (row) (getf row :name)) :test #'equal))
-              (dm-ask (find "ask" (body dm-call) :key (lambda (row) (getf row :name)) :test #'equal)))
+        (let* ((guild-cmds (body guild-call))
+               (dm-cmds (body dm-call))
+               (guild-names (sort (mapcar (lambda (row) (getf row :name)) guild-cmds) #'string<))
+               (guild-ask (find "ask" guild-cmds :key (lambda (row) (getf row :name)) :test #'equal))
+               (dm-ask (find "ask" dm-cmds :key (lambda (row) (getf row :name)) :test #'equal))
+               (dm-health (find "health" dm-cmds :key (lambda (row) (getf row :name)) :test #'equal)))
+          ;; Guild registers only the 4 channel commands, hidden from non-admins by default.
+          (ok (equal '("ask" "digest" "recall" "stop") guild-names))
           (ok guild-ask)
           (ng (getf guild-ask :contexts))
+          (ok (equal "0" (getf guild-ask :default_member_permissions)))
+          ;; Global BOT_DM registers all commands including admin commands.
           (ok dm-ask)
+          (ok dm-health)
           (ok (equal '(0) (getf dm-ask :integration_types)))
-          (ok (equal '(1) (getf dm-ask :contexts))))))
+          (ok (equal '(1) (getf dm-ask :contexts)))
+          (ok (equal "0" (getf dm-ask :default_member_permissions)))
+          (ok (equal "0" (getf dm-health :default_member_permissions))))))
     (setf (gateway::fluxer-channel-session-id channel) "s"
           (gateway::fluxer-channel-session-ended channel) (get-universal-time)
           (dc::resume-url channel) "wss://resume.discord.gg?v=10&encoding=json")
@@ -516,3 +527,49 @@
           ;; Persistent DM reply (not ephemeral flag 64), but private prompt visibility.
           (ng (getf (getf (body ack) :data) :flags))
           (ok (eq t seen-private)))))))
+
+(deftest open-discord-dms-allow-guests-into-public-reply-while-keeping-commands-operator-only ()
+  (let* ((private-calls 0)
+         (guest-calls 0)
+         (cfg '(:channels (:discord (:operator-user "123") (:open-dms t) (:guild-id "456")
+                                    (:token-env "TEST_DISCORD_TOKEN"))))
+         (discord-cfg (enchiridion:channel-config :discord cfg))
+         (turn (gateway:dm-responder
+                discord-cfg
+                (lambda (message &optional steer work)
+                  (declare (ignore message steer work))
+                  (incf private-calls)
+                  '(:ok-p t :reply "Operator reply"))
+                (lambda (texts author)
+                  (declare (ignore texts author))
+                  (incf guest-calls)
+                  "Guest reply")
+                :channel :discord))
+         (channel (dc:make-discord-channel :config cfg :turn turn)))
+    (setf (gateway::fluxer-channel-token channel) "tok"
+          (gateway::fluxer-channel-self-id channel) "9999"
+          (dc::application channel) "789")
+    (with-requests (calls)
+      ;; Guest DM is accepted, routed to public-reply, and does NOT set proactive last-dm-target.
+      (dc::offer-dm channel '(:author (:id "555") :channel_id "7001" :id "8001" :content "hi klara"))
+      (ok (= 1 (length (gateway::fluxer-channel-pending channel))))
+      (ng (gateway:fluxer-last-dm-target channel))
+      (gateway::process-inbound channel (gateway::claim-inkbound channel))
+      (ok (= 0 private-calls))
+      (ok (= 1 guest-calls))
+      ;; Operator DM routes to private-turn and sets proactive last-dm-target.
+      (dc::offer-dm channel '(:author (:id "123") :channel_id "7002" :id "8002" :content "hey"))
+      (ok (equal "7002" (gateway:fluxer-last-dm-target channel)))
+      (gateway::process-inbound channel (gateway::claim-inkbound channel))
+      (ok (= 1 private-calls))
+      (ok (= 1 guest-calls))
+      ;; Guest still cannot invoke slash commands in DMs or guilds; operator can.
+      (ng (dc::authorized-interaction-p
+           channel '(:type 2 :id "910" :token "t" :application_id "789"
+                     :channel (:id "7001" :type 1) :user (:id "555")
+                     :data (:name "health" :type 1))))
+      (ok (dc::authorized-interaction-p
+           channel '(:type 2 :id "911" :token "t" :application_id "789"
+                     :channel (:id "7002" :type 1) :user (:id "123")
+                     :data (:name "health" :type 1))))
+      (ok (listp calls)))))

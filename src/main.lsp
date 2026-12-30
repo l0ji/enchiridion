@@ -1566,11 +1566,16 @@ the network channels."
       (add-channel
        "discord" discord-p
        (lambda ()
-         (enchiridion.channel.discord:make-discord-channel
-          :config config
-          :turn (make-channel-turn context :block-p t :allow-silence-p t)
-          :context command-context
-          :followups-p t))))
+         (let ((discord-cfg (enchiridion:channel-config :discord config)))
+           (enchiridion.channel.discord:make-discord-channel
+            :config config
+            :turn (enchiridion.channel.fluxer:dm-responder
+                   discord-cfg
+                   (make-channel-turn context :block-p t :allow-silence-p t)
+                   (lambda (texts author) (public-reply context texts author :discord))
+                   :channel :discord)
+            :context command-context
+            :followups-p t)))))
     (values (nreverse channels) (nreverse factories))))
 
 (declaim (ftype (function (list) null) check-channel-policy))

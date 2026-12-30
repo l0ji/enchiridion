@@ -182,13 +182,16 @@ marked with an ellipsis when it was cut."
   "Return the pinned or sole allowlisted human operator for CHANNEL OPTIONS.
 A non-NIL malformed pin (empty or non-string) denies instead of falling back."
   (let* ((allowed (getf options :allowed-users))
-         (id (or (getf options :operator-user)
+         (pin (getf options :operator-user))
+         (id (or pin
                  (and (consp allowed) (null (rest allowed)) (first allowed)))))
     (and (stringp id)
          (plusp (length id))
-         (consp allowed)
-         (alexandria:proper-list-p allowed)
-         (member id allowed :test #'equal)
+         (if (and pin (null allowed) (getf options :open-dms))
+             t
+             (and (consp allowed)
+                  (alexandria:proper-list-p allowed)
+                  (member id allowed :test #'equal)))
          (not (eq :bot (second (person-profile options channel id))))
          id)))
 

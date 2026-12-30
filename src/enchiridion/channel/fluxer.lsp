@@ -457,9 +457,9 @@ Deny-by-default: NIL/empty/non-list allowlists and non-string entries match noth
   "Return the pinned DM operator or the sole allowed user on a personal bot."
   (enchiridion.channel::channel-operator-user :fluxer options))
 
-(defun dm-responder (options private-turn public-reply)
+(defun dm-responder (options private-turn public-reply &key (channel :fluxer))
   "Route only the operator to the agent and give guests a text-only reply."
-  (let ((operator (operator-user options)))
+  (let ((operator (enchiridion.channel::channel-operator-user channel options)))
     (lambda (message &optional steer work)
       (if (and operator (equal operator (enchiridion.channel:msg-author message)))
           (funcall private-turn message steer work)
@@ -2603,20 +2603,31 @@ Does not reset reconnect attempts (handled by NEXT-ATTEMPT after +RECONNECT-STAB
     (t
      (handler-case
          (progn
-            (check-sender (channel-allowlist channel) (author-id data))
-            (let ((target (non-blank-string (text-field data :channel_id))))
-              (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
-                (when (and (bot-author-p data) (fluxer-channel-dm-bot-p channel))
-                  (return-from offer-message nil))
-                (setf (fluxer-channel-dm-bot-p channel) (bot-author-p data))
-                (when target (setf (fluxer-channel-last-dm-target channel) target)))
+            (let* ((options (channel-options channel))
+                   (author (author-id data))
+                   (open-discord-dm-p (and (eq (service channel) :discord)
+                                           (getf options :open-dms)
+                                           (non-blank-string author)
+                                           (not (bot-author-p data))))
+                   (operator (enchiridion.channel::channel-operator-user
+                              (service channel) options)))
+              (unless open-discord-dm-p
+                (check-sender (channel-allowlist channel) author))
+              (let ((target (non-blank-string (text-field data :channel_id))))
+                (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
+                  (when (and (bot-author-p data) (fluxer-channel-dm-bot-p channel))
+                    (return-from offer-message nil))
+                  (setf (fluxer-channel-dm-bot-p channel) (bot-author-p data))
+                  (when (and target (or (not open-discord-dm-p)
+                                        (and operator (equal author operator))))
+                    (setf (fluxer-channel-last-dm-target channel) target)))
               (multiple-value-bind (refused dropped) (enqueue-inkbound channel data)
                 (when (and target (member refused '(:busy :paused)))
                   (maybe-notify-dm-overload channel target refused))
                 (when (and dropped (consp dropped))
                   (let ((dropped-target (non-blank-string (text-field dropped :channel_id))))
                     (when dropped-target
-                      (maybe-notify-dm-overload channel dropped-target :busy)))))))
+                      (maybe-notify-dm-overload channel dropped-target :busy))))))))
        (enchiridion.errors:unauthorized (condition)
          (note "~A" condition))
        (error (condition)

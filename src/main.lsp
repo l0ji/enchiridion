@@ -1534,7 +1534,9 @@ the network channels."
                       :bind bind
                       :port port
                       :body-limit (or (getf entry :max-body-bytes)
-                                      enchiridion.channel.http:+http-body-limit+))))))
+                                      enchiridion.channel.http:+http-body-limit+)
+                      :trust-author-p (not (null (getf entry :trust-author-p)))
+                      :allowed-authors (getf entry :allowed-authors))))))
       ;; The channel resolves its own allowlist and token from the configuration
       ;; it is handed, so a factory and the initial instance use the same reader.
       (add-channel

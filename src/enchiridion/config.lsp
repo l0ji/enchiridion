@@ -156,7 +156,8 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
     :channels
     (:cli (:enabled t))
     (:http (:enabled nil) (:bind "127.0.0.1") (:port 8787) (:token nil)
-           (:token-env "ENCHIRIDION_HTTP_TOKEN") (:max-body-bytes 65536))
+           (:token-env "ENCHIRIDION_HTTP_TOKEN") (:max-body-bytes 65536)
+           (:trust-author-p nil) (:allowed-authors nil))
     (:fluxer (:enabled nil) (:allowed-users nil) (:token-env "FLUXER_BOT_TOKEN")
              (:operator-user nil) (:public-voice nil)
              (:room-probe nil) (:room-gate nil) (:room-debounce-seconds nil)

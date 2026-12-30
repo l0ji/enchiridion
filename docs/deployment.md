@@ -11,8 +11,8 @@ with Docker Engine and fails on macOS Docker Desktop, rootless Docker, or
 AppArmor-restricted hosts that block `/proc` remounts. On macOS Docker Desktop
 or rootless Docker, override `ENCHIRIDION_HIDEPID: "0"` and
 `ENCHIRIDION_REQUIRE_HIDEPID: "0"` in a `compose.override.yml`. On AppArmor-restricted
-Linux hosts, either permit `/proc` remounts in your container AppArmor profile
-or opt out the same way.
+Linux hosts, load the shipped `docker/apparmor-enchiridion-proc` profile (and
+set `security_opt: [apparmor=enchiridion-proc]`), or opt out the same way.
 
 ## Docker Compose setup
 

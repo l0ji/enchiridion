@@ -1039,7 +1039,8 @@ excluded from retrieval scoring."
 ;;;; 12. The write path.  Append first, tag, derive nothing.
 
 (defparameter +authority-by-provenance+
-  '(("owner" . 5) ("system" . 4) ("agent" . 3) ("untrusted" . 1))
+  '(("owner" . 5) ("system" . 4) ("agent" . 3) ("external" . 2)
+    ("import" . 1) ("untrusted" . 1))
   "Mapping from provenance class string to authority ordinal (1..5).")
 
 (defun authority-for (provenance)

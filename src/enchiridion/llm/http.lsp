@@ -536,7 +536,7 @@ Enforces IDLE-TIMEOUT per line read (resetting on each received line) and MAX-DU
         (data-lines '())
         (line-buf (make-array 256 :element-type '(unsigned-byte 8)
                                   :adjustable t :fill-pointer 0))
-        (overall-deadline (when (and (realp max-duration) (plusp max-duration))
+        (overall-deadline (when (and (realp max-duration) (not (minusp max-duration)))
                             (+ (get-internal-real-time)
                                (* max-duration internal-time-units-per-second)))))
     (labels ((flush-event ()
@@ -642,12 +642,21 @@ Uses an idle-chunk read timeout (reset per received SSE line) with a large overa
                        :want-stream t :force-binary t
                        :keep-alive nil :use-connection-pool nil :max-redirects 0)))
         (when (and status (not (<= 200 status 299)))
-          (let ((text (bounded-response-text body body-limit)))
+          (let ((text (enchiridion.compat:with-deadline
+                          (connect-deadline
+                           :on-timeout (error 'enchiridion.errors:http-deadline-exceeded
+                                              :seconds connect-deadline
+                                              :detail "HTTP error body read timed out."))
+                        (bounded-response-text body body-limit))))
             (error 'enchiridion.errors:transport-error
                    :status status :detail text)))
         (let* ((elapsed (/ (- (get-internal-real-time) started)
                            internal-time-units-per-second))
-               (remaining-overall (max 0 (- overall-ceiling elapsed))))
+               (remaining-overall (- overall-ceiling elapsed)))
+          (when (<= remaining-overall 0)
+            (error 'enchiridion.errors:http-deadline-exceeded
+                   :seconds overall-ceiling
+                   :detail "HTTP SSE request exceeded overall deadline."))
           (typecase body
             (string (parse-sse-text body on-event))
             ((vector (unsigned-byte 8))

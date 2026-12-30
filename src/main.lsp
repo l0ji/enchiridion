@@ -633,31 +633,34 @@ turn: the builtins still work, and the agent is told what happened."
   context)
 
 (defun wait-for-terminal-worker (context &key (seconds 2))
-  "Wait up to SECONDS for the interactive terminal worker thread to exit."
+  "Wait up to SECONDS for the interactive terminal worker thread to exit.
+Return T when no live worker remains, NIL if it timed out still running."
   (let ((worker (context-terminal-worker context))
         (self (bordeaux-threads:current-thread)))
-    (when (and worker
-               (not (eq worker self))
-               (bordeaux-threads:thread-alive-p worker))
-      (let ((deadline (+ (get-internal-real-time)
-                         (* seconds internal-time-units-per-second))))
-        (loop while (and (bordeaux-threads:thread-alive-p worker)
-                         (< (get-internal-real-time) deadline))
-              do (sleep 0.05)))))
-  nil)
+    (if (and worker
+             (not (eq worker self))
+             (bordeaux-threads:thread-alive-p worker))
+        (let ((deadline (+ (get-internal-real-time)
+                           (* seconds internal-time-units-per-second))))
+          (loop while (and (bordeaux-threads:thread-alive-p worker)
+                           (< (get-internal-real-time) deadline))
+                do (sleep 0.05))
+          (not (bordeaux-threads:thread-alive-p worker)))
+        t)))
 
 (defun close-context (context)
-  "Stop the broker, close the session and the store, and return NIL."
-  (wait-for-terminal-worker context)
-  (enchiridion.browser:shutdown)
-  (when (context-started-p context)
-    (ignore-errors (enchiridion.tools.broker:broker-stop (context-broker context))))
-  (when (context-session context)
-    (ignore-errors (enchiridion.kernel:end-session (context-session context)))
-    (ignore-errors (enchiridion.memory:flush-retrieval-captures :timeout 1)))
-  (when (context-store context)
-    (enchiridion.media:forget-store (context-store context))
-    (ignore-errors (enchiridion.memory.store:close-store (context-store context))))
+  "Stop the browser and broker, and close the session and store when the worker has exited."
+  (let ((worker-exited-p (wait-for-terminal-worker context)))
+    (enchiridion.browser:shutdown)
+    (when (context-started-p context)
+      (ignore-errors (enchiridion.tools.broker:broker-stop (context-broker context))))
+    (when worker-exited-p
+      (when (context-session context)
+        (ignore-errors (enchiridion.kernel:end-session (context-session context)))
+        (ignore-errors (enchiridion.memory:flush-retrieval-captures :timeout 1)))
+      (when (context-store context)
+        (enchiridion.media:forget-store (context-store context))
+        (ignore-errors (enchiridion.memory.store:close-store (context-store context))))))
   nil)
 
 ;;;; The agent repository.

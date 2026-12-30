@@ -268,7 +268,9 @@ response within CLIENT's deadline. Tears down the subprocess on timeout or EOF."
                      :detail (format nil "MCP stdio server ~A closed stdout."
                                      (mcp-client-name client))))
             (let ((msg (parse-jsonrpc-message line)))
-              (when (and msg (equal (gethash "id" msg) id))
+              (when (and msg
+                         (member (jsonrpc-message-kind msg) '(:response :error))
+                         (equal (gethash "id" msg) id))
                 (when (eq (jsonrpc-message-kind msg) :error)
                   (let ((err (gethash "error" msg)))
                     (error 'enchiridion.errors:backend-error

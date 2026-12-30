@@ -32,19 +32,18 @@ TASK-HASHES is :ALL or a list of task hashes to include; NIL matches nothing."
   (let ((by-task (make-hash-table :test #'equal)))
     (dolist (row (enchiridion.memory.store:query-rows
                   store
-                  "SELECT g.task_hash, g.arm, g.value, g.metric
+                  "SELECT g.task_hash, g.arm, g.value
                      FROM gate_log g
                      JOIN (SELECT MAX(id) AS id FROM gate_log
-                            WHERE generation_id = ? AND metric IN ('outcome', 'outcome-error')
+                            WHERE generation_id = ? AND metric = 'outcome'
                               AND arm IN (?, 'candidate')
                               AND task_hash <> ''
                             GROUP BY task_hash, arm) latest
                        ON latest.id = g.id"
                   (list generation-id baseline)))
       (let ((hash (enchiridion.memory.store:field row "task_hash")))
-        (when (and (string= (enchiridion.memory.store:field row "metric") "outcome")
-                   (or (eq task-hashes :all)
-                       (member hash task-hashes :test #'string=)))
+        (when (or (eq task-hashes :all)
+                  (member hash task-hashes :test #'string=))
           (let ((pair (or (gethash hash by-task) (cons nil nil)))
                 (value (enchiridion.memory.store:field row "value")))
             (if (string= (enchiridion.memory.store:field row "arm") baseline)
@@ -748,6 +747,16 @@ post-check rows are what the freeze and promotion precision read."
            (list generation-id kind)))
    "result"))
 
+(defun first-decisive-check-result (store generation-id kind)
+  "Return GENERATION-ID's first decisive ('pass' or 'fail') KIND check, or NIL."
+  (enchiridion.memory.store:field
+   (first (enchiridion.memory.store:query-rows
+           store "SELECT result FROM generation_checks
+                   WHERE generation_id = ? AND kind = ? AND result IN ('pass', 'fail')
+                   ORDER BY id LIMIT 1"
+           (list generation-id kind)))
+   "result"))
+
 (defun precision-reset-generation (store)
   "Return the generation id the operator last reset promotion precision at."
   (ensure-generation-state store)
@@ -759,7 +768,7 @@ post-check rows are what the freeze and promotion precision read."
 
 (defun promotion-precision (store &key (window *precision-window*))
   "Return (:CHECKED :PASSED :PRECISION) over the last WINDOW promotions since
-the precision reset, counting each promotion's first post-canary and post-utility checks."
+the precision reset, counting each promotion's first decisive post-canary and post-utility checks."
   (let ((checked 0) (passed 0))
     (dolist (row (enchiridion.memory.store:query-rows
                   store
@@ -768,12 +777,15 @@ the precision reset, counting each promotion's first post-canary and post-utilit
                     ORDER BY id DESC LIMIT ?"
                   (list (precision-reset-generation store) window)))
       (let* ((id (enchiridion.memory.store:field row "id"))
-             (canary (first-check-result store id "post-canary")))
-        (when canary
-          (incf checked)
-          (when (and (string= canary "pass")
-                     (equal (first-check-result store id "post-utility") "pass"))
-            (incf passed)))))
+             (canary (first-decisive-check-result store id "post-canary"))
+             (utility (first-decisive-check-result store id "post-utility")))
+        (cond
+          ((equal canary "fail")
+           (incf checked))
+          ((and (equal canary "pass") utility)
+           (incf checked)
+           (when (string= utility "pass")
+             (incf passed))))))
     (list :checked checked :passed passed
           :precision (and (plusp checked) (/ passed checked)))))
 
@@ -1052,9 +1064,12 @@ does not count."
     (t nil)))
 
 (defun live-unchecked-p (store generation-id)
-  "Return T when GENERATION-ID is live and has had no post-promotion check."
-  (and (plusp generation-id)
-       (null (first-check-result store generation-id "post-canary"))))
+  "Return T when GENERATION-ID is live and has not yet completed a decisive post-promotion check."
+  (when (plusp generation-id)
+    (let ((canary (first-decisive-check-result store generation-id "post-canary")))
+      (or (null canary)
+          (and (string= canary "pass")
+               (null (first-decisive-check-result store generation-id "post-utility")))))))
 
 (defun gate-t2-candidate (store generation-id &key canaries scorer now tail (recovered nil))
   "Gate GENERATION-ID, end the pass, and return the plist RUN-T2-PASS returns.

@@ -1857,4 +1857,18 @@ for them, so a pass reaches its build."
           (ok (= 2 (enchiridion.memory.store:field
                     (first (enchiridion.memory.store:query-rows
                             store "SELECT MAX(id) AS id FROM person_exchanges"))
-                    "id"))))))))
+                    "id"))))
+        (testing "live semantic links and post-promotion checks survive telemetry pruning"
+          (enchiridion.memory.store:exec
+           store "INSERT INTO links (src_kind, src, dst_kind, dst, type, generation_id, updated_ts)
+                  VALUES ('assertion', 1, 'assertion', 2, 'contradicts', 1, ?)" (list old))
+          (enchiridion.memory.store:exec
+           store "INSERT INTO generation_checks (generation_id, kind, result, ts)
+                  VALUES (1, 'post-canary', 'pass', ?)" (list old))
+          (enchiridion.memory.store:exec
+           store "INSERT INTO generation_checks (generation_id, kind, result, ts)
+                  VALUES (1, 'post-utility', 'pass', ?)" (list old))
+          (enchiridion.memory.store::prune-telemetry
+           store :now now :row-caps '(("links" . 0) ("generation_checks" . 0)))
+          (ok (= 1 (rows "links")))
+          (ok (= 2 (rows "generation_checks"))))))))

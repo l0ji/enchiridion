@@ -234,3 +234,18 @@
         (ok (signals (enchiridion.tools.builtin::tool-read
                       (list :path (namestring path) :from 0 :to 1))
                      'enchiridion.errors:schema-error))))))
+
+#+sbcl
+(deftest private-spill-directory-tightens-existing-0755-directory ()
+  (let* ((tmp (uiop:ensure-directory-pathname
+               (format nil "/tmp/enchiridion-spill-tighten-~D-~D/"
+                       (get-universal-time) (random 1000000))))
+         (spill-dir (merge-pathnames "tmp/" tmp)))
+    (ensure-directories-exist spill-dir)
+    (sb-posix:chmod (string-right-trim "/" (uiop:native-namestring spill-dir)) #o755)
+    (unwind-protect
+         (progn
+           (enchiridion.tools.builtin::private-spill-directory spill-dir)
+           (let ((stat (sb-posix:lstat (string-right-trim "/" (uiop:native-namestring spill-dir)))))
+             (ok (= #o700 (logand #o777 (sb-posix:stat-mode stat))))))
+      (ignore-errors (uiop:delete-directory-tree tmp :validate t :if-does-not-exist :ignore)))))

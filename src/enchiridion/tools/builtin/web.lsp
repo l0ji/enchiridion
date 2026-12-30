@@ -21,16 +21,22 @@
         (format nil "[~A]" bare)
         bare)))
 
-(defun pinned-https-stream (uri address)
+(defun pinned-socket-stream (uri address &key (timeout +web-timeout+))
+  "Open a pinned TCP (and TLS for https) stream directly to ADDRESS with SO_RCVTIMEO."
   (let* ((connection (usocket:socket-connect (string-trim "[]" address) (quri:uri-port uri)
-                                             :timeout +web-timeout+
+                                             :timeout timeout
                                              :element-type '(unsigned-byte 8)))
          (stream nil))
     (unwind-protect
-         (setf stream (dexador.backend.usocket::make-ssl-stream
-                       (usocket:socket-stream connection) nil nil nil nil
-                       (string-trim "[]" (quri:uri-host uri)) nil))
-      (unless stream (usocket:socket-close connection)))))
+         (progn
+           (ignore-errors (setf (usocket:socket-option connection :receive-timeout) timeout))
+           (setf stream
+                 (if (string= "https" (quri:uri-scheme uri))
+                     (dexador.backend.usocket::make-ssl-stream
+                      (usocket:socket-stream connection) nil nil nil nil
+                      (string-trim "[]" (quri:uri-host uri)) nil)
+                     (usocket:socket-stream connection))))
+      (unless stream (ignore-errors (usocket:socket-close connection))))))
 
 (defun merged-web-headers (extra-headers &optional host-authority)
   (let ((headers (copy-list extra-headers)))
@@ -43,25 +49,26 @@
 (defun request-web-page (url &rest options &key address &allow-other-keys)
   "Connect only to ADDRESS when pinned, without changing HTTP Host or TLS identity."
   (let* ((opts (copy-list options))
-         (extra-headers (getf opts :headers)))
+         (extra-headers (getf opts :headers))
+         (timeout (or (getf opts :read-timeout) +web-timeout+)))
     (remf opts :address)
     (remf opts :headers)
-    (if address
-        (let* ((uri (quri:uri url))
-               (numeric-uri (quri:copy-uri uri :host (uri-host-for-address address)))
-               (stream (when (string= "https" (quri:uri-scheme uri))
-                         (pinned-https-stream uri address)))
-               (returned nil))
-          (unwind-protect
-               ;; Dexador can retry a supplied stream; even the retry uses the numeric host
-               (multiple-value-prog1
-                   (apply #'dexador:get numeric-uri :stream stream :proxy nil :insecure nil
-                          :headers (merged-web-headers extra-headers (quri:uri-authority uri))
-                          opts)
-                 (setf returned t))
-            (when (and stream (not returned)) (ignore-errors (close stream :abort t)))))
-        (apply #'dexador:get url :proxy nil :insecure nil
-               :headers (merged-web-headers extra-headers) opts))))
+    (enchiridion.compat:with-deadline
+        (timeout :on-timeout (error "Web request timed out after ~Ds." timeout))
+      (if address
+          (let* ((uri (quri:uri url))
+                 (numeric-uri (quri:copy-uri uri :host (uri-host-for-address address)))
+                 (stream (pinned-socket-stream uri address :timeout timeout))
+                 (returned nil))
+            (unwind-protect
+                 (multiple-value-prog1
+                     (apply #'dexador:get numeric-uri :stream stream :proxy nil :insecure nil
+                            :headers (merged-web-headers extra-headers (quri:uri-authority uri))
+                            opts)
+                   (setf returned t))
+              (when (and stream (not returned)) (ignore-errors (close stream :abort t)))))
+          (apply #'dexador:get url :proxy nil :insecure nil
+                 :headers (merged-web-headers extra-headers) opts)))))
 
 (defparameter *web-get-function* #'request-web-page
   "The HTTP GET function; tests may substitute it without opening a socket.")

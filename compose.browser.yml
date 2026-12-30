@@ -31,10 +31,10 @@ services:
       HOME: /tmp
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "socat", "-u", "/dev/null", "UNIX-CONNECT:/run/browser/worker.sock"]
-      interval: 2s
+      test: ["CMD-SHELL", "grep -qE ' 00010000 .* 01 [0-9]+ /run/browser/worker\.sock$' /proc/net/unix"]
+      interval: 5s
       timeout: 1s
-      retries: 15
+      retries: 12
       start_period: 20s
 
 volumes:

@@ -2702,3 +2702,30 @@ shipped schedule."
                       store "SELECT COUNT(*) AS n FROM episodes
                              WHERE session = 'imp'
                                AND (provenance <> 'import' OR authority >= 5)"))))))))
+
+(deftest deferred-post-utility-remains-unchecked-and-does-not-penalize-precision ()
+  (with-store (store dir)
+    (ok dir)
+    (let ((now 4000000000))
+      (enchiridion.memory.store:exec
+       store "INSERT INTO generations (id, number, status, created_ts, promoted_ts)
+              VALUES (1, 1, 'live', ?, ?)" (list now now))
+      (enchiridion.memory.store:exec
+       store "INSERT INTO generation_checks (generation_id, kind, result, ts)
+              VALUES (1, 'post-canary', 'pass', ?)" (list now))
+      (enchiridion.memory.store:exec
+       store "INSERT INTO generation_checks (generation_id, kind, result, ts)
+              VALUES (1, 'post-utility', 'error', ?)" (list now))
+      (ok (enchiridion.memory::live-unchecked-p store 1))
+      (let ((prec (enchiridion.memory::promotion-precision store)))
+        (ok (zerop (getf prec :checked)))
+        (ok (zerop (getf prec :passed))))
+      ;; Once a decisive pass arrives on retry, it is checked and passes precision.
+      (enchiridion.memory.store:exec
+       store "INSERT INTO generation_checks (generation_id, kind, result, ts)
+              VALUES (1, 'post-utility', 'pass', ?)" (list (+ now 60)))
+      (ng (enchiridion.memory::live-unchecked-p store 1))
+      (let ((prec (enchiridion.memory::promotion-precision store)))
+        (ok (= 1 (getf prec :checked)))
+        (ok (= 1 (getf prec :passed)))
+        (ok (= 1 (getf prec :precision)))))))

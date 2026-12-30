@@ -35,7 +35,8 @@ Run `enchiridion tools list` to see token costs and descriptions, or
 | `web` | Fetches an `http(s)://` URL or queries DuckDuckGo's JSON API (20s timeout) |
 
 Tool results over 8,000 characters are truncated in the prompt, with the full
-output spilled to `$ENCHIRIDION_HOME/tmp/` (or `/tmp/`). `write-file`,
+output spilled to `$ENCHIRIDION_HOME/agents/<agent>/tmp/` (mode `0700`,
+files `0600`). `write-file`,
 `edit-file`, and `memory` are never truncated.
 
 ## Writing a plugin

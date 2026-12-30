@@ -803,7 +803,7 @@ left off the slash, and the REPL says so instead of spending a turn on it."
         (sb-thread:interrupt-thread
          reader
          (lambda ()
-           (when (and *repl-stop-catch-active* (repl-stopping-p state))
+           (when (and *repl-stop-catch-active* (repl-state-stopping-p state))
              (throw 'repl-stop :stopped)))))))
   nil)
 
@@ -1203,30 +1203,31 @@ follow-up while a turn is open, and a later turn otherwise."
            (when (repl-stopping-p state)
              (return (values :stopped thread)))
            (let ((result
-                   (catch 'repl-stop
-                     (let ((*repl-stop-catch-active* t))
-                       (when (repl-stopping-p state)
-                         (throw 'repl-stop :stopped))
-                       (catch 'repl-interrupt
-                         (enchiridion.compat:with-interrupt-handler
-                             ((lambda (condition)
-                                ;; Declining is a normal return: the search
-                                ;; continues to the entry point's handler, which
-                                ;; throws out of the process.
-                                (unless (enchiridion.compat:shutdown-interrupt-p
-                                         condition)
-                                  (throw 'repl-interrupt :interrupted))))
-                           (unwind-protect
-                                (progn
-                                  (set-repl-reading state t)
-                                  (format output "~&~A" (repl-prompt state))
-                                  (finish-output output)
-                                  (let ((line (read-line input nil :eof)))
-                                    (set-repl-reading state nil)
-                                    (if (eq line :eof)
-                                        :eof
-                                        (evaluate-interactive-line state line))))
-                             (set-repl-reading state nil))))))))
+                   (catch 'repl-interrupt
+                     (enchiridion.compat:with-interrupt-handler
+                         ((lambda (condition)
+                            ;; Declining is a normal return: the search
+                            ;; continues to the entry point's handler, which
+                            ;; throws out of the process.
+                            (unless (enchiridion.compat:shutdown-interrupt-p
+                                     condition)
+                              (throw 'repl-interrupt :interrupted))))
+                       (let ((line
+                               (unwind-protect
+                                    (progn
+                                      (set-repl-reading state t)
+                                      (format output "~&~A" (repl-prompt state))
+                                      (finish-output output)
+                                      (catch 'repl-stop
+                                        (let ((*repl-stop-catch-active* t))
+                                          (when (repl-state-stopping-p state)
+                                            (throw 'repl-stop :stopped))
+                                          (read-line input nil :eof))))
+                                 (set-repl-reading state nil))))
+                         (cond
+                           ((or (eq line :stopped) (repl-stopping-p state)) :stopped)
+                           ((eq line :eof) :eof)
+                           (t (evaluate-interactive-line state line))))))))
              (cond
                ((eq result :stopped)
                 (return (values :stopped thread)))
@@ -1259,26 +1260,28 @@ follow-up while a turn is open, and a later turn otherwise."
          (when (repl-stopping-p state)
            (return :stopped))
          (let ((result
-                 (catch 'repl-stop
-                   (let ((*repl-stop-catch-active* t))
-                     (when (repl-stopping-p state)
-                       (throw 'repl-stop :stopped))
+                 (catch 'repl-interrupt
+                   (enchiridion.compat:with-interrupt-handler
+                       ((lambda (condition)
+                          ;; Declining is a normal return: the search continues
+                          ;; to the handler the entry point installed, which
+                          ;; throws out of the process.
+                          (unless (enchiridion.compat:shutdown-interrupt-p condition)
+                            (format output "~&interrupted.~%")
+                            (finish-output output)
+                            (throw 'repl-interrupt :interrupted))))
                      (format output "~&enchiridion> ")
                      (finish-output output)
-                     (catch 'repl-interrupt
-                       (enchiridion.compat:with-interrupt-handler
-                           ((lambda (condition)
-                              ;; Declining is a normal return: the search continues
-                              ;; to the handler the entry point installed, which
-                              ;; throws out of the process.
-                              (unless (enchiridion.compat:shutdown-interrupt-p condition)
-                                (format output "~&interrupted.~%")
-                                (finish-output output)
-                                (throw 'repl-interrupt :interrupted))))
-                         (let ((line (read-line input nil :eof)))
-                           (if (eq line :eof)
-                               :eof
-                               (repl-evaluate line)))))))))
+                     (let ((line
+                             (catch 'repl-stop
+                               (let ((*repl-stop-catch-active* t))
+                                 (when (and state (repl-state-stopping-p state))
+                                   (throw 'repl-stop :stopped))
+                                 (read-line input nil :eof)))))
+                       (cond
+                         ((or (eq line :stopped) (repl-stopping-p state)) :stopped)
+                         ((eq line :eof) :eof)
+                         (t (repl-evaluate line))))))))
            (when (eq result :stopped)
              (return :stopped))
            (when (eq result :eof)

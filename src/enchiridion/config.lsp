@@ -506,7 +506,7 @@ when a config file loads without setting ENCHIRIDION.USER:*ENCHIRIDION-CONFIG*."
   (let ((path (config-path)))
     (setf *config-source* (or path :defaults))
     (when path
-      (set 'enchiridion.user::*enchiridion-config* nil)
+      (makunbound 'enchiridion.user::*enchiridion-config*)
       ;; Load operator-authored config.lsp.
       (load path :verbose nil :print nil)
       (unless (and (boundp 'enchiridion.user::*enchiridion-config*)

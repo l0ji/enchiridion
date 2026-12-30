@@ -622,3 +622,29 @@
       (setf (symbol-function first-launch-sym) orig-first)
       (when orig-print (setf (symbol-function print-launch-sym) orig-print))
       (when orig-sup (setf (symbol-function run-sup-sym) orig-sup)))))
+
+(deftest read-config-accepts-defvar-config-file ()
+  (let* ((tmp (uiop:ensure-directory-pathname
+               (format nil "/tmp/enchiridion-defvar-cfg-~D-~D/"
+                       (get-universal-time) (random 1000000))))
+         (cfg-file (merge-pathnames #p"config.lsp" tmp))
+         (saved enchiridion:*config*))
+    (ensure-directories-exist tmp)
+    (unwind-protect
+         (progn
+           (with-open-file (out cfg-file :direction :output :if-exists :supersede)
+             (write-line "(in-package #:enchiridion.user)" out)
+             (write-line "(defvar *enchiridion-config* '(:provider :anthropic))" out))
+           (let ((old-env (enchiridion.compat:environment-value "ENCHIRIDION_CONFIG"))
+                 (enchiridion:*config* nil))
+             (unwind-protect
+                  (progn
+                    (enchiridion.compat:set-environment-variable
+                     "ENCHIRIDION_CONFIG" (namestring cfg-file))
+                    (let ((loaded (enchiridion:read-config)))
+                      (ok (eq :anthropic (getf loaded :provider)))))
+               (if old-env
+                   (enchiridion.compat:set-environment-variable "ENCHIRIDION_CONFIG" old-env)
+                   (enchiridion.compat:unset-environment-variable "ENCHIRIDION_CONFIG")))))
+      (setf enchiridion:*config* saved)
+      (ignore-errors (uiop:delete-directory-tree tmp :validate t :if-does-not-exist :ignore)))))

@@ -531,12 +531,13 @@ every open (MODE when supplied, else #o600)."
 (declaim (ftype (function (store) boolean) close-store))
 
 (defun close-store (store)
-  "Disconnect STORE and return T. Closing twice is not an error."
-  (let ((connection (store-connection store)))
-    (when connection
-      (dbi:disconnect connection)
-      (setf (store-connection store) nil)
-      t)))
+  "Disconnect STORE under its lock and return T. Closing twice is not an error."
+  (with-store-lock (store)
+    (let ((connection (store-connection store)))
+      (when connection
+        (setf (store-connection store) nil)
+        (dbi:disconnect connection)
+        t))))
 
 ;;;; Turns.
 
@@ -1095,39 +1096,55 @@ the total number deleted. Tables include usage, retrievals, gate_log,
 generation_checks, adaptations, proactive_sends, person_exchanges, and links."
   (let ((cutoff (- now retention-seconds))
         (total 0))
-    (flet ((expire (table column)
+    (flet ((expire (table column &optional where)
              (incf total
                    (exec store
-                         (format nil "DELETE FROM ~A WHERE ~A < ?" table column)
+                         (if where
+                             (format nil "DELETE FROM ~A WHERE (~A) AND ~A < ?" table where column)
+                             (format nil "DELETE FROM ~A WHERE ~A < ?" table column))
                          (list cutoff))))
-           (cap (table)
+           (cap (table &optional where)
              (let ((limit (telemetry-row-cap table row-caps)))
                (when (and (integerp limit) (not (minusp limit)))
                  (incf total
-                       (if (zerop limit)
-                           (exec store (format nil "DELETE FROM ~A" table))
-                           (exec store
-                                 (format nil "DELETE FROM ~A
-                                               WHERE rowid NOT IN
-                                                 (SELECT rowid FROM ~A
-                                                   ORDER BY rowid DESC LIMIT ?)"
-                                         table table)
-                                 (list limit))))))))
-      (expire "usage" "ts")
-      (cap "usage")
-      (expire "retrievals" "ts")
-      (cap "retrievals")
-      (expire "gate_log" "ts")
-      (cap "gate_log")
-      (expire "generation_checks" "ts")
-      (cap "generation_checks")
-      (expire "adaptations" "ts")
-      (cap "adaptations")
-      (expire "proactive_sends" "ts")
-      (cap "proactive_sends")
-      (cap "person_exchanges")
-      (expire "links" "updated_ts")
-      (cap "links"))
+                       (cond
+                         ((and (zerop limit) where)
+                          (exec store (format nil "DELETE FROM ~A WHERE ~A" table where)))
+                         ((zerop limit)
+                          (exec store (format nil "DELETE FROM ~A" table)))
+                         (where
+                          (exec store
+                                (format nil "DELETE FROM ~A
+                                              WHERE (~A) AND rowid NOT IN
+                                                (SELECT rowid FROM ~A WHERE ~A
+                                                  ORDER BY rowid DESC LIMIT ?)"
+                                        table where table where)
+                                (list limit)))
+                         (t
+                          (exec store
+                                (format nil "DELETE FROM ~A
+                                              WHERE rowid NOT IN
+                                                (SELECT rowid FROM ~A
+                                                  ORDER BY rowid DESC LIMIT ?)"
+                                        table table)
+                                (list limit)))))))))
+      (let ((checks-scope "kind NOT IN ('post-canary', 'post-utility', 'operator-override')")
+            (links-scope "type = 'co_occurs' AND src_kind = 'episode' AND dst_kind = 'episode' AND generation_id = 0"))
+        (expire "usage" "ts")
+        (cap "usage")
+        (expire "retrievals" "ts")
+        (cap "retrievals")
+        (expire "gate_log" "ts")
+        (cap "gate_log")
+        (expire "generation_checks" "ts" checks-scope)
+        (cap "generation_checks" checks-scope)
+        (expire "adaptations" "ts")
+        (cap "adaptations")
+        (expire "proactive_sends" "ts")
+        (cap "proactive_sends")
+        (cap "person_exchanges")
+        (expire "links" "updated_ts" links-scope)
+        (cap "links" links-scope)))
     total))
 
 ;;;; Dropping everything.

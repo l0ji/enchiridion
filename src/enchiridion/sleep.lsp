@@ -36,11 +36,11 @@ did, or with nothing to change."
   "Standing prompt for idle proactive check-in passes.")
 
 (defparameter +compaction-brief+
-  "You are compacting your own session memory. Given your previous summary and the newest turns, write the updated session block in first person from your as-of vantage: plain prose, no headings, at most four hundred characters, preserving concrete file paths, exact values, decisions, unresolved questions, and active operator asks."
+  "You are compacting your own session memory. Given your previous summary and the newest turns, write the updated session block in first person from your as-of vantage: plain prose, no headings, at most four hundred characters, preserving concrete file paths, exact values, decisions, unresolved questions, and active operator asks. Only claim replies or actions that explicitly appear as assistant turns in the transcript; if a user message has no assistant reply after it, note it as unanswered instead of assuming you replied."
   "System brief for incremental session compaction (replaces personality blocks).")
 
 (defparameter +rebase-brief+
-  "You are rebuilding your own session memory from your recent transcript alone, with no earlier summary. Write the new session block in first person from your as-of vantage: plain prose, no headings, at most four hundred characters, preserving concrete file paths, exact values, decisions, unresolved questions, and active operator asks."
+  "You are rebuilding your own session memory from your recent transcript alone, with no earlier summary. Write the new session block in first person from your as-of vantage: plain prose, no headings, at most four hundred characters, preserving concrete file paths, exact values, decisions, unresolved questions, and active operator asks. Only claim replies or actions that explicitly appear as assistant turns in the transcript; if a user message has no assistant reply after it, note it as unanswered instead of assuming you replied."
   "System brief for session rebase compaction (rebuilds from raw turns without prior summary).")
 
 (defparameter +characters-per-token+ 4
@@ -460,7 +460,13 @@ Preserves pinned operator constraints and records a projection (and summary tree
                   :body-chars (1+ +recent-turn-limit+)))
          (existing-constraints (ignore-errors (enchiridion.memory.store:constraints-block store)))
          (pinned (extract-pinned-constraints recent :existing (or existing-constraints "")))
-         (user (format nil "~:[Previous summary:~%~A~%~%~;~*~]~@[Pinned constraints (preserve):~%~A~%~%~]Recent turns:~%~{~A~%~}"
+         (chronological (reverse recent))
+         (unanswered-p (let ((saw-user nil))
+                         (dolist (row chronological saw-user)
+                           (let ((role (enchiridion.memory.store:turn-row-role row)))
+                             (cond ((string= role "user") (setf saw-user t))
+                                   ((string= role "assistant") (setf saw-user nil)))))))
+         (user (format nil "~:[Previous summary:~%~A~%~%~;~*~]~@[Pinned constraints (preserve):~%~A~%~%~]Recent turns:~%~{~A~%~}~@[~%~A~%~]"
                        rebase-p
                        (if (plusp (length previous)) previous "(none)")
                        (when (plusp (length pinned)) pinned)
@@ -469,8 +475,9 @@ Preserves pinned operator constraints and records a projection (and summary tree
                                          (enchiridion.memory.store:turn-row-role row)
                                          (shorten (enchiridion.memory.store:turn-row-body row)
                                                   +recent-turn-limit+)))
-                               ;; RECENT-TURNS is newest first; reverse to chronological order.
-                               (reverse recent))))
+                               chronological)
+                       (when unanswered-p
+                         "[Note: the latest user message above has no recorded assistant reply.]")))
          (session (make-session :agent agent)))
     (when (and (plusp (length pinned))
                (not (string= pinned (or existing-constraints ""))))
@@ -954,8 +961,9 @@ and a matching channel exists on SUPERVISOR, else NIL."
                   (persist-turn store
                                 (enchiridion.supervisor:supervisor-session supervisor)
                                 "assistant" scrubbed
+                                :name "proactive"
                                 :channel channel-key
-                                :final-p t))
+                                :final-p nil))
                 (enchiridion.log:log-info :sleep "sent proactive message via ~A (~D chars)"
                                           channel-name (length scrubbed))
                 "Sent to operator.")))))))

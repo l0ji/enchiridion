@@ -410,16 +410,18 @@
       (ignore-errors (enchiridion.llm::acp-handle-incoming-request conn msg))
       (ok (member "run_command" (enchiridion.llm::acp-prompt-run-denied-permissions run)
                   :test #'string=))))
-  (testing "build-acp-prompt-blocks includes image parts from earlier messages in a trailing user burst"
+  (testing "build-acp-prompt-blocks includes image parts from burst and recalled history user messages"
     (let* ((conn (enchiridion.llm:acp-backend))
            (img (make-instance 'enchiridion.media::part
                                :kind :image :mime "image/png" :name "shot.png"
                                :bytes (make-array 4 :element-type '(unsigned-byte 8)
                                                     :initial-contents '(137 80 78 71))))
-           (msgs (list (enchiridion.llm:assistant-message "earlier")
+           (msgs (list (enchiridion.llm:user-message "earlier turn" :parts (list img))
+                       (enchiridion.llm:assistant-message "earlier reply")
                        (enchiridion.llm:user-message "look at this" :parts (list img))
                        (enchiridion.llm:user-message "follow-up line"))))
       (setf (enchiridion.llm::acp-connection-supports-image-p conn) t)
       (let ((blocks (enchiridion.llm::build-acp-prompt-blocks conn msgs nil)))
-        (ok (= 2 (length blocks)))
-        (ok (string= "image" (gethash "type" (aref blocks 1))))))))
+        (ok (= 3 (length blocks)))
+        (ok (string= "image" (gethash "type" (aref blocks 1))))
+        (ok (string= "image" (gethash "type" (aref blocks 2))))))))

@@ -335,8 +335,8 @@ Rejects control characters and queries with no alphanumeric terms."
 
 ;;;; Opening and closing.
 
-(defparameter +schema-version+ 15
-  "Current schema version stored in PRAGMA user_version (v15: belief status, retraction, and summary tree).
+(defparameter +schema-version+ 16
+  "Current schema version stored in PRAGMA user_version (v16: episode deletion audit log).
 Bumped whenever an existing table, column, or FTS tokenizer changes so OPEN-STORE
 runs the idempotent schema/column/index migration path.")
 

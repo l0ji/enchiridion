@@ -1432,6 +1432,8 @@ messages coalesced with TEXT into this turn."
            (completion nil)
            (tool-message nil)
            (silent-p nil)
+           (answered-p nil)
+           (turn-error-detail nil)
            (capture-pending t)
            (turn-started (get-internal-real-time))
            (spend-before (spend-count agent))
@@ -1451,7 +1453,9 @@ messages coalesced with TEXT into this turn."
       (when (and store (not (eq channel :sleep)))
         (ignore-errors (enchiridion.memory.store:mark-proactive-answered store))
         (ignore-errors (mark-proactive-fallback-answered store)))
-      (loop
+      (unwind-protect
+           (handler-case
+               (loop
         (block round
           (when (and (plusp rounds) cancel-p (funcall cancel-p))
             (enchiridion.log:log-info :kernel "turn cancelled at round ~D (channel=~(~A~))"
@@ -1490,24 +1494,39 @@ messages coalesced with TEXT into this turn."
                         (enchiridion.errors:turn-cancelled (c) (error c))
                         (enchiridion.errors:budget-exceeded (c) (error c))
                         (error (condition)
-                          (enchiridion.log:log-warn
-                           :kernel "post-tool round ~D failed (~A); attempting text-only wrap-up"
-                           rounds (enchiridion.errors:condition-report-line condition))
-                          (handler-case
-                              (complete-with-tools
-                               backend
-                               (append request
-                                       (list (enchiridion.llm:user-message
-                                              (format nil "A model round failed (~A). Answer the user directly in your own words using what you already have, and mention what failed if relevant, without calling more tools."
-                                                      (enchiridion.llm.secrets:scrub
-                                                       (enchiridion.errors:condition-report-line condition))))))
-                               model nil)
-                            (error ()
-                              (if (and (stringp last-words) (plusp (length last-words)))
-                                  (enchiridion.llm::%make-completion
-                                   :text last-words :model (enchiridion.llm:model-spec-label model)
-                                   :stop-reason "stop")
-                                  (error condition))))))
+                          (let ((detail (enchiridion.llm.secrets:scrub
+                                         (enchiridion.errors:condition-report-line condition))))
+                            (enchiridion.log:log-warn
+                             :kernel "post-tool round ~D failed (~A); retrying once with tools"
+                             rounds detail)
+                            (persist-turn store session "tool"
+                                          (format nil "Model round ~D failed: ~A" rounds detail)
+                                          :name "harness-error"
+                                          :channel channel)
+                            (handler-case
+                                (complete-with-tools backend request model tools)
+                              (enchiridion.errors:turn-cancelled (c) (error c))
+                              (enchiridion.errors:budget-exceeded (c) (error c))
+                              (error (retry-condition)
+                                (let ((retry-detail (enchiridion.llm.secrets:scrub
+                                                     (enchiridion.errors:condition-report-line retry-condition))))
+                                  (enchiridion.log:log-warn
+                                   :kernel "post-tool retry ~D failed (~A); attempting text-only wrap-up"
+                                   rounds retry-detail)
+                                  (handler-case
+                                      (complete-with-tools
+                                       backend
+                                       (append request
+                                               (list (enchiridion.llm:user-message
+                                                      (format nil "A model round failed (~A). Answer the user directly in your own words using what you already have, and mention what failed if relevant, without calling more tools."
+                                                              retry-detail))))
+                                       model nil)
+                                    (error ()
+                                      (if (and (stringp last-words) (plusp (length last-words)))
+                                          (enchiridion.llm::%make-completion
+                                           :text last-words :model (enchiridion.llm:model-spec-label model)
+                                           :stop-reason "stop")
+                                          (error retry-condition))))))))))
                       (complete-with-tools backend request model tools))))
           (let ((reply-text (enchiridion.llm:completion-text completion))
                 (calls (enchiridion.llm:completion-tool-calls completion)))
@@ -1613,6 +1632,8 @@ messages coalesced with TEXT into this turn."
                                                      continue-prompt)))))
                       (return-from round))
                     (progn
+                      (when (or silent-p (not (blank-text-p text)))
+                        (setf answered-p t))
                       (setf completion final)
                       (return)))))
             (persist-turn store session "assistant" text
@@ -1717,6 +1738,18 @@ messages coalesced with TEXT into this turn."
                                                result)
                                            (enchiridion.llm:tool-call-id call)
                                            :parts tool-parts)))))))))))
+             (error (condition)
+               (setf turn-error-detail
+                     (enchiridion.llm.secrets:scrub
+                      (enchiridion.errors:condition-report-line condition)))
+               (error condition)))
+        (when (and store (not (eq channel :sleep)) (not answered-p))
+          (persist-turn store session "tool"
+                        (if turn-error-detail
+                            (format nil "Turn aborted without a reply: ~A" turn-error-detail)
+                            "Turn finished with an empty reply; no message was sent to the user.")
+                        :name "turn-error"
+                        :channel channel)))
       (incf (agent-turn agent))
       (commit-agent-turn agent channel)
       (let ((summary (spend-summary (spend-since agent spend-before)))

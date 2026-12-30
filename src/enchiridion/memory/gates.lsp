@@ -239,7 +239,13 @@ fall back to the last assistant episode after the turn's last tool result."
               OVER (PARTITION BY e.session ORDER BY e.id
                     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS turn_key
        FROM episodes e
-      WHERE e.role <> 'memory' AND e.channel <> 'sleep'),
+      WHERE e.role <> 'memory' AND e.channel <> 'sleep'
+        AND NOT (e.role = 'assistant'
+                 AND (e.name = 'proactive'
+                      OR EXISTS (SELECT 1 FROM proactive_sends p
+                                  WHERE p.channel = e.channel
+                                    AND p.body = e.body
+                                    AND ABS(p.ts - e.ts) <= 60)))),
    turn_facts AS (
      SELECT turn_key,
             MAX(CASE WHEN role = 'assistant' AND final_p = 1 THEN id END) AS exact_id,

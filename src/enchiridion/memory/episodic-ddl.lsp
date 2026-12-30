@@ -14,7 +14,7 @@ DROP-STORE drops these before the tables they read.")
   '("sim_attempts" "sim_problems"
     "derivation_cache" "generation_checks" "generation_derivations" "conflict_resolutions"
     "conflicts" "assertions_fts" "assertions" "change_events" "summaries" "procedures"
-    "schemas" "canary_proposals" "episodes_fts" "episode_vectors" "episodes" "cue_index" "activation" "links"
+    "schemas" "canary_proposals" "episodes_fts" "episode_vectors" "episode_deletions" "episodes" "cue_index" "activation" "links"
     "retrievals" "calibration" "canary" "gate_log" "change_proposals"
     "projections" "t2_preflight_retry" "memory_state" "generations")
   "Tables dropped by DROP-STORE in dependency order (virtual tables before
@@ -103,6 +103,20 @@ content tables, children before parents, because foreign keys are enabled).")
    ;; Cascade episode deletion to activation rows.
    "CREATE TRIGGER IF NOT EXISTS episodes_activation_ad AFTER DELETE ON episodes BEGIN
       DELETE FROM activation WHERE kind = 'episode' AND id = old.id;
+    END"
+   ;; Audit log for any episode deletion (session purge, memory removal, or SQL).
+   "CREATE TABLE IF NOT EXISTS episode_deletions (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      episode_id  INTEGER NOT NULL,
+      session     TEXT    NOT NULL DEFAULT '',
+      role        TEXT    NOT NULL DEFAULT '',
+      name        TEXT    NOT NULL DEFAULT '',
+      channel     TEXT    NOT NULL DEFAULT '',
+      deleted_ts  INTEGER NOT NULL)"
+   "CREATE TRIGGER IF NOT EXISTS episodes_delete_log AFTER DELETE ON episodes BEGIN
+      INSERT INTO episode_deletions (episode_id, session, role, name, channel, deleted_ts)
+        VALUES (old.id, old.session, old.role, old.name, old.channel,
+                CAST(strftime('%s', 'now') AS INTEGER) + 2208988800);
     END"
    ;; Dense vector cache per (episode, model, dims). VEC holds unit-length packed
    ;; little-endian float32 (dot product = cosine); cascades on episode deletion.

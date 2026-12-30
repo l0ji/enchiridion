@@ -596,25 +596,65 @@
                        (enchiridion.llm:message-content third-tool-msg)))))
     (enchiridion.tools:clear-registry)))
 
-(deftest post-tool-backend-failure-falls-back-to-text-wrapup ()
+(deftest post-tool-backend-failure-retries-once-then-falls-back-to-text-wrapup ()
   (enchiridion.tools:clear-registry)
-  (unwind-protect
-       (progn
-         (enchiridion.tools:register-tool
-          (enchiridion.tools:make-tool
-           :name "ping"
-           :description "Return pong."
-           :schema '(:object :properties ())
-           :handler (lambda (arguments) (declare (ignore arguments)) "pong")))
-         (let* ((backend (make-scripted-backend
-                          :replies (list (completion "checking now" :tool-calls
-                                                     (list (call "c1" "ping" "{}")))
-                                         (lambda ()
-                                           (error 'enchiridion.errors:transport-error
-                                                  :detail "tool follow-up failed"))
-                                         (completion "recovered answer"))))
-                (agent (test-agent backend))
-                (result (enchiridion.kernel:run-turn agent "go")))
-           (ok (string= "recovered answer" (enchiridion.llm:completion-text result)))
-           (ok (null (first (scripted-backend-tools-seen backend))))))
-    (enchiridion.tools:clear-registry)))
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-post-tool-~D/" (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (store (enchiridion.memory.store:open-store
+                 :path (merge-pathnames "memory.db" directory))))
+    (unwind-protect
+         (progn
+           (enchiridion.tools:register-tool
+            (enchiridion.tools:make-tool
+             :name "ping"
+             :description "Return pong."
+             :schema '(:object :properties ())
+             :handler (lambda (arguments) (declare (ignore arguments)) "pong")))
+           (testing "a single transient post-tool failure retries once with tools intact"
+             (let* ((backend (make-scripted-backend
+                              :replies (list (completion "checking now" :tool-calls
+                                                         (list (call "c1" "ping" "{}")))
+                                             (lambda ()
+                                               (error 'enchiridion.errors:transport-error
+                                                      :detail "transient hiccup"))
+                                             (completion "recovered with tools"))))
+                    (agent (test-agent backend))
+                    (result (enchiridion.kernel:run-turn agent "go" :store store)))
+               (ok (string= "recovered with tools" (enchiridion.llm:completion-text result)))
+               (ok (not (null (first (scripted-backend-tools-seen backend)))))))
+           (testing "a persistent post-tool failure falls back to text-only wrap-up and logs harness-error"
+             (let* ((backend (make-scripted-backend
+                              :replies (list (completion "checking now" :tool-calls
+                                                         (list (call "c1" "ping" "{}")))
+                                             (lambda ()
+                                               (error 'enchiridion.errors:transport-error
+                                                      :detail "tool follow-up failed"))
+                                             (lambda ()
+                                               (error 'enchiridion.errors:transport-error
+                                                      :detail "retry also failed"))
+                                             (completion "recovered answer"))))
+                    (agent (test-agent backend))
+                    (result (enchiridion.kernel:run-turn agent "go" :store store)))
+               (ok (string= "recovered answer" (enchiridion.llm:completion-text result)))
+               (ok (null (first (scripted-backend-tools-seen backend))))
+               (let ((rows (enchiridion.memory.store::query-rows
+                            store "SELECT name, body FROM episodes WHERE name = 'harness-error'")))
+                 (ok (>= (length rows) 2)))))
+           (testing "an aborted turn records a turn-error episode in store"
+             (let* ((backend (make-scripted-backend
+                              :replies (list (lambda ()
+                                               (error 'enchiridion.errors:transport-error
+                                                      :detail "backend crashed")))))
+                    (agent (test-agent backend)))
+               (ok (handler-case (progn (enchiridion.kernel:run-turn agent "hello" :store store) nil)
+                     (enchiridion.errors:transport-error () t)))
+               (let ((rows (enchiridion.memory.store::query-rows
+                            store "SELECT name, body FROM episodes WHERE name = 'turn-error'")))
+                 (ok (= 1 (length rows)))
+                 (ok (search "Turn aborted without a reply:" (getf (first rows) :body)))
+                 (ok (search "transport failed" (string-downcase (getf (first rows) :body))))))))
+      (enchiridion.tools:clear-registry)
+      (enchiridion.memory.store:close-store store)
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))

@@ -659,13 +659,9 @@ Unknown permission requests are denied by default."
       (setf (gethash "type" tb) "text"
             (gethash "text" tb) text)
       (push tb blocks))
-    ;; Attach binary media parts from all trailing consecutive user messages when supported.
-    (let ((trailing-users '()))
-      (dolist (m (reverse messages))
-        (if (string= (message-role m) "user")
-            (push m trailing-users)
-            (when trailing-users (return))))
-      (dolist (user-msg trailing-users)
+    ;; Attach binary media parts from user messages in MESSAGES (delta or recalled history).
+    (dolist (user-msg messages)
+      (when (string= (message-role user-msg) "user")
         (dolist (part (message-parts user-msg))
           (case (enchiridion.media:part-kind part)
             (:image

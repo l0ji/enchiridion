@@ -1872,3 +1872,25 @@ for them, so a pass reaches its build."
            store :now now :row-caps '(("links" . 0) ("generation_checks" . 0)))
           (ok (= 1 (rows "links")))
           (ok (= 2 (rows "generation_checks"))))))))
+
+(deftest compact-session-flags-unanswered-trailing-user-message ()
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-compact-unans-~D/" (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname (enchiridion.compat:temp-directory)))))
+         (store (enchiridion.memory.store:open-store
+                 :path (merge-pathnames "memory.db" directory))))
+    (unwind-protect
+         (let* ((backend (make-counting-backend
+                          :reply "Summary: operator asked a question that went unanswered."))
+                (agent (enchiridion.kernel:make-agent :backend backend :tools-p nil)))
+           (enchiridion.memory.store:record-turn
+            store :session "s1" :role "user" :body "first question" :channel :fluxer)
+           (enchiridion.memory.store:record-turn
+            store :session "s1" :role "assistant" :body "first reply" :channel :fluxer :final-p t)
+           (enchiridion.memory.store:record-turn
+            store :session "s1" :role "user" :body "unanswered ask" :channel :fluxer)
+           (enchiridion.kernel::compact-session agent store)
+           (ok (search "no recorded assistant reply" (counting-backend-last-prompt backend))))
+      (ignore-errors (enchiridion.memory.store:close-store store))
+      (ignore-errors (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))

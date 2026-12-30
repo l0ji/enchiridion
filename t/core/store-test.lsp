@@ -1046,3 +1046,57 @@ itself is what proves the trigger ran."
                              (enchiridion.memory.store:latest-operator-session-id store))))
              (enchiridion.memory.store:close-store store)))
       (ignore-errors (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))
+
+(deftest episode-deletion-trigger-records-audit-row ()
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-del-audit-~D/" (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (db (merge-pathnames "memory.db" directory)))
+    (unwind-protect
+         (let ((store (enchiridion.memory.store:open-store :path db)))
+           (unwind-protect
+                (let ((mem-id (enchiridion.memory.store:save-memory store "note-x" "keep me")))
+                  (enchiridion.memory.store:exec store "DELETE FROM episodes WHERE id = ?" (list mem-id))
+                  (let ((rows (enchiridion.memory.store:query-rows
+                               store "SELECT episode_id, role, name FROM episode_deletions WHERE episode_id = ?"
+                               (list mem-id))))
+                    (ok (= 1 (length rows)))
+                    (ok (equal "memory" (enchiridion.memory.store:field (first rows) "role")))
+                    (ok (equal "note-x" (enchiridion.memory.store:field (first rows) "name")))))
+             (enchiridion.memory.store:close-store store)))
+      (ignore-errors (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))
+
+(deftest proactive-assistant-turns-do-not-overwrite-prior-utility-pair ()
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-proactive-pair-~D/" (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (db (merge-pathnames "memory.db" directory)))
+    (unwind-protect
+         (let ((store (enchiridion.memory.store:open-store :path db)))
+           (unwind-protect
+                (let* ((u (enchiridion.memory.store:record-turn
+                           store :session "s1" :role "user" :body "question" :channel :fluxer))
+                       (a (enchiridion.memory.store:record-turn
+                           store :session "s1" :role "assistant" :body "real answer"
+                           :channel :fluxer :final-p t))
+                       (ts (get-universal-time)))
+                  ;; New-style tagged proactive ping.
+                  (enchiridion.memory.store:record-turn
+                   store :session "s1" :role "assistant" :body "ping 1"
+                   :name "proactive" :channel :fluxer :final-p nil :ts ts)
+                  ;; Legacy untagged proactive ping matched via proactive_sends.
+                  (enchiridion.memory.store:record-proactive-send
+                   store "fluxer" "dm1" "legacy ping" :message-id "m1" :ts ts)
+                  (enchiridion.memory.store:record-turn
+                   store :session "s1" :role "assistant" :body "legacy ping"
+                   :channel :fluxer :final-p t :ts ts)
+                  (let* ((tasks (enchiridion.memory:utility-tasks store :limit 10))
+                         (pair (find (enchiridion.memory.store:turn-row-id u) tasks
+                                     :key (lambda (row) (getf row :cue-episode)))))
+                    (ok pair)
+                    (ok (= (enchiridion.memory.store:turn-row-id a)
+                           (getf pair :expect-episode)))))
+             (enchiridion.memory.store:close-store store)))
+      (ignore-errors (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))

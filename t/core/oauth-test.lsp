@@ -75,3 +75,103 @@
              (enchiridion.llm:oauth-logout :openai-chatgpt)
              (ng (enchiridion.llm:oauth-token-present-p :openai-chatgpt)))
         (ignore-errors (delete-file tmp-path))))))
+
+(deftest oauth-per-provider-locks-do-not-block-unrelated-providers
+  (testing "a slow network refresh for provider A does not block cached token access for provider B"
+    (let* ((tmp-path (merge-pathnames
+                      (format nil "oauth-lock-test-~D.json" (random 1000000))
+                      (uiop:ensure-directory-pathname (enchiridion.compat:temp-directory))))
+           (enchiridion.llm:*oauth-store-path* tmp-path)
+           (enchiridion.llm:*oauth-token-cache* (make-hash-table :test #'eq))
+           (enchiridion.llm::*oauth-provider-locks* (make-hash-table :test #'eq))
+           (enchiridion.llm:*oauth-clock* (lambda () 5000))
+           (in-refresh (bordeaux-threads:make-semaphore :name "oauth-in-refresh"))
+           (release-refresh (bordeaux-threads:make-semaphore :name "oauth-release-refresh"))
+           (refresh-calls 0)
+           (enchiridion.llm::*http-post-function*
+             (lambda (req)
+               (declare (ignore req))
+               (incf refresh-calls)
+               (bordeaux-threads:signal-semaphore in-refresh)
+               (bordeaux-threads:wait-on-semaphore release-refresh :timeout 5)
+               "{\"access_token\":\"refreshed-a\",\"refresh_token\":\"ra2\",\"expires_in\":3600}")))
+      (enchiridion.llm:register-oauth-provider
+       :test-oauth-a
+       :name "Test OAuth A"
+       :token-url "https://example.invalid/token-a"
+       :client-id "cid-a")
+      (enchiridion.llm:register-oauth-provider
+       :test-oauth-b
+       :name "Test OAuth B"
+       :token-url "https://example.invalid/token-b"
+       :client-id "cid-b")
+      (unwind-protect
+           (progn
+             (enchiridion.llm:oauth-save-token
+              :test-oauth-a
+              (list :access-token "expired-a" :refresh-token "ra1" :expires-at 4900))
+             (enchiridion.llm:oauth-save-token
+              :test-oauth-b
+              (list :access-token "fresh-b" :refresh-token "rb1" :expires-at 9000))
+             (let* ((a-result nil)
+                    (cache enchiridion.llm:*oauth-token-cache*)
+                    (plocks enchiridion.llm::*oauth-provider-locks*)
+                    (clock enchiridion.llm:*oauth-clock*)
+                    (post-fn enchiridion.llm::*http-post-function*)
+                    (a-thread (bordeaux-threads:make-thread
+                               (lambda ()
+                                 (let ((enchiridion.llm:*oauth-store-path* tmp-path)
+                                       (enchiridion.llm:*oauth-token-cache* cache)
+                                       (enchiridion.llm::*oauth-provider-locks* plocks)
+                                       (enchiridion.llm:*oauth-clock* clock)
+                                       (enchiridion.llm::*http-post-function* post-fn))
+                                   (setf a-result (enchiridion.llm:oauth-access-token :test-oauth-a))))
+                               :name "test-oauth-a-refresh")))
+               (ok (bordeaux-threads:wait-on-semaphore in-refresh :timeout 2))
+               ;; Provider B must return immediately while provider A is mid-refresh.
+               (ok (string= "fresh-b" (enchiridion.llm:oauth-access-token :test-oauth-b)))
+               (bordeaux-threads:signal-semaphore release-refresh)
+               (bordeaux-threads:join-thread a-thread)
+               (ok (string= "refreshed-a" a-result))
+               (ok (= 1 refresh-calls))))
+        (remhash :test-oauth-a enchiridion.llm::*oauth-providers*)
+        (remhash :test-oauth-b enchiridion.llm::*oauth-providers*)
+        (ignore-errors (delete-file tmp-path))))))
+
+(deftest oauth-login-handles-busy-port-and-validates-headless-paste
+  (testing "busy callback port falls back cleanly without raw socket error and reports actionable detail on EOF"
+    (let* ((tmp-path (merge-pathnames
+                      (format nil "oauth-busy-test-~D.json" (random 1000000))
+                      (uiop:ensure-directory-pathname (enchiridion.compat:temp-directory))))
+           (enchiridion.llm:*oauth-store-path* tmp-path)
+           (enchiridion.llm:*oauth-token-cache* (make-hash-table :test #'eq))
+           (enchiridion.llm::*oauth-acceptor-starter*
+             (lambda (acc)
+               (declare (ignore acc))
+               (error "Address already in use")))
+           (output nil)
+           (caught nil))
+      (enchiridion.llm:register-oauth-provider
+       :test-oauth-busy
+       :name "Test Busy"
+       :authorize-url "https://example.invalid/auth"
+       :token-url "https://example.invalid/token"
+       :client-id "cid-busy"
+       :redirect-uri "http://127.0.0.1:1455/auth/callback")
+      (unwind-protect
+           (progn
+             (setf output
+                   (with-output-to-string (*standard-output*)
+                     (with-input-from-string (*standard-input*
+                                              (format nil "not-a-callback~%http://127.0.0.1:1455/auth/callback?code=&state=bad~%"))
+                       (setf caught
+                             (handler-case
+                                 (progn (enchiridion.llm:oauth-login :test-oauth-busy :timeout-seconds 5) nil)
+                               (enchiridion.errors:backend-error (c) c))))))
+             (ok caught)
+             (ok (search "1455" (enchiridion.errors:error-detail caught)))
+             ;; Must never print "Sign-in complete!" when no valid authorization code was captured.
+             (ng (search "Sign-in complete!" output))
+             (ok (search "No authorization code found" output)))
+        (remhash :test-oauth-busy enchiridion.llm::*oauth-providers*)
+        (ignore-errors (delete-file tmp-path))))))

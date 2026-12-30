@@ -64,7 +64,25 @@
   "In-memory map of provider keyword -> token plist.")
 
 (defparameter *oauth-lock* (bordeaux-threads:make-lock "enchiridion-oauth")
-  "Lock serializing OAuth token store reads, writes, and refreshes.")
+  "Lock serializing OAuth token store reads, writes, and per-provider lock lookup.")
+
+(defparameter *oauth-provider-locks* (make-hash-table :test #'eq)
+  "Map from provider keyword id to per-provider single-flight refresh lock.")
+
+(defparameter *oauth-acceptor-starter* #'hunchentoot:start
+  "Function used to start the loopback OAuth callback acceptor. Bound in tests.")
+
+(defparameter *oauth-acceptor-stopper*
+  (lambda (acceptor) (hunchentoot:stop acceptor :soft t))
+  "Function used to stop the loopback OAuth callback acceptor. Bound in tests.")
+
+(defun oauth-provider-lock (provider-id)
+  "Return the per-provider refresh lock for PROVIDER-ID, creating it under *OAUTH-LOCK*."
+  (bordeaux-threads:with-lock-held (*oauth-lock*)
+    (or (gethash provider-id *oauth-provider-locks*)
+        (setf (gethash provider-id *oauth-provider-locks*)
+              (bordeaux-threads:make-lock
+               (format nil "enchiridion-oauth-~(~A~)" provider-id))))))
 
 (declaim (ftype (function () pathname) oauth-store-path))
 
@@ -356,62 +374,52 @@
                                 :fallback-client-id cid)))
 
 (defun oauth-access-token (provider-id &key (force-refresh nil))
-  "Return a valid Bearer access token for OAuth PROVIDER-ID, refreshing single-flight under lock."
+  "Return a valid Bearer access token for OAuth PROVIDER-ID, refreshing single-flight
+under PROVIDER-ID's per-provider lock without holding *OAUTH-LOCK* across network I/O."
   (let* ((spec (find-oauth-provider provider-id))
          (pid (if spec (oauth-provider-id spec) provider-id)))
     (unless spec
       (error 'enchiridion.errors:configuration-error
              :key :oauth-provider
              :detail (format nil "Unknown OAuth provider ~S." provider-id)))
-    (bordeaux-threads:with-lock-held (*oauth-lock*)
-      (let* ((now (funcall *oauth-clock*))
-             (entry (or (gethash pid *oauth-token-cache*)
-                        (let* ((table (read-oauth-store-file))
-                               (loaded (gethash pid table)))
-                          (when loaded
-                            (setf (gethash pid *oauth-token-cache*) loaded))
-                          loaded))))
-        (unless entry
-          (error 'enchiridion.errors:configuration-error
-                 :key :oauth
-                 :detail (format nil "Not signed in to ~A (~(~A~)). Run `enchiridion auth login ~(~A~)`."
-                                 (oauth-provider-name spec) pid pid)))
-        (let ((expires-at (getf entry :expires-at))
-              (access (getf entry :access-token))
-              (refresh (getf entry :refresh-token)))
-          (if (and (not force-refresh)
-                   (stringp access) (plusp (length access))
-                   (or (null expires-at)
-                       (< (+ now *oauth-safety-margin*) expires-at)))
-              access
-              (if (and (stringp refresh) (plusp (length refresh)))
-                  (handler-case
-                      (let* ((updated (oauth-refresh-token
-                                       spec refresh :client-id (getf entry :client-id)))
-                             (table (read-oauth-store-file)))
-                        (setf (gethash pid table) updated
-                              (gethash pid *oauth-token-cache*) updated)
-                        (scrub-register-token-entry pid updated)
-                        (write-oauth-store-file table)
-                        (getf updated :access-token))
-                    (enchiridion.errors:transport-error (err)
-                      ;; On invalid_grant, clear stale tokens while keeping issued client_id.
-                      (when (search "invalid_grant" (string-downcase (princ-to-string err)))
-                        (let* ((kept (list :client-id (getf entry :client-id)))
-                               (table (read-oauth-store-file)))
-                          (setf (gethash pid table) kept
-                                (gethash pid *oauth-token-cache*) kept)
-                          (ignore-errors (write-oauth-store-file table))))
-                      (error 'enchiridion.errors:configuration-error
-                             :key :oauth
-                             :detail (format nil "OAuth refresh for ~A failed (~A). Run `enchiridion auth login ~(~A~)`."
-                                             (oauth-provider-name spec)
-                                             (enchiridion.errors:condition-report-line err)
-                                             pid))))
-                  (error 'enchiridion.errors:configuration-error
-                         :key :oauth
-                         :detail (format nil "OAuth token for ~A expired and has no refresh token. Run `enchiridion auth login ~(~A~)`."
-                                         (oauth-provider-name spec) pid)))))))))
+    (let ((plock (oauth-provider-lock pid)))
+      (bordeaux-threads:with-lock-held (plock)
+        (let* ((now (funcall *oauth-clock*))
+               (entry (oauth-load-token pid)))
+          (unless entry
+            (error 'enchiridion.errors:configuration-error
+                   :key :oauth
+                   :detail (format nil "Not signed in to ~A (~(~A~)). Run `enchiridion auth login ~(~A~)`."
+                                   (oauth-provider-name spec) pid pid)))
+          (let ((expires-at (getf entry :expires-at))
+                (access (getf entry :access-token))
+                (refresh (getf entry :refresh-token)))
+            (if (and (not force-refresh)
+                     (stringp access) (plusp (length access))
+                     (or (null expires-at)
+                         (< (+ now *oauth-safety-margin*) expires-at)))
+                access
+                (if (and (stringp refresh) (plusp (length refresh)))
+                    (handler-case
+                        (let ((updated (oauth-refresh-token
+                                        spec refresh :client-id (getf entry :client-id))))
+                          (oauth-save-token pid updated)
+                          (getf updated :access-token))
+                      (enchiridion.errors:transport-error (err)
+                        ;; On invalid_grant, clear stale tokens while keeping issued client_id.
+                        (when (search "invalid_grant" (string-downcase (princ-to-string err)))
+                          (ignore-errors
+                            (oauth-save-token pid (list :client-id (getf entry :client-id)))))
+                        (error 'enchiridion.errors:configuration-error
+                               :key :oauth
+                               :detail (format nil "OAuth refresh for ~A failed (~A). Run `enchiridion auth login ~(~A~)`."
+                                               (oauth-provider-name spec)
+                                               (enchiridion.errors:condition-report-line err)
+                                               pid))))
+                    (error 'enchiridion.errors:configuration-error
+                           :key :oauth
+                           :detail (format nil "OAuth token for ~A expired and has no refresh token. Run `enchiridion auth login ~(~A~)`."
+                                           (oauth-provider-name spec) pid))))))))))
 
 (defun oauth-token-present-p (provider-id)
   "Return T when PROVIDER-ID has stored OAuth credentials (or external CLI readiness)."
@@ -443,6 +451,13 @@
 
 ;;;; Interactive PKCE loopback login flow.
 
+(defclass oauth-callback-acceptor (hunchentoot:acceptor)
+  ((handler :initarg :handler :reader oauth-callback-acceptor-handler)))
+
+(defmethod hunchentoot:acceptor-dispatch-request ((acceptor oauth-callback-acceptor) request)
+  (declare (ignore request))
+  (funcall (oauth-callback-acceptor-handler acceptor)))
+
 (defun parse-redirect-port-and-path (redirect-uri)
   "Return (VALUES HOST PORT PATH) from REDIRECT-URI."
   (let* ((uri (quri:uri redirect-uri))
@@ -451,15 +466,27 @@
          (path (or (quri:uri-path uri) "/auth/callback")))
     (values host port path)))
 
+(defun non-empty-oauth-param (value)
+  "Return VALUE if it is a non-empty string, else NIL."
+  (when (and (stringp value) (plusp (length value)))
+    value))
+
 (defun extract-callback-code-and-state (callback-url)
-  "Extract (VALUES CODE STATE ERROR-TEXT CLIENT-ID) from a callback URL query string."
-  (let* ((uri (quri:uri callback-url))
-         (params (quri:uri-query-params uri)))
-    (values (cdr (assoc "code" params :test #'string=))
-            (cdr (assoc "state" params :test #'string=))
-            (or (cdr (assoc "error_description" params :test #'string=))
-                (cdr (assoc "error" params :test #'string=)))
-            (cdr (assoc "client_id" params :test #'string=)))))
+  "Extract (VALUES CODE STATE ERROR-TEXT CLIENT-ID) from a callback URL or query string."
+  (let* ((normalized (cond
+                       ((not (stringp callback-url)) "")
+                       ((or (search "://" callback-url) (position #\? callback-url))
+                        callback-url)
+                       ((position #\= callback-url)
+                        (concatenate 'string "http://127.0.0.1/callback?" callback-url))
+                       (t callback-url)))
+         (uri (handler-case (quri:uri normalized) (error () nil)))
+         (params (and uri (quri:uri-query-params uri))))
+    (values (non-empty-oauth-param (cdr (assoc "code" params :test #'string=)))
+            (non-empty-oauth-param (cdr (assoc "state" params :test #'string=)))
+            (or (non-empty-oauth-param (cdr (assoc "error_description" params :test #'string=)))
+                (non-empty-oauth-param (cdr (assoc "error" params :test #'string=))))
+            (non-empty-oauth-param (cdr (assoc "client_id" params :test #'string=))))))
 
 (defun oauth-login (provider-id &key (timeout-seconds 300) manual-callback-url)
   "Run the interactive login flow for OAuth PROVIDER-ID and persist the token."
@@ -498,7 +525,7 @@
                  (extract-callback-code-and-state manual-callback-url)
                (when cb-err
                  (error 'enchiridion.errors:backend-error :backend "oauth" :detail cb-err))
-               (unless (and code (string= state (or cb-state "")))
+               (unless (and (non-empty-oauth-param code) (string= state (or cb-state "")))
                  (error 'enchiridion.errors:backend-error
                         :backend "oauth" :detail "Callback URL missing code or state mismatch."))
                (return-from oauth-login
@@ -511,78 +538,125 @@
              (let* ((lock (bordeaux-threads:make-lock "oauth-callback"))
                     (cv (bordeaux-threads:make-condition-variable :name "oauth-callback-cv"))
                     (result nil)
-                    (acceptor (make-instance 'hunchentoot:acceptor
-                                             :address host
-                                             :port port
-                                             :access-log-destination nil
-                                             :message-log-destination nil)))
+                    (acceptor-started-p nil)
+                    (bind-error nil)
+                    (stdin-eof-p nil)
+                    (acceptor nil))
                (flet ((handle-request ()
                         (let ((script (hunchentoot:script-name*)))
                           (if (string= script cb-path)
-                              (let ((code (hunchentoot:get-parameter "code"))
-                                    (cb-state (hunchentoot:get-parameter "state"))
-                                    (cb-cid (hunchentoot:get-parameter "client_id"))
-                                    (cb-err (or (hunchentoot:get-parameter "error_description")
-                                                (hunchentoot:get-parameter "error"))))
+                              (let ((code (non-empty-oauth-param (hunchentoot:get-parameter "code")))
+                                    (cb-state (non-empty-oauth-param (hunchentoot:get-parameter "state")))
+                                    (cb-cid (non-empty-oauth-param (hunchentoot:get-parameter "client_id")))
+                                    (cb-err (or (non-empty-oauth-param (hunchentoot:get-parameter "error_description"))
+                                                (non-empty-oauth-param (hunchentoot:get-parameter "error")))))
                                 (setf (hunchentoot:content-type*) "text/plain; charset=utf-8")
-                                (if (not (and (stringp cb-state) (string= state cb-state)))
-                                    (progn
-                                      (setf (hunchentoot:return-code*) 400)
-                                      "Invalid state parameter.")
-                                    (progn
-                                      (bordeaux-threads:with-lock-held (lock)
-                                        (unless result
-                                          (setf result (list :code code :state cb-state
-                                                             :client-id cb-cid :error cb-err))
-                                          (bordeaux-threads:condition-notify cv)))
-                                      (if cb-err
-                                          (format nil "Sign-in failed: ~A~%You can close this tab." cb-err)
-                                          "Sign-in complete! You can close this tab and return to enchiridion."))))
+                                (cond
+                                  ((not (and cb-state (string= state cb-state)))
+                                   (setf (hunchentoot:return-code*) 400)
+                                   "Invalid state parameter.")
+                                  ((and (null code) (null cb-err))
+                                   (setf (hunchentoot:return-code*) 400)
+                                   "Sign-in failed: missing authorization code.")
+                                  (t
+                                   (bordeaux-threads:with-lock-held (lock)
+                                     (unless result
+                                       (setf result (list :code code :state cb-state
+                                                          :client-id cb-cid :error cb-err))
+                                       (bordeaux-threads:condition-notify cv)))
+                                   (if cb-err
+                                       (format nil "Sign-in failed: ~A~%You can close this tab." cb-err)
+                                       "Sign-in complete! You can close this tab and return to enchiridion."))))
                               (progn
                                 (setf (hunchentoot:return-code*) 404)
                                 "Not found")))))
-                 (let ((hunchentoot:*dispatch-table* (list (lambda (req)
-                                                             (declare (ignore req))
-                                                             #'handle-request))))
-                   (hunchentoot:start acceptor)
+                 (setf acceptor (make-instance 'oauth-callback-acceptor
+                                               :handler #'handle-request
+                                               :address host
+                                               :port port
+                                               :access-log-destination nil
+                                               :message-log-destination nil))
+                 (progn
+                   (handler-case
+                       (progn
+                         (funcall *oauth-acceptor-starter* acceptor)
+                         (setf acceptor-started-p t))
+                     (error (err)
+                       (setf bind-error err)))
                    (unwind-protect
                         (progn
-                          (format t "~&Open this URL in your browser to sign in to ~A:~%~%  ~A~%~%Waiting up to ~Ds on ~A~%Or paste the redirected callback URL here and press Enter: "
-                                  (oauth-provider-name spec) auth-url timeout-seconds
-                                  (oauth-provider-redirect-uri spec))
+                          (if acceptor-started-p
+                              (format t "~&Open this URL in your browser to sign in to ~A:~%~%  ~A~%~%Waiting up to ~Ds on ~A~%Or paste the redirected callback URL here and press Enter: "
+                                      (oauth-provider-name spec) auth-url timeout-seconds
+                                      (oauth-provider-redirect-uri spec))
+                              (format t "~&Note: callback port ~A:~D is busy (~A).~%Using manual paste fallback. Open this URL in your browser to sign in to ~A:~%~%  ~A~%~%After authorizing, paste the redirected callback URL here and press Enter: "
+                                      host port bind-error
+                                      (oauth-provider-name spec) auth-url))
                           (finish-output)
-                          (let ((stdin *standard-input*))
+                          (let ((stdin *standard-input*)
+                                (stdout *standard-output*))
                             (bordeaux-threads:make-thread
                              (lambda ()
                                (handler-case
                                    (loop for line = (read-line stdin nil nil)
                                          while line
                                          for trimmed = (string-trim '(#\Space #\Tab #\Newline #\Return #\' #\") line)
-                                         when (or (search "code=" trimmed)
-                                                  (search "error=" trimmed))
+                                         when (plusp (length trimmed))
                                            do (multiple-value-bind (code cb-state cb-err cb-cid)
                                                   (extract-callback-code-and-state trimmed)
-                                                (bordeaux-threads:with-lock-held (lock)
-                                                  (unless result
-                                                    (setf result (list :code code :state cb-state
-                                                                       :client-id cb-cid :error cb-err))
-                                                    (bordeaux-threads:condition-notify cv))))
-                                              (return))
-                                 (error () nil)))
+                                                (cond
+                                                  (cb-err
+                                                   (bordeaux-threads:with-lock-held (lock)
+                                                     (unless result
+                                                       (setf result (list :code nil :state cb-state
+                                                                          :client-id cb-cid :error cb-err))
+                                                       (bordeaux-threads:condition-notify cv)))
+                                                   (return))
+                                                  ((and code (string= state (or cb-state "")))
+                                                   (bordeaux-threads:with-lock-held (lock)
+                                                     (unless result
+                                                       (setf result (list :code code :state cb-state
+                                                                          :client-id cb-cid :error nil))
+                                                       (bordeaux-threads:condition-notify cv)))
+                                                   (format stdout "~&Sign-in complete! Exchanging authorization code...~%")
+                                                   (finish-output stdout)
+                                                   (return))
+                                                  (code
+                                                   (format stdout "~&Callback state mismatch; paste the callback URL from this sign-in attempt: ")
+                                                   (finish-output stdout))
+                                                  (t
+                                                   (format stdout "~&No authorization code found; paste the full redirected callback URL (containing code=...): ")
+                                                   (finish-output stdout))))
+                                         finally
+                                            (bordeaux-threads:with-lock-held (lock)
+                                              (setf stdin-eof-p t)
+                                              (bordeaux-threads:condition-notify cv)))
+                                 (error ()
+                                   (bordeaux-threads:with-lock-held (lock)
+                                     (setf stdin-eof-p t)
+                                     (bordeaux-threads:condition-notify cv)))))
                              :name "oauth-stdin-callback"))
                           (let ((deadline (+ (get-universal-time) timeout-seconds)))
                             (bordeaux-threads:with-lock-held (lock)
-                              (loop until (or result (>= (get-universal-time) deadline))
+                              (loop until (or result
+                                              (and (not acceptor-started-p) stdin-eof-p)
+                                              (>= (get-universal-time) deadline))
                                     do (bordeaux-threads:condition-wait cv lock :timeout 1)))))
-                     (ignore-errors (hunchentoot:stop acceptor :soft t))))
+                     (when acceptor-started-p
+                       (ignore-errors (funcall *oauth-acceptor-stopper* acceptor)))))
                  (unless result
-                   (error 'enchiridion.errors:backend-error
-                          :backend "oauth"
-                          :detail (format nil "Timed out waiting for OAuth callback after ~Ds." timeout-seconds)))
+                   (if (not acceptor-started-p)
+                       (error 'enchiridion.errors:backend-error
+                              :backend "oauth"
+                              :detail (format nil "OAuth callback port ~A:~D is already in use (~A) and no valid callback URL was provided on stdin."
+                                              host port bind-error))
+                       (error 'enchiridion.errors:backend-error
+                              :backend "oauth"
+                              :detail (format nil "Timed out waiting for OAuth callback after ~Ds." timeout-seconds))))
                  (when (getf result :error)
                    (error 'enchiridion.errors:backend-error
                           :backend "oauth" :detail (getf result :error)))
-                 (unless (and (getf result :code)
+                 (unless (and (non-empty-oauth-param (getf result :code))
                               (string= state (or (getf result :state) "")))
                    (error 'enchiridion.errors:backend-error
                           :backend "oauth" :detail "OAuth callback state mismatch or missing code."))

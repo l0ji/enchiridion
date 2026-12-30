@@ -373,7 +373,7 @@ so rotating mid-turn across providers does not replay incompatible thinking blob
   "Execute COMPLETE with strict priority failover across resolved targets.
 Rotates on RATE-LIMIT-ERROR (including mid-turn), recording cooldowns per target."
   (let* ((candidates (router-candidates router model))
-         (now (funcall (router-backend-clock router)))
+         (clock (router-backend-clock router))
          (last-error nil)
          (earliest-until nil)
          (prev-provider (bordeaux-threads:with-lock-held ((router-backend-lock router))
@@ -384,6 +384,7 @@ Rotates on RATE-LIMIT-ERROR (including mid-turn), recording cooldowns per target
           for prov = (or (model-target-provider target)
                          (router-backend-default-provider-id router))
           for target-model = (model-target-model target)
+          for now = (funcall clock)
           do (multiple-value-bind (available-p until)
                  (router-target-available-p router target now)
                (if (not available-p)
@@ -397,84 +398,76 @@ Rotates on RATE-LIMIT-ERROR (including mid-turn), recording cooldowns per target
                           (req-messages (if (and prev-provider (not (eq prev-provider prov)))
                                             (strip-foreign-tool-reasoning messages)
                                             messages)))
-                     (handler-case
-                         (let* ((backend (router-resolve-provider-backend router prov))
-                                (*http-retries-override*
-                                  (if (and has-fallback-p (null *http-retries-override*))
-                                      0
-                                      *http-retries-override*))
-                                (*completion-reasoning-effort*
-                                  (or *completion-reasoning-effort*
-                                      (model-target-effort target)))
-                                (*completion-max-tokens*
-                                  (or *completion-max-tokens*
-                                      (model-target-max-tokens target)))
-                                (result (progn
-                                          (enchiridion.log:log-info
-                                           :llm "route -> ~A (tools=~D)"
-                                           (model-spec-label target) (length tools))
-                                          (complete backend req-messages
-                                                    :model target-model
-                                                    :tools tools
-                                                    :budget budget))))
-                           (enchiridion.log:log-info
-                            :llm "route ok: ~A stop=~A calls=~D in=~D out=~D chars=~D"
-                            (model-spec-label target)
-                            (completion-stop-reason result)
-                            (length (completion-tool-calls result))
-                            (completion-input-tokens result)
-                            (completion-output-tokens result)
-                            (length (completion-text result)))
-                           (bordeaux-threads:with-lock-held ((router-backend-lock router))
-                             (setf (router-backend-last-provider router) prov))
-                           (return-from complete result))
-                       (enchiridion.errors:rate-limit-error (err)
-                         (let* ((wait (or (enchiridion.errors:rate-limit-retry-after err)
-                                          (model-target-cooldown-seconds target)
-                                          (router-backend-default-cooldown-seconds router)))
-                                (until (router-record-cooldown router prov target-model wait)))
-                           (when (or (null earliest-until) (< until earliest-until))
-                             (setf earliest-until until))
-                           (setf last-error err)
-                           (enchiridion.log:log-warn
-                            :llm "model ~A hit usage/rate limit (~A); cooling down for ~Ds~:[ (no fallback left)~; and failing over~]"
-                            (model-spec-label target)
-                            (enchiridion.errors:condition-report-line err)
-                            (max 0 (- until now))
-                            has-fallback-p)))
-                       (enchiridion.errors:configuration-error (err)
-                         (unless has-fallback-p (error err))
-                         (setf last-error err)
-                         (router-record-cooldown router prov target-model
-                                                 (min 60 (router-backend-default-cooldown-seconds router)))
-                         (enchiridion.log:log-warn
-                          :llm "model ~A failed (~A); failing over to next target"
-                          (model-spec-label target)
-                          (enchiridion.errors:condition-report-line err)))
-                       (enchiridion.errors:transport-error (err)
-                         (unless has-fallback-p (error err))
-                         (setf last-error err)
-                         (router-record-cooldown router prov target-model
-                                                 (min 60 (router-backend-default-cooldown-seconds router)))
-                         (enchiridion.log:log-warn
-                          :llm "model ~A failed (~A); failing over to next target"
-                          (model-spec-label target)
-                          (enchiridion.errors:condition-report-line err)))
-                       (enchiridion.errors:backend-error (err)
-                         (unless has-fallback-p (error err))
-                         (setf last-error err)
-                         (router-record-cooldown router prov target-model
-                                                 (min 60 (router-backend-default-cooldown-seconds router)))
-                         (enchiridion.log:log-warn
-                          :llm "model ~A failed (~A); failing over to next target"
-                          (model-spec-label target)
-                          (enchiridion.errors:condition-report-line err))))))))
+                     (flet ((failover-or-rethrow (err)
+                              (let ((after (funcall clock)))
+                                (unless (some (lambda (cand)
+                                                (router-target-available-p router cand after))
+                                              remaining)
+                                  (error err)))
+                              (setf last-error err)
+                              (router-record-cooldown router prov target-model
+                                                      (min 60 (router-backend-default-cooldown-seconds router)))
+                              (enchiridion.log:log-warn
+                               :llm "model ~A failed (~A); failing over to next target"
+                               (model-spec-label target)
+                               (enchiridion.errors:condition-report-line err))))
+                       (handler-case
+                           (let* ((backend (router-resolve-provider-backend router prov))
+                                  (*http-retries-override*
+                                    (if (and has-fallback-p (null *http-retries-override*))
+                                        0
+                                        *http-retries-override*))
+                                  (*completion-reasoning-effort*
+                                    (or *completion-reasoning-effort*
+                                        (model-target-effort target)))
+                                  (*completion-max-tokens*
+                                    (or *completion-max-tokens*
+                                        (model-target-max-tokens target)))
+                                  (result (progn
+                                            (enchiridion.log:log-info
+                                             :llm "route -> ~A (tools=~D)"
+                                             (model-spec-label target) (length tools))
+                                            (complete backend req-messages
+                                                      :model target-model
+                                                      :tools tools
+                                                      :budget budget))))
+                             (enchiridion.log:log-info
+                              :llm "route ok: ~A stop=~A calls=~D in=~D out=~D chars=~D"
+                              (model-spec-label target)
+                              (completion-stop-reason result)
+                              (length (completion-tool-calls result))
+                              (completion-input-tokens result)
+                              (completion-output-tokens result)
+                              (length (completion-text result)))
+                             (bordeaux-threads:with-lock-held ((router-backend-lock router))
+                               (setf (router-backend-last-provider router) prov))
+                             (return-from complete result))
+                         (enchiridion.errors:rate-limit-error (err)
+                           (let* ((wait (or (enchiridion.errors:rate-limit-retry-after err)
+                                            (model-target-cooldown-seconds target)
+                                            (router-backend-default-cooldown-seconds router)))
+                                  (until (router-record-cooldown router prov target-model wait))
+                                  (after-now (funcall clock)))
+                             (when (or (null earliest-until) (< until earliest-until))
+                               (setf earliest-until until))
+                             (setf last-error err)
+                             (enchiridion.log:log-warn
+                              :llm "model ~A hit usage/rate limit (~A); cooling down for ~Ds~:[ (no fallback left)~; and failing over~]"
+                              (model-spec-label target)
+                              (enchiridion.errors:condition-report-line err)
+                              (max 0 (- until after-now))
+                              has-fallback-p)))
+                         (enchiridion.errors:configuration-error (err) (failover-or-rethrow err))
+                         (enchiridion.errors:transport-error (err) (failover-or-rethrow err))
+                         (enchiridion.errors:backend-error (err) (failover-or-rethrow err))))))))
     (if last-error
         (error last-error)
-        (error 'enchiridion.errors:rate-limit-error
-               :status 429
-               :quota-exhausted-p t
-               :retry-after (and earliest-until (max 1 (- earliest-until now)))
-               :detail (format nil "All configured models (~A) are currently in cooldown~@[ (earliest reset in ~Ds)~]."
-                               (model-spec-label candidates)
-                               (and earliest-until (max 1 (- earliest-until now))))))))
+        (let* ((now (funcall clock))
+               (remaining-wait (and earliest-until (max 1 (- earliest-until now)))))
+          (error 'enchiridion.errors:rate-limit-error
+                 :status 429
+                 :quota-exhausted-p t
+                 :retry-after remaining-wait
+                 :detail (format nil "All configured models (~A) are currently in cooldown~@[ (earliest reset in ~Ds)~]."
+                                 (model-spec-label candidates)
+                                 remaining-wait))))))

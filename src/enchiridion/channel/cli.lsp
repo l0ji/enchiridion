@@ -772,7 +772,40 @@ left off the slash, and the REPL says so instead of spending a turn on it."
   (stopping-p nil :type boolean)
   (stopped-p nil :type boolean)
   (reading-p nil :type boolean)           ; READ-LINE is waiting for input
+  (reader-thread nil :type t)             ; thread running RUN-REPL's READ-LINE loop
   (thread nil :type t))
+
+(defvar *repl-stop-catch-active* nil
+  "Bound to T while a REPL loop can unwind cleanly via THROW 'REPL-STOP.")
+
+(declaim (ftype (function ((or null repl-state)) boolean) repl-stopping-p))
+
+(defun repl-stopping-p (state)
+  "Return T when STATE has been asked to stop."
+  (and (not (null state))
+       (bordeaux-threads:with-lock-held ((repl-state-lock state))
+         (repl-state-stopping-p state))))
+
+(declaim (ftype (function (repl-state) null) request-repl-stop))
+
+(defun request-repl-stop (state)
+  "Mark STATE stopping, wake its worker, and interrupt any thread blocked on READ-LINE."
+  (let ((reader nil))
+    (bordeaux-threads:with-lock-held ((repl-state-lock state))
+      (setf (repl-state-stopping-p state) t)
+      (setf reader (repl-state-reader-thread state))
+      (bordeaux-threads:condition-notify (repl-state-ready state)))
+    (when (and reader
+               (not (eq reader (bordeaux-threads:current-thread)))
+               (bordeaux-threads:thread-alive-p reader))
+      #+sbcl
+      (ignore-errors
+        (sb-thread:interrupt-thread
+         reader
+         (lambda ()
+           (when (and *repl-stop-catch-active* (repl-stopping-p state))
+             (throw 'repl-stop :stopped)))))))
+  nil)
 
 (declaim (ftype (function (repl-state) boolean) repl-busy-p))
 
@@ -1152,9 +1185,13 @@ follow-up while a turn is open, and a later turn otherwise."
 (defun run-interactive-repl (input output responder &optional (state (make-repl-state)))
   "Run the REPL with RESPONDER on a worker thread. Return the result and worker."
   (bordeaux-threads:with-lock-held ((repl-state-lock state))
+    (when (repl-state-stopped-p state)
+      (setf (repl-state-stopping-p state) nil
+            (repl-state-stopped-p state) nil))
+    (when (repl-state-stopping-p state)
+      (return-from run-interactive-repl (values :stopped nil)))
     (setf (repl-state-responder state) responder
-          (repl-state-stopping-p state) nil
-          (repl-state-stopped-p state) nil))
+          (repl-state-reader-thread state) (bordeaux-threads:current-thread)))
   (let ((thread (bordeaux-threads:make-thread
                   (lambda ()
                     (let ((*standard-output* output))
@@ -1163,28 +1200,36 @@ follow-up while a turn is open, and a later turn otherwise."
     (setf (repl-state-thread state) thread)
     (unwind-protect
          (loop
+           (when (repl-stopping-p state)
+             (return (values :stopped thread)))
            (let ((result
-                   (catch 'repl-interrupt
-                     (enchiridion.compat:with-interrupt-handler
-                         ((lambda (condition)
-                            ;; Declining is a normal return: the search
-                            ;; continues to the entry point's handler, which
-                            ;; throws out of the process.
-                            (unless (enchiridion.compat:shutdown-interrupt-p
-                                     condition)
-                              (throw 'repl-interrupt :interrupted))))
-                       (unwind-protect
-                            (progn
-                              (set-repl-reading state t)
-                              (format output "~&~A" (repl-prompt state))
-                              (finish-output output)
-                              (let ((line (read-line input nil :eof)))
-                                (set-repl-reading state nil)
-                                (if (eq line :eof)
-                                    :eof
-                                    (evaluate-interactive-line state line))))
-                         (set-repl-reading state nil))))))
+                   (catch 'repl-stop
+                     (let ((*repl-stop-catch-active* t))
+                       (when (repl-stopping-p state)
+                         (throw 'repl-stop :stopped))
+                       (catch 'repl-interrupt
+                         (enchiridion.compat:with-interrupt-handler
+                             ((lambda (condition)
+                                ;; Declining is a normal return: the search
+                                ;; continues to the entry point's handler, which
+                                ;; throws out of the process.
+                                (unless (enchiridion.compat:shutdown-interrupt-p
+                                         condition)
+                                  (throw 'repl-interrupt :interrupted))))
+                           (unwind-protect
+                                (progn
+                                  (set-repl-reading state t)
+                                  (format output "~&~A" (repl-prompt state))
+                                  (finish-output output)
+                                  (let ((line (read-line input nil :eof)))
+                                    (set-repl-reading state nil)
+                                    (if (eq line :eof)
+                                        :eof
+                                        (evaluate-interactive-line state line))))
+                             (set-repl-reading state nil))))))))
              (cond
+               ((eq result :stopped)
+                (return (values :stopped thread)))
                ((eq result :eof)
                 (return (values (finish-interactive-eof state) thread)))
                ((eq result :interrupted)
@@ -1192,34 +1237,59 @@ follow-up while a turn is open, and a later turn otherwise."
                ((eq result :quit)
                 (return (values (finish-interactive-quit state) thread)))
                (t nil))))
+      (bordeaux-threads:with-lock-held ((repl-state-lock state))
+        (when (eq (repl-state-reader-thread state) (bordeaux-threads:current-thread))
+          (setf (repl-state-reader-thread state) nil)))
       (stop-repl-worker state))))
 
-(declaim (ftype (function (t t) t) run-synchronous-repl))
+(declaim (ftype (function (t t &optional (or null repl-state)) t) run-synchronous-repl))
 
-(defun run-synchronous-repl (input output)
+(defun run-synchronous-repl (input output &optional state)
   "Run the REPL one turn at a time, the way it worked before follow-ups."
-  (loop
-    (format output "~&enchiridion> ")
-    (finish-output output)
-    (let ((result
-            (catch 'repl-interrupt
-              (enchiridion.compat:with-interrupt-handler
-                  ((lambda (condition)
-                     ;; Declining is a normal return: the search continues
-                     ;; to the handler the entry point installed, which
-                     ;; throws out of the process.
-                     (unless (enchiridion.compat:shutdown-interrupt-p condition)
-                       (format output "~&interrupted.~%")
-                       (finish-output output)
-                       (throw 'repl-interrupt :interrupted))))
-                (let ((line (read-line input nil :eof)))
-                  (if (eq line :eof)
-                      :eof
-                      (repl-evaluate line)))))))
-      (when (eq result :eof)
-        (return :eof))
-      (when (eq result :quit)
-        (return :quit)))))
+  (when state
+    (bordeaux-threads:with-lock-held ((repl-state-lock state))
+      (when (repl-state-stopped-p state)
+        (setf (repl-state-stopping-p state) nil
+              (repl-state-stopped-p state) nil))
+      (when (repl-state-stopping-p state)
+        (return-from run-synchronous-repl :stopped))
+      (setf (repl-state-reader-thread state) (bordeaux-threads:current-thread))))
+  (unwind-protect
+       (loop
+         (when (repl-stopping-p state)
+           (return :stopped))
+         (let ((result
+                 (catch 'repl-stop
+                   (let ((*repl-stop-catch-active* t))
+                     (when (repl-stopping-p state)
+                       (throw 'repl-stop :stopped))
+                     (format output "~&enchiridion> ")
+                     (finish-output output)
+                     (catch 'repl-interrupt
+                       (enchiridion.compat:with-interrupt-handler
+                           ((lambda (condition)
+                              ;; Declining is a normal return: the search continues
+                              ;; to the handler the entry point installed, which
+                              ;; throws out of the process.
+                              (unless (enchiridion.compat:shutdown-interrupt-p condition)
+                                (format output "~&interrupted.~%")
+                                (finish-output output)
+                                (throw 'repl-interrupt :interrupted))))
+                         (let ((line (read-line input nil :eof)))
+                           (if (eq line :eof)
+                               :eof
+                               (repl-evaluate line)))))))))
+           (when (eq result :stopped)
+             (return :stopped))
+           (when (eq result :eof)
+             (return :eof))
+           (when (eq result :quit)
+             (return :quit))))
+    (when state
+      (bordeaux-threads:with-lock-held ((repl-state-lock state))
+        (when (eq (repl-state-reader-thread state) (bordeaux-threads:current-thread))
+          (setf (repl-state-reader-thread state) nil))
+        (setf (repl-state-stopped-p state) t)))))
 
 (declaim (ftype (function (&key (:context t) (:input t) (:output t) (:state (or null repl-state))) t)
                 run-repl))
@@ -1228,7 +1298,7 @@ follow-up while a turn is open, and a later turn otherwise."
                       (input *standard-input*)
                       (output *standard-output*)
                       state)
-  "Read lines from INPUT and evaluate each until /quit or EOF.
+  "Read lines from INPUT and evaluate each until /quit, EOF, or channel stop.
 
 With RESPOND-INTERACTIVE in CONTEXT, one turn runs on a worker thread while the
 REPL keeps reading. The second value is that worker, or NIL when turns run
@@ -1241,7 +1311,7 @@ process."
     (let ((responder (command-context-respond-interactive context)))
       (if responder
           (run-interactive-repl input output responder (or state (make-repl-state)))
-          (values (run-synchronous-repl input output) nil)))))
+          (values (run-synchronous-repl input output state) nil)))))
 
 ;;;; The handlers.
 ;;;;
@@ -2967,6 +3037,10 @@ other channel."))
     (setf (enchiridion.channel:channel-live-p channel) nil
           (enchiridion.channel:channel-state channel) :unavailable)
     (return-from enchiridion.channel:channel-start channel))
+  (let ((state (cli-channel-repl-state channel)))
+    (bordeaux-threads:with-lock-held ((repl-state-lock state))
+      (setf (repl-state-stopping-p state) nil
+            (repl-state-stopped-p state) nil)))
   (setf (enchiridion.channel:channel-live-p channel) t
         (enchiridion.channel:channel-state channel) :live)
   (unwind-protect
@@ -2999,9 +3073,10 @@ other channel."))
   (not (repl-busy-p (cli-channel-repl-state channel))))
 
 (defmethod enchiridion.channel:channel-stop ((channel cli-channel))
-  "Mark CHANNEL stopped and return it."
+  "Signal CHANNEL's REPL loop to stop reading stdin, mark CHANNEL stopped, and return it."
   (setf (enchiridion.channel:channel-live-p channel) nil
         (enchiridion.channel:channel-state channel) :stopped)
+  (request-repl-stop (cli-channel-repl-state channel))
   channel)
 
 (defmethod enchiridion.channel:channel-send ((channel cli-channel) target text &key reply-to)

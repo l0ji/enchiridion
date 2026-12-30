@@ -102,8 +102,47 @@ via HEADER-PAIRS."
 (defparameter +http-response-limit+ (* 16 1024 1024)
   "The maximum response body size in bytes.")
 
+(defparameter +http-read-chunk-size+ (* 64 1024)
+  "Chunk size in bytes used when dynamically reading bounded HTTP response streams.")
+
 (defparameter *http-request-function* #'dexador:request
   "The low-level HTTP request function, replaced in transport tests.")
+
+(defun read-bounded-octets (stream limit)
+  "Read octets from STREAM in bounded chunks up to LIMIT bytes, signaling TRANSPORT-ERROR if exceeded."
+  (let ((chunks '())
+        (total 0))
+    (loop
+      (let* ((remaining (1+ (- limit total)))
+             (chunk-size (min +http-read-chunk-size+ remaining))
+             (buf (make-array chunk-size :element-type '(unsigned-byte 8)))
+             (count (read-sequence buf stream)))
+        (when (zerop count)
+          (return))
+        (incf total count)
+        (when (> total limit)
+          (error 'enchiridion.errors:transport-error
+                 :detail (format nil "HTTP response exceeds ~D bytes" limit)))
+        (push (cons buf count) chunks)
+        (when (< count chunk-size)
+          (return))))
+    (cond
+      ((zerop total)
+       (make-array 0 :element-type '(unsigned-byte 8)))
+      ((null (cdr chunks))
+       (let ((buf (caar chunks))
+             (count (cdar chunks)))
+         (if (= count (length buf))
+             buf
+             (subseq buf 0 count))))
+      (t
+       (let ((result (make-array total :element-type '(unsigned-byte 8)))
+             (offset 0))
+         (dolist (entry (nreverse chunks) result)
+           (let ((buf (car entry))
+                 (count (cdr entry)))
+             (replace result buf :start1 offset :end2 count)
+             (incf offset count))))))))
 
 (defun bounded-response-text (body limit)
   "Return BODY as UTF-8 text, rejecting bodies larger than LIMIT bytes."
@@ -120,10 +159,7 @@ via HEADER-PAIRS."
        (enchiridion.compat:decode-utf8 body))
       (stream
        (unwind-protect
-            (let* ((octets (make-array (1+ limit) :element-type '(unsigned-byte 8)))
-                   (count (read-sequence octets body)))
-              (check-size count)
-              (enchiridion.compat:decode-utf8 (subseq octets 0 count)))
+            (enchiridion.compat:decode-utf8 (read-bounded-octets body limit))
          (close body)))
       (t (error 'enchiridion.errors:transport-error
                 :detail "HTTP response is not text or a binary stream")))))
@@ -188,19 +224,102 @@ via HEADER-PAIRS."
      (cdr (assoc name headers :test #'string-equal)))
     (t nil)))
 
+(defparameter *http-date-clock* #'get-universal-time
+  "Clock function used to compute HTTP-date Retry-After delays. Bound in tests.")
+
+(defparameter +http-date-months+
+  '(("jan" . 1) ("feb" . 2) ("mar" . 3) ("apr" . 4)
+    ("may" . 5) ("jun" . 6) ("jul" . 7) ("aug" . 8)
+    ("sep" . 9) ("oct" . 10) ("nov" . 11) ("dec" . 12))
+  "Case-insensitive three-letter month names for RFC 9110 HTTP-date parsing.")
+
+(defun parse-hms (token)
+  "Parse HH:MM:SS into (VALUES HOUR MINUTE SECOND), or NIL."
+  (when (and (stringp token) (= (length token) 8)
+             (char= (char token 2) #\:)
+             (char= (char token 5) #\:)
+             (every (lambda (idx) (digit-char-p (char token idx)))
+                    '(0 1 3 4 6 7)))
+    (let ((hour (parse-integer token :start 0 :end 2))
+          (minute (parse-integer token :start 3 :end 5))
+          (second (parse-integer token :start 6 :end 8)))
+      (when (and (<= 0 hour 23) (<= 0 minute 59) (<= 0 second 59))
+        (values hour minute second)))))
+
+(defun encode-validated-utc-date (year month day hour minute second)
+  "Encode UTC calendar date into universal time, returning NIL for invalid dates."
+  (when (and (integerp year) (>= year 1900)
+             (integerp month) (<= 1 month 12)
+             (integerp day) (<= 1 day 31)
+             (integerp hour) (<= 0 hour 23)
+             (integerp minute) (<= 0 minute 59)
+             (integerp second) (<= 0 second 59))
+    (handler-case
+        (let ((ut (encode-universal-time second minute hour day month year 0)))
+          (multiple-value-bind (s m h d mo y) (decode-universal-time ut 0)
+            (when (and (= s second) (= m minute) (= h hour)
+                       (= d day) (= mo month) (= y year))
+              ut)))
+      (error () nil))))
+
+(defun parse-http-date-universal-time (text)
+  "Parse an RFC 9110 HTTP-date (IMF-fixdate, RFC 850, or asctime) in GMT/UTC into universal time, or NIL."
+  (when (stringp text)
+    (let* ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) text))
+           (tokens (remove-if #'zerop
+                              (uiop:split-string trimmed :separator '(#\Space #\Tab))
+                              :key #'length)))
+      (cond
+        ;; IMF-fixdate: Wed, 21 Oct 2026 07:28:00 GMT
+        ((and (= (length tokens) 6)
+              (string-equal (sixth tokens) "GMT"))
+         (let ((day (ignore-errors (parse-integer (second tokens))))
+               (month (cdr (assoc (third tokens) +http-date-months+ :test #'string-equal)))
+               (year (ignore-errors (parse-integer (fourth tokens)))))
+           (multiple-value-bind (h m s) (parse-hms (fifth tokens))
+             (when (and day month year h m s)
+               (encode-validated-utc-date year month day h m s)))))
+        ;; Obsolete RFC 850: Wednesday, 21-Oct-26 07:28:00 GMT
+        ((and (= (length tokens) 4)
+              (string-equal (fourth tokens) "GMT"))
+         (let ((dparts (uiop:split-string (second tokens) :separator '(#\-))))
+           (when (= (length dparts) 3)
+             (let* ((day (ignore-errors (parse-integer (first dparts))))
+                    (month (cdr (assoc (second dparts) +http-date-months+ :test #'string-equal)))
+                    (yr2 (ignore-errors (parse-integer (third dparts))))
+                    (year (and yr2 (if (< yr2 70) (+ 2000 yr2) (+ 1900 yr2)))))
+               (multiple-value-bind (h m s) (parse-hms (third tokens))
+                 (when (and day month year h m s)
+                   (encode-validated-utc-date year month day h m s)))))))
+        ;; ANSI C asctime: Wed Oct 21 07:28:00 2026
+        ((= (length tokens) 5)
+         (let ((month (cdr (assoc (second tokens) +http-date-months+ :test #'string-equal)))
+               (day (ignore-errors (parse-integer (third tokens))))
+               (year (ignore-errors (parse-integer (fifth tokens)))))
+           (multiple-value-bind (h m s) (parse-hms (fourth tokens))
+             (when (and day month year h m s)
+               (encode-validated-utc-date year month day h m s)))))
+        (t nil)))))
+
 (declaim (ftype (function (t) (or null (integer 0 *))) retry-after-raw-seconds retry-after-seconds))
 
 (defun retry-after-raw-seconds (headers)
-  "Parse an unclamped integer Retry-After delay in seconds from HEADERS, or NIL."
+  "Parse an unclamped Retry-After delay (integer seconds or RFC 9110 HTTP-date) from HEADERS, or NIL."
   (let ((raw (header-lookup headers "retry-after")))
     (when (stringp raw)
       (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) raw)))
-        (when (and (plusp (length trimmed))
-                   (every (lambda (ch) (char<= #\0 ch #\9)) trimmed))
-          (parse-integer trimmed))))))
+        (cond
+          ((and (plusp (length trimmed))
+                (every (lambda (ch) (char<= #\0 ch #\9)) trimmed))
+           (parse-integer trimmed))
+          ((plusp (length trimmed))
+           (let ((target (parse-http-date-universal-time trimmed)))
+             (when target
+               (max 0 (- target (funcall *http-date-clock*))))))
+          (t nil))))))
 
 (defun retry-after-seconds (headers)
-  "Parse an integer Retry-After delay from HEADERS, clamped to +MAX-RETRY-DELAY+."
+  "Parse a Retry-After delay from HEADERS, clamped to +MAX-RETRY-DELAY+."
   (let ((raw (retry-after-raw-seconds headers)))
     (when raw (min +max-retry-delay+ raw))))
 
@@ -392,84 +511,150 @@ Each attempt has a wall-clock deadline; timeouts and other 4xx fail immediately.
                             data-lines))))))
       (flush))))
 
-(defun read-sse-byte-stream (stream on-event limit)
-  "Read UTF-8 SSE lines from binary STREAM up to LIMIT bytes, calling ON-EVENT per event."
+(defparameter *sse-max-duration-seconds* 3600
+  "Overall safety ceiling in seconds for one healthy SSE stream.")
+
+(defvar *sse-idle-timeout-seconds* nil
+  "When non-NIL, override the per-line idle read timeout in seconds for SSE streams.")
+
+(defun sse-stream-timeouts (request)
+  "Return (VALUES CONNECT-DEADLINE IDLE-TIMEOUT OVERALL-CEILING) in seconds for REQUEST."
+  (let* ((overall (let ((cap *sse-max-duration-seconds*))
+                    (if *http-deadline-limit-seconds*
+                        (min cap *http-deadline-limit-seconds*)
+                        cap)))
+         (idle-base (or *sse-idle-timeout-seconds* (http-request-timeout request)))
+         (idle (min idle-base overall))
+         (connect (min (http-request-deadline request) overall)))
+    (values connect idle overall)))
+
+(defun read-sse-byte-stream (stream on-event limit &key idle-timeout max-duration)
+  "Read UTF-8 SSE lines from binary STREAM up to LIMIT bytes, calling ON-EVENT per event.
+Enforces IDLE-TIMEOUT per line read (resetting on each received line) and MAX-DURATION overall."
   (let ((total 0)
         (event-type nil)
         (data-lines '())
         (line-buf (make-array 256 :element-type '(unsigned-byte 8)
-                                  :adjustable t :fill-pointer 0)))
+                                  :adjustable t :fill-pointer 0))
+        (overall-deadline (when (and (realp max-duration) (plusp max-duration))
+                            (+ (get-internal-real-time)
+                               (* max-duration internal-time-units-per-second)))))
     (labels ((flush-event ()
-             (when data-lines
-               (let ((payload (format nil "~{~A~^~%~}" (nreverse data-lines))))
-                 (setf data-lines '())
-                 (unless (string= payload "[DONE]")
-                   (funcall on-event (or event-type "message") payload))))
-             (setf event-type nil))
-           (process-line (line)
-             (let ((trimmed (string-right-trim '(#\Return) line)))
-               (cond
-                 ((zerop (length trimmed)) (flush-event))
-                 ((char= (char trimmed 0) #\:) nil)
-                 ((uiop:string-prefix-p "event:" trimmed)
-                  (setf event-type (string-trim '(#\Space #\Tab) (subseq trimmed 6))))
-                 ((uiop:string-prefix-p "data:" trimmed)
-                  (let ((rest (subseq trimmed 5)))
-                    (push (if (and (plusp (length rest)) (char= (char rest 0) #\Space))
-                              (subseq rest 1)
-                              rest)
-                          data-lines)))))))
+               (when data-lines
+                 (let ((payload (format nil "~{~A~^~%~}" (nreverse data-lines))))
+                   (setf data-lines '())
+                   (unless (string= payload "[DONE]")
+                     (funcall on-event (or event-type "message") payload))))
+               (setf event-type nil))
+             (process-line (line)
+               (let ((trimmed (string-right-trim '(#\Return) line)))
+                 (cond
+                   ((zerop (length trimmed)) (flush-event))
+                   ((char= (char trimmed 0) #\:) nil)
+                   ((uiop:string-prefix-p "event:" trimmed)
+                    (setf event-type (string-trim '(#\Space #\Tab) (subseq trimmed 6))))
+                   ((uiop:string-prefix-p "data:" trimmed)
+                    (let ((rest (subseq trimmed 5)))
+                      (push (if (and (plusp (length rest)) (char= (char rest 0) #\Space))
+                                (subseq rest 1)
+                                rest)
+                            data-lines))))))
+             (read-one-line ()
+               (let* ((rem-overall (when overall-deadline
+                                     (/ (- overall-deadline (get-internal-real-time))
+                                        internal-time-units-per-second)))
+                      (overall-expired-p (and rem-overall (<= rem-overall 0)))
+                      (step-limit (cond
+                                    ((and idle-timeout rem-overall) (min idle-timeout rem-overall))
+                                    (idle-timeout idle-timeout)
+                                    (rem-overall rem-overall)
+                                    (t nil)))
+                      (capped-by-overall-p (and rem-overall
+                                                (or (null idle-timeout)
+                                                    (<= rem-overall idle-timeout)))))
+                 (when overall-expired-p
+                   (error 'enchiridion.errors:http-deadline-exceeded
+                          :detail (format nil "SSE stream exceeded overall ~A second limit"
+                                          max-duration)))
+                 (setf (fill-pointer line-buf) 0)
+                 (let ((status
+                         (enchiridion.compat:with-deadline (step-limit :on-timeout :timeout)
+                           (loop for byte = (read-byte stream nil nil)
+                                 do (cond
+                                      ((null byte)
+                                       (return (if (plusp (fill-pointer line-buf)) :eof-line :eof)))
+                                      (t
+                                       (incf total)
+                                       (when (> total limit)
+                                         (error 'enchiridion.errors:transport-error
+                                                :detail (format nil "HTTP SSE response exceeds ~D bytes" limit)))
+                                       (if (= byte 10)
+                                           (return :line)
+                                           (vector-push-extend byte line-buf))))))))
+                   (when (eq status :timeout)
+                     (error 'enchiridion.errors:http-deadline-exceeded
+                            :detail (if capped-by-overall-p
+                                        (format nil "SSE stream exceeded overall ~A second limit"
+                                                max-duration)
+                                        (format nil "SSE stream idle for ~A seconds"
+                                                idle-timeout))))
+                   status))))
       (unwind-protect
-           (loop for byte = (read-byte stream nil nil)
-                 while byte
-                 do (incf total)
-                    (when (> total limit)
-                      (error 'enchiridion.errors:transport-error
-                             :detail (format nil "HTTP SSE response exceeds ~D bytes" limit)))
-                    (if (= byte 10)
-                        (let ((line (enchiridion.compat:decode-utf8
-                                     (coerce line-buf '(vector (unsigned-byte 8))))))
-                          (setf (fill-pointer line-buf) 0)
-                          (process-line line))
-                        (vector-push-extend byte line-buf))
-                 finally
-                    (when (plusp (fill-pointer line-buf))
-                      (process-line (enchiridion.compat:decode-utf8
-                                     (coerce line-buf '(vector (unsigned-byte 8))))))
-                    (flush-event))
+           (loop for status = (read-one-line)
+                 do (ecase status
+                      (:line
+                       (process-line (enchiridion.compat:decode-utf8
+                                      (coerce line-buf '(vector (unsigned-byte 8))))))
+                      (:eof-line
+                       (process-line (enchiridion.compat:decode-utf8
+                                      (coerce line-buf '(vector (unsigned-byte 8)))))
+                       (flush-event)
+                       (return))
+                      (:eof
+                       (flush-event)
+                       (return))))
         (close stream)))))
 
 (defun http-post-sse (request on-event &key (body-limit +http-response-limit+))
-  "POST REQUEST expecting text/event-stream and invoke (ON-EVENT event-type data) incrementally."
-  (let ((seconds (http-request-deadline request)))
-    (enchiridion.compat:with-deadline
-        (seconds :on-timeout
-                 (error 'enchiridion.errors:http-deadline-exceeded
-                        :detail (format nil "no reply within ~A seconds" seconds)))
-      (handler-bind
-          ((dexador.error:http-request-failed
-             (lambda (failure)
-               (setf (slot-value failure 'dexador.error::body)
-                     (bounded-response-text (dexador.error:response-body failure)
-                                            body-limit)))))
-        (multiple-value-bind (body status)
-            (funcall *http-request-function* (http-request-url request)
-                     :method :post
-                     :headers (http-request-headers request)
-                     :content (http-request-body request)
-                     :read-timeout (http-request-timeout request)
-                     :connect-timeout (http-request-timeout request)
-                     :want-stream t :force-binary t
-                     :keep-alive nil :use-connection-pool nil :max-redirects 0)
-          (when (and status (not (<= 200 status 299)))
-            (let ((text (bounded-response-text body body-limit)))
-              (error 'enchiridion.errors:transport-error
-                     :status status :detail text)))
+  "POST REQUEST expecting text/event-stream and invoke (ON-EVENT event-type data) incrementally.
+Uses an idle-chunk read timeout (reset per received SSE line) with a large overall ceiling."
+  (multiple-value-bind (connect-deadline idle-timeout overall-ceiling)
+      (sse-stream-timeouts request)
+    (let ((started (get-internal-real-time)))
+      (multiple-value-bind (body status)
+          (enchiridion.compat:with-deadline
+              (connect-deadline :on-timeout
+                                (error 'enchiridion.errors:http-deadline-exceeded
+                                       :detail (format nil "no reply within ~A seconds"
+                                                       connect-deadline)))
+            (handler-bind
+                ((dexador.error:http-request-failed
+                   (lambda (failure)
+                     (setf (slot-value failure 'dexador.error::body)
+                           (bounded-response-text (dexador.error:response-body failure)
+                                                  body-limit)))))
+              (funcall *http-request-function* (http-request-url request)
+                       :method :post
+                       :headers (http-request-headers request)
+                       :content (http-request-body request)
+                       :read-timeout (http-request-timeout request)
+                       :connect-timeout (http-request-timeout request)
+                       :want-stream t :force-binary t
+                       :keep-alive nil :use-connection-pool nil :max-redirects 0)))
+        (when (and status (not (<= 200 status 299)))
+          (let ((text (bounded-response-text body body-limit)))
+            (error 'enchiridion.errors:transport-error
+                   :status status :detail text)))
+        (let* ((elapsed (/ (- (get-internal-real-time) started)
+                           internal-time-units-per-second))
+               (remaining-overall (max 0 (- overall-ceiling elapsed))))
           (typecase body
             (string (parse-sse-text body on-event))
             ((vector (unsigned-byte 8))
              (parse-sse-text (enchiridion.compat:decode-utf8 body) on-event))
-            (stream (read-sse-byte-stream body on-event body-limit))
+            (stream (read-sse-byte-stream body on-event body-limit
+                                          :idle-timeout idle-timeout
+                                          :max-duration remaining-overall))
             (t (error 'enchiridion.errors:transport-error
                       :detail "HTTP SSE response is not text or a binary stream"))))))))
 

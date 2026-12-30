@@ -1508,3 +1508,46 @@ here the way the operator would see it."
                  (ok (search "T2 generation 9 promoted" text))))))
       (ignore-errors (enchiridion.supervisor:supervisor-stop supervisor))
       (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(deftest cli-channel-stop-interrupts-blocked-repl-read ()
+  (testing "channel-stop wakes run-repl in both interactive and synchronous modes"
+    (dolist (interactive-p '(t nil))
+      (let* ((proc (uiop:launch-program '("sleep" "30") :output :stream :error-output nil))
+             (input (uiop:process-info-output proc))
+             (output (make-string-output-stream))
+             (ctx (if interactive-p
+                      (enchiridion.channel.cli:make-command-context
+                       :respond-interactive
+                       (lambda (text &key steer)
+                         (declare (ignore text steer))
+                         (values "ok" nil)))
+                      (enchiridion.channel.cli:make-command-context)))
+             (channel (enchiridion.channel.cli:make-cli-channel :context ctx :output output))
+             (state (enchiridion.channel.cli::cli-channel-repl-state channel))
+             (repl-result nil)
+             (done (bordeaux-threads:make-semaphore :name "cli-stop-done"))
+             (thread nil))
+        (unwind-protect
+             (progn
+               (setf thread
+                     (bordeaux-threads:make-thread
+                      (lambda ()
+                        (setf repl-result
+                              (enchiridion.channel.cli:run-repl
+                               :context ctx :input input :output output :state state))
+                        (bordeaux-threads:signal-semaphore done))
+                      :name "test-cli-repl-stop"))
+               ;; Wait until the REPL thread registers itself as the stdin reader.
+               (loop repeat 50
+                     until (enchiridion.channel.cli::repl-state-reader-thread state)
+                     do (sleep 0.02))
+               (sleep 0.05)
+               (enchiridion.channel:channel-stop channel)
+               (ok (bordeaux-threads:wait-on-semaphore done :timeout 3))
+               (ok (eq :stopped repl-result))
+               (ok (eq :stopped (enchiridion.channel:channel-status channel))))
+          (ignore-errors (uiop:terminate-process proc :urgent t))
+          (ignore-errors (uiop:close-streams proc))
+          (ignore-errors (uiop:wait-process proc))
+          (when (and thread (bordeaux-threads:thread-alive-p thread))
+            (ignore-errors (bordeaux-threads:destroy-thread thread))))))))

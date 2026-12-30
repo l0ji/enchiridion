@@ -139,6 +139,8 @@ CODE, when set, is the stable machine-readable reason a follow-up was refused."
   (port 8787 :type (integer 0 65535))
   (body-limit +http-body-limit+ :type (integer 1 *))
   (followups-p nil :type boolean)
+  (trust-author-p nil :type boolean)
+  (allowed-authors nil :type list)
   (turns (make-hash-table :test #'equal) :type hash-table)
   (closed-turns nil :type list)
   (last-work nil :type t)
@@ -151,13 +153,14 @@ CODE, when set, is the stable machine-readable reason a follow-up was refused."
 
 (declaim (ftype (function (&key (:turn t) (:health t) (:usage t) (:context-preview t) (:token t)
                                 (:bind string) (:port integer) (:body-limit integer)
-                                (:followups-p boolean) (:paused-p boolean))
+                                (:followups-p boolean) (:paused-p boolean)
+                                (:trust-author-p boolean) (:allowed-authors list))
                           http-service)
                 make-http-service))
 
 (defun make-http-service (&key turn health usage context-preview token (bind "127.0.0.1") (port 8787)
                                (body-limit +http-body-limit+) (followups-p nil)
-                               (paused-p nil))
+                               (paused-p nil) (trust-author-p nil) (allowed-authors nil))
   "Construct an HTTP-SERVICE without binding a port. Trims BIND and TOKEN;
 empty BIND defaults to 127.0.0.1 and empty TOKEN becomes NIL. With FOLLOWUPS-P,
 TURN accepts a second argument, the checkpoint callback, and a third when a
@@ -167,6 +170,8 @@ reply_to supplies prior work."
   (check-type body-limit (integer 1 *))
   (check-type followups-p boolean)
   (check-type paused-p boolean)
+  (check-type trust-author-p boolean)
+  (check-type allowed-authors list)
   (let ((bind (string-trim '(#\Space #\Tab) bind))
         (token (and (stringp token)
                     (string-trim '(#\Space #\Tab #\Newline #\Return) token))))
@@ -176,6 +181,8 @@ reply_to supplies prior work."
                         :port port
                         :body-limit body-limit
                         :followups-p followups-p
+                        :trust-author-p trust-author-p
+                        :allowed-authors (remove-if-not #'stringp allowed-authors)
                         :paused-p paused-p
                         :followup-lock (bordeaux-threads:make-lock
                                         "enchiridion http followups")
@@ -973,7 +980,7 @@ passing work remembered under REPLY-TO when it is still fresh."
                             (run-turn service turn message nil work)))
         (when (and state (getf result :ok-p) (getf result :work))
           (remember-http-work service turn-key (getf result :work)))
-        (when (and claimed (eq (getf result :reason) :busy))
+        (when (and claimed (not (getf result :ok-p)))
           (restore-http-work service claimed))
         (when state (retire-http-turn service state)))
       (cond
@@ -1000,6 +1007,33 @@ passing work remembered under REPLY-TO when it is still fresh."
                   when entry do (if accepted (remhash id table)
                                     (setf (http-attachment-claimed-p entry) nil))))))))
 
+(declaim (ftype (function (http-service t boolean) string) resolve-message-author))
+
+(defun resolve-message-author (service author author-p)
+  "Validate and authorize the optional POST /message author field for SERVICE.
+Under a shared bearer token, custom authors are refused unless :TRUST-AUTHOR-P
+is true or the author appears in :ALLOWED-AUTHORS."
+  (when (or (not author-p) (null author))
+    (return-from resolve-message-author "webhook"))
+  (unless (stringp author)
+    (http-fail 400 "The author field must be a string." :code "invalid_author"))
+  (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) author)))
+    (when (zerop (length trimmed))
+      (http-fail 400 "The author field must not be blank." :code "invalid_author"))
+    (cond
+      ((string= trimmed "webhook") "webhook")
+      ((http-service-trust-author-p service) trimmed)
+      ((http-service-allowed-authors service)
+       (if (member trimmed (http-service-allowed-authors service) :test #'string=)
+           trimmed
+           (http-fail 403 "Author is not permitted on this webhook."
+                      :code "author_not_allowed")))
+      ((http-service-token service)
+       (http-fail 403
+                  "Custom author requires :trust-author-p on a token-authenticated webhook."
+                  :code "author_not_allowed"))
+      (t trimmed))))
+
 (declaim (ftype (function (http-service http-request) (values integer string))
                 message-response))
 
@@ -1016,6 +1050,7 @@ until an empty :BEFORE-FINAL drain closes admission."
   (let* ((body (parse-json-object (http-request-body request)))
          (text (required-text body))
          (author (gethash "author" body))
+         (author-p (nth-value 1 (gethash "author" body)))
          (turn-key (gethash "turn_key" body))
          (turn-key-p (nth-value 1 (gethash "turn_key" body)))
          (follow-up-to (gethash "follow_up_to" body))
@@ -1049,9 +1084,11 @@ until an empty :BEFORE-FINAL drain closes admission."
          (unless (turn-key-p reply-to)
            (http-fail 400 "A reply_to key must be 64 lower-case hexadecimal characters."
                       :code "invalid_reply_to")))
-       (call-with-attachments service attachment-ids
-                              (lambda (parts)
-                                (run-message-turn service text author turn-key reply-to parts)))))))
+       (let ((resolved-author (resolve-message-author service author author-p)))
+         (call-with-attachments service attachment-ids
+                                (lambda (parts)
+                                  (run-message-turn service text resolved-author
+                                                    turn-key reply-to parts))))))))
 
 (declaim (ftype (function (http-service http-request) (values integer string))
                 handle-http-request))
@@ -1376,19 +1413,23 @@ call, which ends before the response is built."
 
 (declaim (ftype (function (&key (:turn t) (:health t) (:usage t) (:token t)
                                 (:bind string) (:port integer) (:body-limit integer)
-                                (:followups-p boolean) (:name string))
+                                (:followups-p boolean) (:trust-author-p boolean)
+                                (:allowed-authors list) (:name string))
                           (values http-channel &rest t))
                 start-http))
 
 (defun start-http (&key turn health usage token (bind "127.0.0.1") (port 8787)
-                        (body-limit +http-body-limit+) (followups-p nil) (name "http"))
+                        (body-limit +http-body-limit+) (followups-p nil)
+                        (trust-author-p nil) (allowed-authors nil) (name "http"))
   "Create and start an HTTP-CHANNEL with these options; blocks until STOP-HTTP."
   (let ((channel (make-http-channel
                   :name name
                   :service (make-http-service :turn turn :health health :usage usage
                                               :token token :bind bind :port port
                                               :body-limit body-limit
-                                              :followups-p followups-p))))
+                                              :followups-p followups-p
+                                              :trust-author-p trust-author-p
+                                              :allowed-authors allowed-authors))))
     (enchiridion.channel:channel-start channel)
     channel))
 

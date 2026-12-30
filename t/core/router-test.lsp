@@ -193,3 +193,29 @@
                  router (list (enchiridion.llm:user-message "hi"))
                  :model '((:provider :p1 :model "m1") (:provider :p2 :model "m2")))))
       (ok (string= "fallback-ok" (enchiridion.llm:completion-text res))))))
+
+(deftest router-resamples-clock-across-failover-attempts
+  (testing "secondary target whose cooldown expires during primary attempt is used on failover"
+    (let* ((now 1000)
+           (b1 (make-stub-backend
+                :name "p1"
+                :fn (lambda (msgs model tools)
+                      (declare (ignore msgs model tools))
+                      ;; Simulate primary taking 120s before failing; p2's cooldown expires at 1050.
+                      (incf now 120)
+                      (error 'enchiridion.errors:transport-error :detail "primary failed"))))
+           (b2 (make-stub-backend
+                :name "p2"
+                :fn (lambda (msgs model tools)
+                      (declare (ignore msgs tools))
+                      (enchiridion.llm::%make-completion :text "recovered-on-p2" :model model))))
+           (router (enchiridion.llm:make-router-backend
+                    :default-provider-id :p1 :default-backend b1
+                    :backends (list :p1 b1 :p2 b2)
+                    :clock (lambda () now))))
+      ;; Put p2 in cooldown until t=1050 (unavailable when loop starts at t=1000).
+      (enchiridion.llm:router-record-cooldown router :p2 "m2" 50)
+      (let ((res (enchiridion.llm:complete
+                  router (list (enchiridion.llm:user-message "hi"))
+                  :model '((:provider :p1 :model "m1") (:provider :p2 :model "m2")))))
+        (ok (string= "recovered-on-p2" (enchiridion.llm:completion-text res)))))))

@@ -178,11 +178,194 @@
           (enchiridion.llm:acp-close conn)
           (ignore-errors (delete-file script-path)))))))
 
-(deftest acp-permission-auto-approves-active-and-cancels-after-cancel
-  (testing "auto-approves tool permissions while active and rejects once the run is cancelled"
-    (let* ((conn (enchiridion.llm:acp-backend))
+(deftest acp-permission-denies-by-default-and-honors-allowlist-and-opt-in
+  (testing "denies unknown permissions by default, allows bridged or allowlisted tools, and rejects when cancelled"
+    (let* ((conn (enchiridion.llm:acp-backend :allowed-permissions '("allowed_tool")))
+           (run (enchiridion.llm::make-acp-prompt-run :rpc-id 1 :session-id "s1"))
+           (unknown-params (make-hash-table :test #'equal))
+           (unknown-tc (make-hash-table :test #'equal))
+           (allowed-params (make-hash-table :test #'equal))
+           (allowed-tc (make-hash-table :test #'equal))
+           (bridged-params (make-hash-table :test #'equal))
+           (bridged-tc (make-hash-table :test #'equal)))
+      (setf (gethash "name" unknown-tc) "shell_exec"
+            (gethash "toolCall" unknown-params) unknown-tc
+            (gethash "name" allowed-tc) "allowed_tool"
+            (gethash "toolCall" allowed-params) allowed-tc
+            (gethash "name" bridged-tc) "enchiridion_ping"
+            (gethash "toolCall" bridged-params) bridged-tc
+            (gethash "enchiridion_ping" (enchiridion.llm::acp-connection-session-allowed-tools conn)) t
+            (enchiridion.llm::acp-connection-active-run conn) run)
+      (ng (enchiridion.llm::acp-permission-allowed-p conn nil))
+      (ng (enchiridion.llm::acp-permission-allowed-p conn unknown-params))
+      (ok (enchiridion.llm::acp-permission-allowed-p conn allowed-params))
+      (ok (enchiridion.llm::acp-permission-allowed-p conn bridged-params))
+      (setf (enchiridion.llm::acp-prompt-run-cancelled-p run) t)
+      (ng (enchiridion.llm::acp-permission-allowed-p conn allowed-params))
+      (ng (enchiridion.llm::acp-permission-allowed-p conn bridged-params))))
+  (testing "explicit :auto-approve-permissions-p approves while active and rejects when cancelled"
+    (let* ((conn (enchiridion.llm:acp-backend :auto-approve-permissions-p t))
            (run (enchiridion.llm::make-acp-prompt-run :rpc-id 1 :session-id "s1")))
       (setf (enchiridion.llm::acp-connection-active-run conn) run)
       (ok (enchiridion.llm::acp-permission-allowed-p conn nil))
       (setf (enchiridion.llm::acp-prompt-run-cancelled-p run) t)
       (ng (enchiridion.llm::acp-permission-allowed-p conn nil)))))
+
+(deftest mcp-stdio-client-enforces-read-deadline-and-restarts
+  (testing "stdio MCP client times out hung server, tears it down, and recovers on the next call"
+    (let* ((script-path (merge-pathnames
+                         (format nil "mock-mcp-stdio-~D.py" (random 1000000))
+                         (uiop:ensure-directory-pathname (enchiridion.compat:temp-directory))))
+           (script-body
+             (format nil "~{~A~%~}"
+                     '("import sys, json, time"
+                       "for line in sys.stdin:"
+                       "    msg = json.loads(line)"
+                       "    mid = msg.get('id')"
+                       "    method = msg.get('method')"
+                       "    if method == 'hang':"
+                       "        time.sleep(30)"
+                       "    else:"
+                       "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'method':method}}), flush=True)"))))
+      (with-open-file (out script-path :direction :output :if-exists :supersede)
+        (write-string script-body out))
+      (let ((client (enchiridion.mcp:make-mcp-client
+                     :name "stdio-timeout-test"
+                     :transport :stdio
+                     :command "python3"
+                     :args (list (namestring script-path))
+                     :timeout 0.4)))
+        (unwind-protect
+             (progn
+               (let ((err (handler-case
+                              (progn (enchiridion.mcp::mcp-client-rpc client "hang") nil)
+                            (enchiridion.errors:transport-error (c) c))))
+                 (ok err)
+                 (ok (null (enchiridion.mcp::mcp-client-process client))))
+               ;; Subsequent call restarts a fresh subprocess and succeeds.
+               (let ((res (enchiridion.mcp::mcp-client-rpc client "ping")))
+                 (ok (hash-table-p res))
+                 (ok (eq t (gethash "ok" res)))))
+          (enchiridion.mcp:mcp-client-close client)
+          (ignore-errors (delete-file script-path)))))))
+
+(defclass test-mcp-http-acceptor (hunchentoot:acceptor)
+  ((handler :initarg :handler :reader test-mcp-http-acceptor-handler)))
+
+(defmethod hunchentoot:acceptor-dispatch-request ((acceptor test-mcp-http-acceptor) request)
+  (declare (ignore request))
+  (funcall (test-mcp-http-acceptor-handler acceptor)))
+
+(deftest mcp-http-client-checks-status-and-parses-sse-frames
+  (testing "HTTP MCP client parses text/event-stream responses and errors on non-2xx status"
+    (let* ((sse-body (format nil ": keepalive~%event: message~%data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}~%~%event: message~%data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"value\":42}}~%~%"))
+           (parsed (enchiridion.mcp::parse-mcp-sse-response sse-body 1)))
+      (ok (hash-table-p parsed))
+      (ok (eql 42 (gethash "value" (gethash "result" parsed)))))
+    ;; Exercise full HTTP client path against a local SSE + 500 + 302 loopback server.
+    (let* ((port (enchiridion.mcp::pick-free-loopback-port))
+           (mode :sse)
+           (client (enchiridion.mcp:make-mcp-client
+                    :name "sse-http-test"
+                    :transport :http
+                    :url (format nil "http://127.0.0.1:~D/mcp" port))))
+      (flet ((dispatch ()
+               (let* ((raw (or (hunchentoot:raw-post-data :force-text t) ""))
+                      (req (enchiridion.mcp:parse-jsonrpc-message raw))
+                      (id (and req (gethash "id" req))))
+                 (ecase mode
+                   (:sse
+                    (setf (hunchentoot:content-type*) "text/event-stream; charset=utf-8")
+                    (format nil "event: message~%data: {\"jsonrpc\":\"2.0\",\"id\":~D,\"result\":{\"pong\":true}}~%~%" id))
+                   (:redirect
+                    (setf (hunchentoot:return-code*) 302)
+                    (setf (hunchentoot:header-out :location) "http://127.0.0.1/other")
+                    "Moved")
+                   (:error
+                    (setf (hunchentoot:return-code*) 503)
+                    "Service Unavailable")))))
+        (let ((acceptor (make-instance 'test-mcp-http-acceptor
+                                       :handler #'dispatch
+                                       :address "127.0.0.1"
+                                       :port port
+                                       :access-log-destination nil
+                                       :message-log-destination nil)))
+          (hunchentoot:start acceptor)
+          (unwind-protect
+               (progn
+                 (let ((res (enchiridion.mcp::mcp-client-rpc client "ping")))
+                   (ok (hash-table-p res))
+                   (ok (eq t (gethash "pong" res))))
+                 (setf mode :redirect)
+                 (let ((err (handler-case
+                                (progn (enchiridion.mcp::mcp-client-rpc client "ping") nil)
+                              (enchiridion.errors:backend-error (c) c))))
+                   (ok err)
+                   (ok (search "302" (enchiridion.errors:error-detail err))))
+                 (setf mode :error)
+                 (let ((err (handler-case
+                                (progn (enchiridion.mcp::mcp-client-rpc client "ping") nil)
+                              (enchiridion.errors:backend-error (c) c))))
+                   (ok err)
+                   (ok (search "503" (enchiridion.errors:error-detail err)))))
+            (ignore-errors (hunchentoot:stop acceptor :soft t))))))))
+
+(deftest mcp-suspended-server-times-out-orphaned-parked-call
+  (testing "suspended MCP server wakes parked HTTP thread after parked-call-timeout and cleans up state"
+    (let* ((server (enchiridion.mcp:start-mcp-server
+                    :name "timeout-bridge"
+                    :mode :suspended
+                    :tool-prefix "enchiridion_"
+                    :parked-call-timeout 0.25))
+           (client (enchiridion.mcp:make-mcp-client
+                    :name "timeout-agent"
+                    :transport :http
+                    :url (enchiridion.mcp:mcp-server-url server)
+                    :headers (list (cons :authorization
+                                         (format nil "Bearer ~A"
+                                                 (enchiridion.mcp:mcp-server-token server)))))))
+      (unwind-protect
+           (multiple-value-bind (text err-p)
+               (enchiridion.mcp:mcp-client-call-tool client "enchiridion_slow" "{}")
+             (ok err-p)
+             (ok (search "timed out" (string-downcase text)))
+             (ok (zerop (hash-table-count (enchiridion.mcp::mcp-server-parked-map server))))
+             (ok (null (enchiridion.mcp:take-pending-tool-calls server))))
+        (enchiridion.mcp:stop-mcp-server server)))))
+
+(deftest acp-reader-survives-malformed-notifications-and-timeout-does-not-deadlock
+  (testing "dispatching notifications with NIL or non-string method/sessionId does not signal"
+    (let* ((conn (enchiridion.llm:acp-backend))
+           (run (enchiridion.llm::make-acp-prompt-run :rpc-id 1 :session-id "s1"))
+           (nil-method (make-hash-table :test #'equal))
+           (int-method (make-hash-table :test #'equal))
+           (bad-sid (make-hash-table :test #'equal))
+           (bad-params (make-hash-table :test #'equal))
+           (bad-update (make-hash-table :test #'equal)))
+      (setf (enchiridion.llm::acp-connection-active-run conn) run
+            (gethash "jsonrpc" nil-method) "2.0"
+            (gethash "method" nil-method) nil
+            (gethash "jsonrpc" int-method) "2.0"
+            (gethash "method" int-method) 42
+            (gethash "sessionUpdate" bad-update) 99
+            (gethash "sessionId" bad-params) 123
+            (gethash "update" bad-params) bad-update
+            (gethash "jsonrpc" bad-sid) "2.0"
+            (gethash "method" bad-sid) "session/update"
+            (gethash "params" bad-sid) bad-params)
+      (ok (progn (enchiridion.llm::acp-dispatch-incoming-message conn nil-method) t))
+      (ok (progn (enchiridion.llm::acp-dispatch-incoming-message conn int-method) t))
+      (ok (progn (enchiridion.llm::acp-dispatch-incoming-message conn bad-sid) t))
+      (ok (eq run (enchiridion.llm::acp-connection-active-run conn)))))
+  (testing "acp-wait-for-yield-or-done times out cleanly without self-deadlocking on run lock"
+    (let* ((conn (enchiridion.llm:acp-backend :timeout 1))
+           (run (enchiridion.llm::make-acp-prompt-run :rpc-id 7 :session-id "s1"))
+           (enchiridion.llm:*http-deadline-limit-seconds* 0.1))
+      (setf (enchiridion.llm::acp-connection-active-run conn) run)
+      (let ((caught (handler-case
+                        (progn
+                          (enchiridion.llm::acp-wait-for-yield-or-done conn run "m")
+                          nil)
+                      (enchiridion.errors:http-deadline-exceeded (c) c))))
+        (ok caught)
+        (ok (enchiridion.llm::acp-prompt-run-cancelled-p run))))))

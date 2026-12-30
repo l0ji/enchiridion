@@ -1058,6 +1058,8 @@ before websocket-driver discards it."))
                :documentation "Session ID from READY, used for op 6 Resume.")
    (session-ended :accessor fluxer-channel-session-ended :initform nil :type t
                   :documentation "Universal time when the last transport ended, for the resume window.")
+   (connected-at :accessor fluxer-channel-connected-at :initform nil :type (or null integer)
+                 :documentation "Universal time when the current connection reached READY or RESUMED.")
    (attempt :accessor fluxer-channel-attempt :initform 0 :type integer
             :documentation "Consecutive reconnect attempts since the last stable connection.")
    (status-text :accessor fluxer-channel-status-text :initform nil :type t
@@ -2094,7 +2096,7 @@ per message and capped at 30 seconds total."
                     (return (nreverse collected))))
                 (unless claimed
                   (let* ((now (funcall clock))
-                         (typing-end (when room-p
+                         (typing-end (when (and room-p (plusp typing-wait))
                                        (typing-expires-at channel route +dm-typing-fresh-seconds+)))
                          (wait-until (min hard-deadline
                                           (if (and typing-end (> typing-end quiet-deadline))
@@ -2418,13 +2420,14 @@ and pulses the outbound typing indicator after each send so long work stays visi
 (declaim (ftype (function (fluxer-channel t) null) note-ready))
 
 (defun note-ready (channel frame)
-  "Record self ID and session ID from READY and reapply any live custom status.
+  "Record self ID, session ID, and connected-at timestamp from READY and reapply any live custom status.
 Does not reset reconnect attempts (handled by NEXT-ATTEMPT after +RECONNECT-STABLE-SECONDS+)."
   (let ((data (frame-data frame)))
     (when (consp data)
       (setf (fluxer-channel-self-id channel) (ready-user-id data))
       (setf (fluxer-channel-session-id channel)
             (non-blank-string (getf data :session_id))))
+    (setf (fluxer-channel-connected-at channel) (get-universal-time))
     (note "connected as ~A." (or (fluxer-channel-self-id channel)
                                  "an unknown user"))
     (reapply-custom-status channel))
@@ -2661,6 +2664,9 @@ resumed sessions keep their existing cursor."
 (defmethod dispatch-event ((channel fluxer-channel) frame)
   (cond
     ((ready-p frame) (note-ready channel frame))
+    ((equal "RESUMED" (getf frame :t))
+     (setf (fluxer-channel-connected-at channel) (get-universal-time))
+     nil)
     ((message-create-p frame) (offer-message channel (frame-data frame)))
     ((equal "TYPING_START" (getf frame :t)) (note-typing channel (frame-data frame)))))
 
@@ -2680,10 +2686,11 @@ Checks READY session change before filtering so a stale cursor cannot drop a new
 (declaim (ftype (function (fluxer-channel t) boolean) current-socket-p))
 
 (defun current-socket-p (channel socket)
-  "Return T when SOCKET is CHANNEL's active socket (or none is recorded yet).
-Ignores late frames from destroyed prior sockets so they cannot corrupt the live sequence cursor."
+  "Return T only when CHANNEL has a live socket and SOCKET is that active socket.
+Ignores late frames from destroyed prior sockets (including during reconnect backoff when
+the channel socket is NIL) so they cannot corrupt the live sequence cursor."
   (let ((current (fluxer-channel-socket channel)))
-    (or (null current) (eq current socket))))
+    (not (null (and current (eq current socket))))))
 
 (defmethod invalid-session ((channel fluxer-channel) socket resumable-p)
   (declare (ignore resumable-p))
@@ -2726,25 +2733,32 @@ Ignores late frames from destroyed prior sockets so they cannot corrupt the live
                 open-socket))
 
 (defun open-socket (channel url)
-  "Create fluxer-socket, attach handlers before START-CONNECTION, and return it (or NIL on error)."
-  (handler-case
-      (let ((socket (make-instance 'fluxer-socket :url url)))
-        (websocket-driver:on :message socket
-                             (lambda (message)
-                               (handle-text channel socket message)))
-        (websocket-driver:on :close socket
-                             (lambda (&key code reason)
-                               (note-socket-closed socket code)
-                               (when reason
-                                 (note "the gateway closed: ~A" reason))))
-        (websocket-driver:on :error socket
-                             (lambda (condition)
-                               (note "the socket errored: ~A" condition)))
-        (websocket-driver:start-connection socket)
-        socket)
-    (error (condition)
-      (note "could not connect to ~A: ~A" url condition)
-      nil)))
+  "Create fluxer-socket, record it as CHANNEL's active socket before START-CONNECTION,
+and return it (or NIL on error)."
+  (let ((socket nil))
+    (handler-case
+        (progn
+          (setf socket (make-instance 'fluxer-socket :url url))
+          (websocket-driver:on :message socket
+                               (lambda (message)
+                                 (handle-text channel socket message)))
+          (websocket-driver:on :close socket
+                               (lambda (&key code reason)
+                                 (note-socket-closed socket code)
+                                 (when reason
+                                   (note "the gateway closed: ~A" reason))))
+          (websocket-driver:on :error socket
+                               (lambda (condition)
+                                 (note "the socket errored: ~A" condition)))
+          ;; Record active socket before starting the read thread so Hello is never dropped.
+          (setf (fluxer-channel-socket channel) socket)
+          (websocket-driver:start-connection socket)
+          socket)
+      (error (condition)
+        (when (and socket (eq (fluxer-channel-socket channel) socket))
+          (setf (fluxer-channel-socket channel) nil))
+        (note "could not connect to ~A: ~A" url condition)
+        nil))))
 
 (declaim (ftype (function (fluxer-channel fluxer-socket) null) run-heartbeats))
 
@@ -2890,6 +2904,7 @@ Fatal close codes stop retrying immediately."
           (enchiridion.channel::channel-start-error channel) "no turn handler")
     (return-from enchiridion.channel:channel-start channel))
   (setf (fluxer-channel-stopping-p channel) nil
+        (fluxer-channel-connected-at channel) nil
         (fluxer-channel-attempt channel) 0
         (fluxer-channel-dropped channel) 0
         (fluxer-channel-pending channel) nil
@@ -2914,11 +2929,11 @@ Fatal close codes stop retrying immediately."
                (loop
                  (when (fluxer-channel-stopping-p channel)
                    (return :stopped))
-                 (let* ((started (get-universal-time))
-                        (code (handler-case (connect-once channel)
-                                (error (condition)
-                                  (note "the connection failed: ~A" condition)
-                                  nil))))
+                 (setf (fluxer-channel-connected-at channel) nil)
+                 (let ((code (handler-case (connect-once channel)
+                               (error (condition)
+                                 (note "the connection failed: ~A" condition)
+                                 nil))))
                    (when (fluxer-channel-stopping-p channel)
                      (return :stopped))
                    (cond
@@ -2932,9 +2947,13 @@ Fatal close codes stop retrying immediately."
                      (t
                       (note "the gateway connection ended: ~A."
                             (close-code-note code))))
-                   (setf (fluxer-channel-attempt channel)
-                         (next-attempt (fluxer-channel-attempt channel)
-                                       (- (get-universal-time) started))))
+                   (let* ((connected-at (fluxer-channel-connected-at channel))
+                          (connected-seconds (if (integerp connected-at)
+                                                 (max 0 (- (get-universal-time) connected-at))
+                                                 0)))
+                     (setf (fluxer-channel-attempt channel)
+                           (next-attempt (fluxer-channel-attempt channel)
+                                         connected-seconds))))
                  (when (> (fluxer-channel-attempt channel)
                           +max-reconnect-attempts+)
                    (note "gave up after ~D reconnects."

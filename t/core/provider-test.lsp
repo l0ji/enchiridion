@@ -659,3 +659,33 @@ answered rather than refused."
                              (:base-url "https://api.anthropic.com/"))
                    :api-key "k")))))
       (enchiridion.llm.secrets:clear-secrets)))))
+
+(deftest catalog-merge-preserves-live-capabilities-when-metadata-has-nil ()
+  (let* ((live (enchiridion.llm::%make-model-info
+                :id "vision-model"
+                :name "Vision Model"
+                :tool-call-p t
+                :reasoning-p t
+                :context 128000
+                :output 8192
+                :cost-input 1.5
+                :input-kinds '(:text :image)))
+         (sparse-meta (enchiridion.llm::%make-model-info
+                       :id "vision-model"
+                       :name "Catalog Name"
+                       :tool-call-p nil
+                       :reasoning-p nil
+                       :context nil
+                       :output nil
+                       :cost-input nil
+                       :cost-output 6.0
+                       :input-kinds nil))
+         (merged (enchiridion.llm::merge-model-info live sparse-meta)))
+    (ok (string= "Vision Model" (enchiridion.llm:model-info-name merged)))
+    (ok (eq t (enchiridion.llm:model-info-tool-call-p merged)))
+    (ok (eq t (enchiridion.llm:model-info-reasoning-p merged)))
+    (ok (eql 128000 (enchiridion.llm:model-info-context merged)))
+    (ok (eql 8192 (enchiridion.llm:model-info-output merged)))
+    (ok (eql 1.5 (enchiridion.llm:model-info-cost-input merged)))
+    (ok (eql 6.0 (enchiridion.llm:model-info-cost-output merged)))
+    (ok (equal '(:text :image) (enchiridion.llm:model-info-input-kinds merged)))))

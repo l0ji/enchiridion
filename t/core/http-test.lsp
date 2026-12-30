@@ -1695,3 +1695,74 @@ overrunning read, which wakes it."
           (ok at "the key is present even when there is no pause")
           (ok (search "null" body :start2 at)
               "and its value is null, not false"))))))
+
+(deftest a-failed-502-turn-restores-claimed-reply-to-work ()
+  (let* ((key (followup-key #\f))
+         (seen '())
+         (service
+           (service-with
+            :followups-p t
+            :turn
+            (lambda (message &optional steer work)
+              (when steer (funcall steer :before-request))
+              (let ((text (enchiridion.channel:msg-text message)))
+                (push (list text work) seen)
+                (cond
+                  ((string= "first" text)
+                   (list :ok-p t :reply "first" :work "kept-work" :usage nil))
+                  ((string= "boom" text)
+                   (list :ok-p nil :reply "" :error "backend down" :usage nil))
+                  (t
+                   (list :ok-p t :reply "later" :usage nil))))))))
+    (let ((first (message-call service (json-body "text" "first" "turn_key" key))))
+      (ok (and (listp first) (eql 200 (first first)))))
+    (testing "a 502 failure restores claimed reply_to work"
+      (let ((failed (message-call service (json-body "text" "boom" "reply_to" key))))
+        (ok (typep failed 'enchiridion.channel.http:http-error))
+        (ok (eql 502 (enchiridion.channel.http:http-error-status failed)))))
+    (testing "the subsequent retry receives the restored work once"
+      (let ((retry (message-call service (json-body "text" "retry" "reply_to" key))))
+        (ok (and (listp retry) (eql 200 (first retry))))))
+    (testing "a third request finds the work spent"
+      (let ((again (message-call service (json-body "text" "again" "reply_to" key))))
+        (ok (and (listp again) (eql 200 (first again))))))
+    (ok (equal '(("first" nil) ("boom" "kept-work") ("retry" "kept-work") ("again" nil))
+               (reverse seen)))))
+
+(deftest shared-bearer-token-guards-custom-message-author ()
+  (let ((seen '()))
+    (flet ((record-turn (msg)
+             (push (enchiridion.channel:msg-author msg) seen)
+             (list :ok-p t :reply "ok" :usage nil)))
+      (testing "token-authenticated service refuses custom author by default"
+        (let ((svc (enchiridion.channel.http:make-http-service
+                    :token "s3cret" :turn #'record-turn)))
+          (let ((err (message-call svc (json-body "text" "hi" "author" "alice")
+                                   :authorization "Bearer s3cret")))
+            (ok (typep err 'enchiridion.channel.http:http-error))
+            (ok (eql 403 (enchiridion.channel.http:http-error-status err)))
+            (ok (string= "author_not_allowed" (error-code err))))
+          ;; Omitted author or explicit "webhook" succeeds.
+          (let ((ok1 (message-call svc (json-body "text" "hi")
+                                   :authorization "Bearer s3cret"))
+                (ok2 (message-call svc (json-body "text" "hi" "author" "webhook")
+                                   :authorization "Bearer s3cret")))
+            (ok (and (listp ok1) (eql 200 (first ok1))))
+            (ok (and (listp ok2) (eql 200 (first ok2)))))))
+      (testing ":allowed-authors permits only listed authors"
+        (let ((svc (enchiridion.channel.http:make-http-service
+                    :token "s3cret" :allowed-authors '("alice") :turn #'record-turn)))
+          (let ((ok1 (message-call svc (json-body "text" "hi" "author" "alice")
+                                   :authorization "Bearer s3cret"))
+                (err (message-call svc (json-body "text" "hi" "author" "mallory")
+                                   :authorization "Bearer s3cret")))
+            (ok (and (listp ok1) (eql 200 (first ok1))))
+            (ok (typep err 'enchiridion.channel.http:http-error))
+            (ok (eql 403 (enchiridion.channel.http:http-error-status err))))))
+      (testing ":trust-author-p t permits any non-blank string author"
+        (let ((svc (enchiridion.channel.http:make-http-service
+                    :token "s3cret" :trust-author-p t :turn #'record-turn)))
+          (let ((ok1 (message-call svc (json-body "text" "hi" "author" "alice")
+                                   :authorization "Bearer s3cret")))
+            (ok (and (listp ok1) (eql 200 (first ok1))))
+            (ok (string= "alice" (first seen)))))))))

@@ -1102,12 +1102,14 @@ message: the frame tests do that once, at the edge.")
                               (bordeaux-threads:signal-semaphore done)
                               "{\"id\":\"reply-1\"}")))
                       (enchiridion.channel.fluxer::run-worker channel)))))
-           (flet ((dispatch (sequence data)
-                    (enchiridion.channel.fluxer::handle-text
-                     channel (make-instance 'enchiridion.channel.fluxer::fluxer-socket
-                                            :url "ws://offline.invalid/")
-                     (enchiridion.channel.fluxer::json-text
-                      (list :op 0 :s sequence :t "MESSAGE_CREATE" :d data)))))
+           (let ((socket (make-instance 'enchiridion.channel.fluxer::fluxer-socket
+                                        :url "ws://offline.invalid/")))
+             (setf (enchiridion.channel.fluxer::fluxer-channel-socket channel) socket)
+             (flet ((dispatch (sequence data)
+                      (enchiridion.channel.fluxer::handle-text
+                       channel socket
+                       (enchiridion.channel.fluxer::json-text
+                        (list :op 0 :s sequence :t "MESSAGE_CREATE" :d data)))))
              (dispatch 1 (list :channel_type 1 :author '(:id "denied") :content "no"))
              (dispatch 2 +direct-message+)
              (ok (bordeaux-threads:wait-on-semaphore done :timeout 2))
@@ -1124,7 +1126,7 @@ message: the frame tests do that once, at the edge.")
                  (ok (equal '(:replied_user nil) (getf data :allowed_mentions)))
                  (ok (search "\"replied_user\":false" body))))
              (ok (= 2 (enchiridion.channel.fluxer::fluxer-channel-sequence channel)))
-             (ok (null (enchiridion.channel.fluxer::fluxer-channel-pending channel)))))
+             (ok (null (enchiridion.channel.fluxer::fluxer-channel-pending channel))))))
       (enchiridion.channel.fluxer::stop-worker channel))))
 
 (deftest retry-wait-honors-stop-and-deadline ()
@@ -1875,10 +1877,11 @@ message: the frame tests do that once, at the edge.")
         (dispatch channel live 901)
         (ok (eql 901 (enchiridion.channel.fluxer::fluxer-channel-sequence channel)))
         (ok (eql 1 (length (enchiridion.channel.fluxer::fluxer-channel-pending channel)))))
-      (testing "and a channel that has recorded no socket yet accepts the first one"
+      (testing "and a channel with NIL socket (e.g. during reconnect backoff) drops late frames"
         (let ((channel (channel-with-socket nil)))
           (dispatch channel stale 1)
-          (ok (eql 1 (enchiridion.channel.fluxer::fluxer-channel-sequence channel))))))))
+          (ok (null (enchiridion.channel.fluxer::fluxer-channel-sequence channel)))
+          (ok (null (enchiridion.channel.fluxer::fluxer-channel-pending channel))))))))
 
 ;;;; The loop that uses all of the above.
 
@@ -2215,3 +2218,79 @@ message: the frame tests do that once, at the edge.")
                                            (search "/messages" (third e))))
                                     ordered)))
           (ok (and typing-pos msg-pos (< typing-pos msg-pos))))))))
+
+(deftest reconnect-connected-at-only-set-on-ready-or-resumed ()
+  (let* ((socket (make-instance 'enchiridion.channel.fluxer::fluxer-socket
+                                :url "ws://offline.invalid/"))
+         (channel (enchiridion.channel.fluxer:make-fluxer-channel
+                   :config '(:allowed-users ("u-1")))))
+    (setf (enchiridion.channel.fluxer::fluxer-channel-socket channel) socket)
+    (ok (null (enchiridion.channel.fluxer::fluxer-channel-connected-at channel)))
+    (testing "READY sets connected-at"
+      (enchiridion.channel.fluxer::handle-text
+       channel socket
+       (enchiridion.channel.fluxer::json-text
+        (list :op 0 :s 1 :t "READY"
+              :d (list :user (list :id "bot-1") :session_id "s-1"))))
+      (ok (integerp (enchiridion.channel.fluxer::fluxer-channel-connected-at channel))))
+    (testing "RESUMED also sets connected-at"
+      (setf (enchiridion.channel.fluxer::fluxer-channel-connected-at channel) nil)
+      (enchiridion.channel.fluxer::handle-text
+       channel socket
+       (enchiridion.channel.fluxer::json-text
+        (list :op 0 :s 2 :t "RESUMED" :d nil)))
+      (ok (integerp (enchiridion.channel.fluxer::fluxer-channel-connected-at channel))))))
+
+(deftest dm-burst-typing-wait-zero-does-not-extend-past-debounce ()
+  (let* ((now 100)
+         (waits '())
+         (channel (enchiridion.channel.fluxer:make-fluxer-channel
+                   :config '(:allowed-users ("u-1")
+                             :dm-debounce-seconds 2
+                             :typing-wait-seconds 0)
+                   :followups-p t))
+         (m1 (list* :id "m-1" :content "hey" +direct-message+)))
+    (setf (enchiridion.channel.fluxer::fluxer-channel-typing channel)
+          (list (cons '("d-1" "u-1") now)))
+    (enchiridion.channel.fluxer::collect-dm-burst
+     channel m1
+     :clock (lambda () now)
+     :wait (lambda (event lock &key timeout)
+             (declare (ignore event lock))
+             (push timeout waits)
+             (incf now timeout)))
+    ;; Only waited for debounce (2s), not extended by typing-freshness (11s).
+    (ok (equal '(2) (nreverse waits)))))
+
+(deftest slow-failing-connect-before-ready-still-exhausts-reconnect-budget ()
+  (let* ((channel (enchiridion.channel.fluxer:make-fluxer-channel
+                   :config '(:allowed-users ("u-1")
+                             :token-env "ENCHIRIDION_FLUXER_SLOW_TOKEN")
+                   :turn (lambda (message)
+                           (declare (ignore message))
+                           (list :ok-p t :reply "answer"))))
+         (enchiridion.channel.fluxer::+reconnect-base-seconds+ 0.01)
+         ;; Set stability threshold to 1s while connect-once fails after 0.01s without READY:
+         ;; even if connect duration >= threshold (tested with threshold=0 here? no: threshold=1
+         ;; vs connected-at=NIL -> connected-seconds=0 < 1, whereas if connected-at were set
+         ;; to started-before-connect and connect took >=1s, attempt would reset to 1 forever).
+         (enchiridion.channel.fluxer::+reconnect-stable-seconds+ 1)
+         (enchiridion.channel.fluxer::+max-reconnect-attempts+ 2)
+         (calls 0)
+         (enchiridion.llm::*http-request-function*
+           (lambda (url &rest options)
+             (declare (ignore url options))
+             (incf calls)
+             ;; Sleep past +reconnect-stable-seconds+ (1s) on a failing gateway discovery.
+             (sleep 1.05)
+             (error 'enchiridion.errors:transport-error :detail "gateway slow failure"))))
+    (unwind-protect
+         (progn
+           (enchiridion.llm.secrets:register-secret
+            "ENCHIRIDION_FLUXER_SLOW_TOKEN" "1234.secret")
+           (enchiridion.channel:channel-start channel)
+           (ok (= 3 calls))
+           (ok (= 3 (enchiridion.channel.fluxer::fluxer-channel-attempt channel)))
+           (ok (eq :failed (enchiridion.channel:channel-status channel))))
+      (enchiridion.llm.secrets:clear-secrets)
+      (ignore-errors (enchiridion.channel:channel-stop channel)))))

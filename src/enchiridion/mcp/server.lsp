@@ -11,6 +11,9 @@
 (defparameter +mcp-protocol-version+ "2025-03-26"
   "MCP protocol version advertised during initialize.")
 
+(defparameter *mcp-parked-call-timeout-seconds* 300
+  "Maximum seconds a suspended MCP tools/call HTTP thread waits before timing out.")
+
 ;;;; Parked tool calls (suspended mode).
 
 (defstruct (parked-tool-call (:constructor make-parked-tool-call))
@@ -39,6 +42,7 @@
   (call-cv (bordeaux-threads:make-condition-variable :name "mcp-server-call-cv"))
   (pending-calls '() :type list)      ; calls waiting to be yielded to kernel
   (parked-map (make-hash-table :test #'equal) :type hash-table) ; id -> parked-tool-call
+  (parked-call-timeout nil :type (or null real))
   (call-counter 0 :type (integer 0 *))
   (stopped-p nil :type boolean))
 
@@ -160,25 +164,52 @@
              (mcp-tool-result-payload text err-p))
            (mcp-tool-result-payload "No MCP tool handler installed." t)))
       (:suspended
-       (let ((call nil))
+       (let ((call nil)
+             (timed-out-p nil))
          (bordeaux-threads:with-lock-held ((mcp-server-lock server))
+           (when (mcp-server-stopped-p server)
+             (return-from handle-mcp-tools-call
+               (mcp-tool-result-payload "Tool call aborted by host." t)))
            (incf (mcp-server-call-counter server))
-           (let ((cid (format nil "mcp_call_~D" (mcp-server-call-counter server))))
+           (let* ((cid (format nil "mcp_call_~D" (mcp-server-call-counter server)))
+                  (timeout (or (mcp-server-parked-call-timeout server)
+                               *mcp-parked-call-timeout-seconds*))
+                  (deadline (when (and (realp timeout) (plusp timeout))
+                              (+ (get-internal-real-time)
+                                 (* timeout internal-time-units-per-second)))))
              (setf call (make-parked-tool-call :id cid :name name :arguments args-json))
              (setf (gethash cid (mcp-server-parked-map server)) call)
              (setf (mcp-server-pending-calls server)
                    (append (mcp-server-pending-calls server) (list call)))
              (bordeaux-threads:condition-notify (mcp-server-call-cv server))
-             ;; Park until kernel executes the tool and resolves CALL, or server stops/aborts.
-             (loop until (or (parked-tool-call-resolved-p call)
-                             (parked-tool-call-aborted-p call)
-                             (mcp-server-stopped-p server))
-                   do (bordeaux-threads:condition-wait
-                       (parked-tool-call-cv call) (mcp-server-lock server) :timeout 15))))
-         (if (or (parked-tool-call-aborted-p call) (mcp-server-stopped-p server))
-             (mcp-tool-result-payload "Tool call aborted by host." t)
-             (mcp-tool-result-payload (parked-tool-call-result-text call)
-                                      (parked-tool-call-is-error-p call))))))))
+             ;; Park until kernel resolves CALL, server stops/aborts, or deadline expires.
+             (unwind-protect
+                  (loop until (or (parked-tool-call-resolved-p call)
+                                  (parked-tool-call-aborted-p call)
+                                  (mcp-server-stopped-p server))
+                        do (let ((wait-seconds 15))
+                             (when deadline
+                               (let ((rem (/ (- deadline (get-internal-real-time))
+                                             internal-time-units-per-second)))
+                                 (when (<= rem 0)
+                                   (setf timed-out-p t
+                                         (parked-tool-call-aborted-p call) t)
+                                   (return))
+                                 (setf wait-seconds (min 15 rem))))
+                             (bordeaux-threads:condition-wait
+                              (parked-tool-call-cv call) (mcp-server-lock server)
+                              :timeout wait-seconds)))
+               (remhash cid (mcp-server-parked-map server))
+               (setf (mcp-server-pending-calls server)
+                     (delete call (mcp-server-pending-calls server) :test #'eq)))))
+         (cond
+           (timed-out-p
+            (mcp-tool-result-payload "Tool call timed out waiting for host." t))
+           ((or (parked-tool-call-aborted-p call) (mcp-server-stopped-p server))
+            (mcp-tool-result-payload "Tool call aborted by host." t))
+           (t
+            (mcp-tool-result-payload (parked-tool-call-result-text call)
+                                     (parked-tool-call-is-error-p call)))))))))
 
 (defun handle-mcp-jsonrpc-body (server body-text)
   "Dispatch one JSON-RPC request body for SERVER and return a JSON reply string (or NIL for notifications)."
@@ -240,7 +271,7 @@
 
 (defun start-mcp-server (&key (name "enchiridion-bridge") (mode :suspended)
                               (tool-prefix "enchiridion_") (tools '())
-                              direct-handler)
+                              direct-handler parked-call-timeout)
   "Start a loopback Streamable HTTP MCP server on 127.0.0.1 and return MCP-SERVER."
   (let* ((port (pick-free-loopback-port))
          (server (%make-mcp-server
@@ -249,6 +280,7 @@
                   :tool-prefix tool-prefix
                   :tools tools
                   :direct-handler direct-handler
+                  :parked-call-timeout parked-call-timeout
                   :port port
                   :token (random-bearer-token)))
          (acceptor (make-instance 'mcp-acceptor

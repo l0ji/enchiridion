@@ -99,18 +99,24 @@
 (defun antigravity-proactive-quota-check (model now &key (command "agy"))
   "Return a universal-time reset deadline if `agy usage --json` reports MODEL's group exhausted."
   (let* ((cmd (or command "agy"))
+         (cache-hit-p nil)
          (rows
            (bordeaux-threads:with-lock-held (*agy-usage-lock*)
              (unless (hash-table-p *agy-usage-cache*)
                (setf *agy-usage-cache* (make-hash-table :test #'equal)))
              (let ((cached (gethash cmd *agy-usage-cache*)))
-               (if (and (consp cached)
-                        (< (- now (car cached)) *agy-usage-cache-ttl*))
-                   (cdr cached)
-                   (let* ((json (ignore-errors (funcall *agy-usage-runner* cmd)))
-                          (parsed (and (stringp json) (parse-agy-usage-json json))))
-                     (setf (gethash cmd *agy-usage-cache*) (cons now parsed))
-                     parsed))))))
+               (when (and (consp cached)
+                          (< (- now (car cached)) *agy-usage-cache-ttl*))
+                 (setf cache-hit-p t)
+                 (cdr cached))))))
+    (unless cache-hit-p
+      (let* ((json (ignore-errors (funcall *agy-usage-runner* cmd)))
+             (parsed (and (stringp json) (parse-agy-usage-json json))))
+        (bordeaux-threads:with-lock-held (*agy-usage-lock*)
+          (unless (hash-table-p *agy-usage-cache*)
+            (setf *agy-usage-cache* (make-hash-table :test #'equal)))
+          (setf (gethash cmd *agy-usage-cache*) (cons now parsed)))
+        (setf rows parsed)))
     (when rows
       (let ((matching (remove-if-not (lambda (r)
                                        (model-matches-agy-group-p model (getf r :group)))
@@ -172,6 +178,9 @@
   (cwd nil :type (or null string))
   (timeout 120 :type (integer 1 *))
   (mcp-servers '() :type list)
+  (auto-approve-permissions-p nil :type boolean)
+  (allowed-permissions '() :type list)
+  (turn-lock (bordeaux-threads:make-lock "enchiridion-acp-turn"))
   (lock (bordeaux-threads:make-lock "enchiridion-acp-connection"))
   (write-lock (bordeaux-threads:make-lock "enchiridion-acp-write"))
   (rpc-lock (bordeaux-threads:make-lock "enchiridion-acp-rpc"))
@@ -199,7 +208,9 @@
                          (args '("acp" "--stdio" "--disable-telemetry"))
                          (model "gemini-4-neon")
                          (provider-id :antigravity)
-                         cwd (timeout 120) (mcp-servers '()))
+                         cwd (timeout 120) (mcp-servers '())
+                         (auto-approve-permissions-p nil)
+                         (allowed-permissions '()))
   "Return a BACKEND speaking Agent Client Protocol v1 over stdio (e.g. `agy acp`)."
   (%make-acp-connection :command (or command "agy")
                         :args (or args '("acp" "--stdio" "--disable-telemetry"))
@@ -207,7 +218,12 @@
                         :provider-id provider-id
                         :cwd cwd
                         :timeout (max 1 (or timeout 120))
-                        :mcp-servers mcp-servers))
+                        :mcp-servers mcp-servers
+                        :auto-approve-permissions-p (not (null auto-approve-permissions-p))
+                        :allowed-permissions (remove-if-not #'stringp
+                                                            (if (listp allowed-permissions)
+                                                                allowed-permissions
+                                                                '()))))
 
 (defun acp-next-id (conn)
   (bordeaux-threads:with-lock-held ((acp-connection-rpc-lock conn))
@@ -269,13 +285,32 @@
 
 ;;;; Incoming agent requests & dedicated single stdout reader thread.
 
+(defun acp-permission-tool-name (params)
+  "Extract the requested tool name from ACP session/request_permission PARAMS, or NIL."
+  (when (hash-table-p params)
+    (let* ((tc (gethash "toolCall" params))
+           (candidate (or (and (hash-table-p tc) (gethash "name" tc))
+                          (and (hash-table-p tc) (gethash "toolName" tc))
+                          (and (hash-table-p tc) (gethash "title" tc))
+                          (gethash "name" params)
+                          (gethash "toolName" params))))
+      (when (and (stringp candidate) (plusp (length candidate)))
+        candidate))))
+
 (defun acp-permission-allowed-p (conn params)
-  "Auto-approve ACP tool permissions unless the active run has been cancelled.
-Built-in agy tools are disabled via enabledTools: [] and bridged tools run
-inside enchiridion's sandboxed broker."
-  (declare (ignore params))
+  "Return T only when the active run is not cancelled and PARAMS is permitted via
+explicit :AUTO-APPROVE-PERMISSIONS-P, :ALLOWED-PERMISSIONS, or bridged session tools.
+Unknown permission requests are denied by default."
   (let ((run (acp-connection-active-run conn)))
-    (not (and run (acp-prompt-run-cancelled-p run)))))
+    (cond
+      ((and run (acp-prompt-run-cancelled-p run)) nil)
+      ((acp-connection-auto-approve-permissions-p conn) t)
+      (t
+       (let ((tool-name (acp-permission-tool-name params)))
+         (when tool-name
+           (not (null (or (gethash tool-name (acp-connection-session-allowed-tools conn))
+                          (member tool-name (acp-connection-allowed-permissions conn)
+                                  :test #'string=))))))))))
 
 (defun acp-handle-incoming-request (conn msg)
   "Handle a JSON-RPC request initiated by the ACP agent (permissions or unsupported methods)."
@@ -283,7 +318,7 @@ inside enchiridion's sandboxed broker."
         (method (gethash "method" msg))
         (params (gethash "params" msg)))
     (cond
-      ((string= method "session/request_permission")
+      ((and (stringp method) (string= method "session/request_permission"))
        (let* ((run (acp-connection-active-run conn))
               (cancelled-p (and run (acp-prompt-run-cancelled-p run)))
               (options (and (hash-table-p params) (gethash "options" params)))
@@ -292,9 +327,10 @@ inside enchiridion's sandboxed broker."
          (when (and (not cancelled-p) (vectorp options))
            (loop for opt across options
                  when (hash-table-p opt)
-                   do (let ((kind (or (gethash "kind" opt) ""))
+                   do (let ((kind (gethash "kind" opt))
                             (oid (gethash "optionId" opt)))
                         (when (and (null chosen-id)
+                                   (stringp kind)
                                    (if allow-p
                                        (search "allow" kind)
                                        (search "reject" kind)))
@@ -302,7 +338,7 @@ inside enchiridion's sandboxed broker."
          (let ((tc (and (hash-table-p params) (gethash "toolCall" params))))
            (enchiridion.log:log-info
             :llm "ACP permission ~A: name=~A title=~A"
-            (if (and allow-p chosen-id) "approved" "cancelled")
+            (if (and allow-p chosen-id) "approved" "denied")
             (or (and (hash-table-p tc) (gethash "name" tc)) "?")
             (or (and (hash-table-p tc) (gethash "title" tc)) "?")))
          (let ((res (make-hash-table :test #'equal))
@@ -321,25 +357,88 @@ inside enchiridion's sandboxed broker."
 (defun acp-apply-update (run update)
   "Fold one ACP session/update notification payload into RUN."
   (when (and run (hash-table-p update))
-    (let ((kind (or (gethash "sessionUpdate" update) "")))
-      (cond
-        ((string= kind "agent_message_chunk")
-         (let* ((content (gethash "content" update))
-                (text (and (hash-table-p content) (gethash "text" content))))
-           (when (stringp text)
-             (bordeaux-threads:with-lock-held ((acp-prompt-run-lock run))
-               (write-string text (acp-prompt-run-text-stream run))))))
-        ((string= kind "agent_thought_chunk")
-         (let* ((content (gethash "content" update))
-                (text (and (hash-table-p content) (gethash "text" content))))
-           (when (stringp text)
-             (bordeaux-threads:with-lock-held ((acp-prompt-run-lock run))
-               (write-string text (acp-prompt-run-reasoning-stream run))))))
-        ((string= kind "usage_update")
-         (let ((used (gethash "used" update)))
-           (when (and (integerp used) (>= used 0))
-             (bordeaux-threads:with-lock-held ((acp-prompt-run-lock run))
-               (setf (acp-prompt-run-input-tokens run) used)))))))))
+    (let ((kind (gethash "sessionUpdate" update)))
+      (when (stringp kind)
+        (cond
+          ((string= kind "agent_message_chunk")
+           (let* ((content (gethash "content" update))
+                  (text (and (hash-table-p content) (gethash "text" content))))
+             (when (stringp text)
+               (bordeaux-threads:with-lock-held ((acp-prompt-run-lock run))
+                 (write-string text (acp-prompt-run-text-stream run))))))
+          ((string= kind "agent_thought_chunk")
+           (let* ((content (gethash "content" update))
+                  (text (and (hash-table-p content) (gethash "text" content))))
+             (when (stringp text)
+               (bordeaux-threads:with-lock-held ((acp-prompt-run-lock run))
+                 (write-string text (acp-prompt-run-reasoning-stream run))))))
+          ((string= kind "usage_update")
+           (let ((used (gethash "used" update)))
+             (when (and (integerp used) (>= used 0))
+               (bordeaux-threads:with-lock-held ((acp-prompt-run-lock run))
+                 (setf (acp-prompt-run-input-tokens run) used))))))))))
+
+(defun acp-dispatch-incoming-message (conn msg)
+  "Dispatch one parsed JSON-RPC message MSG from CONN's reader thread."
+  (case (enchiridion.mcp:jsonrpc-message-kind msg)
+    (:request (acp-handle-incoming-request conn msg))
+    (:notification
+     (let ((method (gethash "method" msg)))
+       (when (and (stringp method) (string= method "session/update"))
+         (let* ((p (gethash "params" msg))
+                (sid (and (hash-table-p p) (gethash "sessionId" p)))
+                (u (and (hash-table-p p) (gethash "update" p)))
+                (run (acp-connection-active-run conn))
+                (run-sid (and run (acp-prompt-run-session-id run))))
+           (when (and run (or (null sid)
+                              (and (stringp sid) (stringp run-sid)
+                                   (string= sid run-sid))))
+             (acp-apply-update run u))))))
+    ((:response :error)
+     (let* ((id (gethash "id" msg))
+            (is-err (eq (enchiridion.mcp:jsonrpc-message-kind msg) :error))
+            (err (and is-err (gethash "error" msg)))
+            (emsg (when is-err
+                    (let* ((m (or (and (hash-table-p err) (gethash "message" err))
+                                  "ACP JSON-RPC error"))
+                           (d (and (hash-table-p err) (gethash "data" err))))
+                      (if (stringp d) (format nil "~A (~A)" m d) m))))
+            (ecode (and is-err (hash-table-p err) (gethash "code" err)))
+            (res (and (not is-err) (gethash "result" msg)))
+            (run (acp-connection-active-run conn)))
+       (cond
+         ((and run (equal id (acp-prompt-run-rpc-id run)))
+          (bordeaux-threads:with-lock-held ((acp-prompt-run-lock run))
+            (if is-err
+                (setf (acp-prompt-run-error-message run) emsg
+                      (acp-prompt-run-error-code run) (and (integerp ecode) ecode))
+                (progn
+                  (setf (acp-prompt-run-stop-reason run)
+                        (or (and (hash-table-p res) (gethash "stopReason" res))
+                            "end_turn"))
+                  (let ((usage (and (hash-table-p res) (gethash "usage" res))))
+                    (when (hash-table-p usage)
+                      (let ((in-tok (gethash "inputTokens" usage))
+                            (out-tok (gethash "outputTokens" usage)))
+                        (when (and (integerp in-tok) (>= in-tok 0))
+                          (setf (acp-prompt-run-input-tokens run) in-tok))
+                        (when (and (integerp out-tok) (>= out-tok 0))
+                          (setf (acp-prompt-run-output-tokens run) out-tok)))))))
+            (setf (acp-prompt-run-done-p run) t)
+            (bordeaux-threads:condition-notify (acp-prompt-run-cv run))))
+         (t
+          (bordeaux-threads:with-lock-held ((acp-connection-rpc-lock conn))
+            (let ((waiter (gethash id (acp-connection-pending-rpcs conn))))
+              (when waiter
+                (remhash id (acp-connection-pending-rpcs conn))
+                (if is-err
+                    (setf (acp-rpc-waiter-error-message waiter) emsg
+                          (acp-rpc-waiter-error-code waiter)
+                          (and (integerp ecode) ecode))
+                    (setf (acp-rpc-waiter-result waiter) res))
+                (setf (acp-rpc-waiter-done-p waiter) t)
+                (bordeaux-threads:condition-notify
+                 (acp-rpc-waiter-cv waiter)))))))))))
 
 (defun acp-start-reader-thread (conn proc)
   "Start the single dedicated stdout reader thread for PROC on CONN."
@@ -352,62 +451,10 @@ inside enchiridion's sandboxed broker."
                        while line
                        for msg = (enchiridion.mcp:parse-jsonrpc-message line)
                        when msg
-                         do (case (enchiridion.mcp:jsonrpc-message-kind msg)
-                              (:request (acp-handle-incoming-request conn msg))
-                              (:notification
-                               (when (string= (or (gethash "method" msg) "") "session/update")
-                                 (let* ((p (gethash "params" msg))
-                                        (sid (and (hash-table-p p) (gethash "sessionId" p)))
-                                        (u (and (hash-table-p p) (gethash "update" p)))
-                                        (run (acp-connection-active-run conn)))
-                                   (when (and run (or (null sid)
-                                                      (string= sid (acp-prompt-run-session-id run))))
-                                     (acp-apply-update run u)))))
-                              ((:response :error)
-                               (let* ((id (gethash "id" msg))
-                                      (is-err (eq (enchiridion.mcp:jsonrpc-message-kind msg) :error))
-                                      (err (and is-err (gethash "error" msg)))
-                                      (emsg (when is-err
-                                              (let* ((m (or (and (hash-table-p err) (gethash "message" err))
-                                                            "ACP JSON-RPC error"))
-                                                     (d (and (hash-table-p err) (gethash "data" err))))
-                                                (if (stringp d) (format nil "~A (~A)" m d) m))))
-                                      (ecode (and is-err (hash-table-p err) (gethash "code" err)))
-                                      (res (and (not is-err) (gethash "result" msg)))
-                                      (run (acp-connection-active-run conn)))
-                                 (cond
-                                   ((and run (equal id (acp-prompt-run-rpc-id run)))
-                                    (bordeaux-threads:with-lock-held ((acp-prompt-run-lock run))
-                                      (if is-err
-                                          (setf (acp-prompt-run-error-message run) emsg
-                                                (acp-prompt-run-error-code run) (and (integerp ecode) ecode))
-                                          (progn
-                                            (setf (acp-prompt-run-stop-reason run)
-                                                  (or (and (hash-table-p res) (gethash "stopReason" res))
-                                                      "end_turn"))
-                                            (let ((usage (and (hash-table-p res) (gethash "usage" res))))
-                                              (when (hash-table-p usage)
-                                                (let ((in-tok (gethash "inputTokens" usage))
-                                                      (out-tok (gethash "outputTokens" usage)))
-                                                  (when (and (integerp in-tok) (>= in-tok 0))
-                                                    (setf (acp-prompt-run-input-tokens run) in-tok))
-                                                  (when (and (integerp out-tok) (>= out-tok 0))
-                                                    (setf (acp-prompt-run-output-tokens run) out-tok)))))))
-                                      (setf (acp-prompt-run-done-p run) t)
-                                      (bordeaux-threads:condition-notify (acp-prompt-run-cv run))))
-                                   (t
-                                    (bordeaux-threads:with-lock-held ((acp-connection-rpc-lock conn))
-                                      (let ((waiter (gethash id (acp-connection-pending-rpcs conn))))
-                                        (when waiter
-                                          (remhash id (acp-connection-pending-rpcs conn))
-                                          (if is-err
-                                              (setf (acp-rpc-waiter-error-message waiter) emsg
-                                                    (acp-rpc-waiter-error-code waiter)
-                                                    (and (integerp ecode) ecode))
-                                              (setf (acp-rpc-waiter-result waiter) res))
-                                          (setf (acp-rpc-waiter-done-p waiter) t)
-                                          (bordeaux-threads:condition-notify
-                                           (acp-rpc-waiter-cv waiter))))))))))
+                         do (handler-case (acp-dispatch-incoming-message conn msg)
+                              (error (c)
+                                (enchiridion.log:log-warn
+                                 :llm "ACP ignoring malformed incoming frame: ~A" c)))
                        finally (acp-fail-all-waiters conn "Antigravity ACP server closed stdout."))
                (error (c)
                  (acp-fail-all-waiters conn (princ-to-string c)))))
@@ -417,7 +464,8 @@ inside enchiridion's sandboxed broker."
   "Send one JSON-RPC request to CONN and wait up to TIMEOUT seconds for its response."
   (let* ((id (acp-next-id conn))
          (waiter (make-acp-rpc-waiter))
-         (deadline (+ (get-universal-time) (max 1 timeout))))
+         (deadline (+ (get-internal-real-time)
+                      (round (* (max 1 timeout) internal-time-units-per-second)))))
     (bordeaux-threads:with-lock-held ((acp-connection-rpc-lock conn))
       (setf (gethash id (acp-connection-pending-rpcs conn)) waiter))
     (handler-case
@@ -429,7 +477,7 @@ inside enchiridion's sandboxed broker."
         (error c)))
     (bordeaux-threads:with-lock-held ((acp-connection-rpc-lock conn))
       (loop until (or (acp-rpc-waiter-done-p waiter)
-                      (>= (get-universal-time) deadline))
+                      (>= (get-internal-real-time) deadline))
             do (bordeaux-threads:condition-wait (acp-rpc-waiter-cv waiter)
                                                 (acp-connection-rpc-lock conn)
                                                 :timeout 0.2))
@@ -735,7 +783,8 @@ inside enchiridion's sandboxed broker."
   "Wait until RUN finishes OR the suspended MCP bridge receives tool call(s), returning a COMPLETION."
   (let* ((bridge (acp-connection-mcp-bridge conn))
          (limit (or *http-deadline-limit-seconds* (acp-connection-timeout conn)))
-         (deadline (+ (get-universal-time) limit)))
+         (deadline (+ (get-internal-real-time)
+                      (round (* (max 0 limit) internal-time-units-per-second)))))
     (loop
       ;; 1. Check for suspended MCP tool calls to yield back to kernel.lsp.
       (when bridge
@@ -758,65 +807,83 @@ inside enchiridion's sandboxed broker."
                                      pending)
                  :model chosen-model
                  :stop-reason "tool_calls"))))))
-      ;; 2. Check if session/prompt finished or failed.
-      (bordeaux-threads:with-lock-held ((acp-prompt-run-lock run))
-        (when (acp-prompt-run-done-p run)
-          (setf (acp-connection-active-run conn) nil)
-          (let ((emsg (acp-prompt-run-error-message run)))
-            (when emsg
-              (when bridge (enchiridion.mcp:abort-all-parked-calls bridge))
+      ;; 2. Check if session/prompt finished, failed, or timed out (release run lock before I/O or reset).
+      (let ((done-p nil)
+            (timed-out-p nil)
+            (emsg nil)
+            (text "")
+            (reasoning "")
+            (stop "end_turn")
+            (in-tok 0)
+            (out-tok 0))
+        (bordeaux-threads:with-lock-held ((acp-prompt-run-lock run))
+          (cond
+            ((acp-prompt-run-done-p run)
+             (setf done-p t
+                   emsg (acp-prompt-run-error-message run)
+                   text (get-output-stream-string (acp-prompt-run-text-stream run))
+                   reasoning (get-output-stream-string (acp-prompt-run-reasoning-stream run))
+                   stop (acp-prompt-run-stop-reason run)
+                   in-tok (acp-prompt-run-input-tokens run)
+                   out-tok (acp-prompt-run-output-tokens run)))
+            ((>= (get-internal-real-time) deadline)
+             (setf (acp-prompt-run-cancelled-p run) t
+                   timed-out-p t))
+            (t
+             (bordeaux-threads:condition-wait (acp-prompt-run-cv run)
+                                              (acp-prompt-run-lock run)
+                                              :timeout 0.05))))
+        (when done-p
+          (bordeaux-threads:with-lock-held ((acp-connection-lock conn))
+            (when (eq (acp-connection-active-run conn) run)
+              (setf (acp-connection-active-run conn) nil)))
+          (when bridge (enchiridion.mcp:abort-all-parked-calls bridge))
+          (when emsg
+            (bordeaux-threads:with-lock-held ((acp-connection-lock conn))
               (setf (acp-connection-session-id conn) nil
-                    (acp-connection-sent-messages conn) '())
-              (if (acp-quota-error-p emsg)
-                  (error 'enchiridion.errors:rate-limit-error
-                         :status 429 :quota-exhausted-p t :detail emsg)
-                  (error 'enchiridion.errors:backend-error
-                         :backend "antigravity-acp" :detail emsg)))
-            (let ((text (get-output-stream-string (acp-prompt-run-text-stream run)))
-                  (reasoning (get-output-stream-string (acp-prompt-run-reasoning-stream run)))
-                  (stop (acp-prompt-run-stop-reason run))
-                  (in-tok (acp-prompt-run-input-tokens run))
-                  (out-tok (acp-prompt-run-output-tokens run)))
-              ;; Detect quota exhaustion returned as plain warning text with end_turn.
-              (when (and (plusp (length text))
-                         (< (length text) 500)
-                         (or (search "RESOURCE_EXHAUSTED" text)
-                             (search "quota exceeded" (string-downcase text))))
-                (setf (acp-connection-session-id conn) nil
-                      (acp-connection-sent-messages conn) '())
+                    (acp-connection-sent-messages conn) '()))
+            (if (acp-quota-error-p emsg)
                 (error 'enchiridion.errors:rate-limit-error
-                       :status 429 :quota-exhausted-p t :detail text))
-              (if (zerop (length text))
-                  (enchiridion.log:log-warn
-                   :llm "ACP prompt returned empty text: model=~A stop=~A in=~D out=~D reasoning-chars=~D"
-                   chosen-model stop in-tok out-tok (length reasoning))
-                  (enchiridion.log:log-info
-                   :llm "ACP prompt done: model=~A stop=~A in=~D out=~D chars=~D"
-                   chosen-model stop in-tok out-tok (length text)))
-              (return-from acp-wait-for-yield-or-done
-                (%make-completion
-                 :text text
-                 :reasoning-text reasoning
-                 :tool-calls '()
-                 :model chosen-model
-                 :stop-reason stop
-                 :input-tokens in-tok
-                 :output-tokens out-tok)))))
-        ;; 3. Deadline check: mark cancelled, notify agent, and reset process so no stale reader lingers.
-        (when (>= (get-universal-time) deadline)
-          (setf (acp-prompt-run-cancelled-p run) t)
+                       :status 429 :quota-exhausted-p t :detail emsg)
+                (error 'enchiridion.errors:backend-error
+                       :backend "antigravity-acp" :detail emsg)))
+          ;; Detect quota exhaustion returned as plain warning text with end_turn.
+          (when (and (plusp (length text))
+                     (< (length text) 500)
+                     (or (search "RESOURCE_EXHAUSTED" text)
+                         (search "quota exceeded" (string-downcase text))))
+            (bordeaux-threads:with-lock-held ((acp-connection-lock conn))
+              (setf (acp-connection-session-id conn) nil
+                    (acp-connection-sent-messages conn) '()))
+            (error 'enchiridion.errors:rate-limit-error
+                   :status 429 :quota-exhausted-p t :detail text))
+          (if (zerop (length text))
+              (enchiridion.log:log-warn
+               :llm "ACP prompt returned empty text: model=~A stop=~A in=~D out=~D reasoning-chars=~D"
+               chosen-model stop in-tok out-tok (length reasoning))
+              (enchiridion.log:log-info
+               :llm "ACP prompt done: model=~A stop=~A in=~D out=~D chars=~D"
+               chosen-model stop in-tok out-tok (length text)))
+          (return-from acp-wait-for-yield-or-done
+            (%make-completion
+             :text text
+             :reasoning-text reasoning
+             :tool-calls '()
+             :model chosen-model
+             :stop-reason stop
+             :input-tokens in-tok
+             :output-tokens out-tok)))
+        (when timed-out-p
           (when bridge (enchiridion.mcp:abort-all-parked-calls bridge))
           (let ((cancel-params (make-hash-table :test #'equal)))
             (setf (gethash "sessionId" cancel-params) (acp-connection-session-id conn))
             (ignore-errors
               (acp-write-line conn (enchiridion.mcp:make-jsonrpc-notification
                                     "session/cancel" cancel-params))))
-          (acp-reset-process-unlocked conn)
+          (bordeaux-threads:with-lock-held ((acp-connection-lock conn))
+            (acp-reset-process-unlocked conn))
           (error 'enchiridion.errors:http-deadline-exceeded
-                 :detail (format nil "ACP prompt timed out after ~Ds" limit)))
-        (bordeaux-threads:condition-wait (acp-prompt-run-cv run)
-                                         (acp-prompt-run-lock run)
-                                         :timeout 0.05)))))
+                 :detail (format nil "ACP prompt timed out after ~As" limit)))))))
 
 (defun trailing-tool-messages (messages)
   "Return trailing role=\"tool\" messages at the end of MESSAGES (in order)."
@@ -839,48 +906,52 @@ inside enchiridion's sandboxed broker."
 (defmethod complete ((conn acp-connection) messages &key model tools budget)
   "Run one turn (or resume a suspended MCP tool round) against `agy acp`."
   (declare (ignore budget))
-  (bordeaux-threads:with-lock-held ((acp-connection-lock conn))
-    (let* ((chosen-model (or model (acp-connection-model conn)))
-           (bridge (acp-connection-mcp-bridge conn))
-           (active-run (acp-connection-active-run conn))
-           (trailing-tools (trailing-tool-messages messages))
-           (non-system (remove "system" messages :key #'message-role :test #'string=))
-           (fingerprints (mapcar #'message-fingerprint non-system)))
-      ;; Resume path: kernel.lsp executed our yielded tool-calls and returned tool-messages.
-      (when (and active-run bridge trailing-tools
-                 (some (lambda (tm)
-                         (enchiridion.mcp:has-parked-tool-call-p
-                          bridge (message-tool-call-id tm)))
-                       trailing-tools))
-        (dolist (tm trailing-tools)
-          (enchiridion.mcp:resolve-parked-tool-call
-           bridge (message-tool-call-id tm) (message-content tm)))
-        (let ((res (acp-wait-for-yield-or-done conn active-run chosen-model)))
+  ;; Perform message preprocessing outside locks.
+  (let* ((chosen-model (or model (acp-connection-model conn)))
+         (trailing-tools (trailing-tool-messages messages))
+         (non-system (remove "system" messages :key #'message-role :test #'string=))
+         (fingerprints (mapcar #'message-fingerprint non-system))
+         (sys (extract-system-prompt messages)))
+    (bordeaux-threads:with-lock-held ((acp-connection-turn-lock conn))
+      (let ((resume-run nil))
+        (bordeaux-threads:with-lock-held ((acp-connection-lock conn))
+          (let ((bridge (acp-connection-mcp-bridge conn))
+                (active-run (acp-connection-active-run conn)))
+            (cond
+              ;; Resume path: kernel.lsp executed our yielded tool-calls and returned tool-messages.
+              ((and active-run bridge trailing-tools
+                    (some (lambda (tm)
+                            (enchiridion.mcp:has-parked-tool-call-p
+                             bridge (message-tool-call-id tm)))
+                          trailing-tools))
+               (dolist (tm trailing-tools)
+                 (enchiridion.mcp:resolve-parked-tool-call
+                  bridge (message-tool-call-id tm) (message-content tm)))
+               (setf resume-run active-run))
+              ;; Fresh prompt path: if an orphaned run is still active, reset process cleanly.
+              (t
+               (when active-run
+                 (setf (acp-prompt-run-cancelled-p active-run) t)
+                 (acp-reset-process-unlocked conn))
+               (acp-ensure-process conn)
+               (let* ((prior (acp-connection-sent-messages conn))
+                      (can-delta-p (strict-prefix-extension-p prior fingerprints)))
+                 (acp-ensure-session conn sys tools chosen-model *completion-reasoning-effort*
+                                     :force-new-p (and (not (null prior)) (not can-delta-p)))
+                 (let* ((fresh-session-p (null (acp-connection-sent-messages conn)))
+                        (to-send (if fresh-session-p
+                                     messages
+                                     (nthcdr (length prior) non-system)))
+                        (blocks (build-acp-prompt-blocks
+                                 conn to-send
+                                 (and fresh-session-p
+                                      (not (acp-connection-supports-system-prompt-meta-p conn))))))
+                   (setf resume-run (acp-start-prompt conn blocks))))))))
+        ;; Wait outside ACP-CONNECTION-LOCK so ACP-CLOSE can interrupt promptly.
+        (let ((res (acp-wait-for-yield-or-done conn resume-run chosen-model)))
           (when (null (completion-tool-calls res))
-            (setf (acp-connection-sent-messages conn) fingerprints))
-          (return-from complete res)))
-      ;; Fresh prompt path: if an orphaned run is still active, reset process cleanly.
-      (when active-run
-        (setf (acp-prompt-run-cancelled-p active-run) t)
-        (acp-reset-process-unlocked conn))
-      (acp-ensure-process conn)
-      (let* ((sys (extract-system-prompt messages))
-             (prior (acp-connection-sent-messages conn))
-             (can-delta-p (strict-prefix-extension-p prior fingerprints)))
-        (acp-ensure-session conn sys tools chosen-model *completion-reasoning-effort*
-                            :force-new-p (and (not (null prior)) (not can-delta-p)))
-        (let* ((fresh-session-p (null (acp-connection-sent-messages conn)))
-               (to-send (if fresh-session-p
-                            messages
-                            (nthcdr (length prior) non-system)))
-               (blocks (build-acp-prompt-blocks
-                        conn to-send
-                        (and fresh-session-p
-                             (not (acp-connection-supports-system-prompt-meta-p conn)))))
-               (run (acp-start-prompt conn blocks))
-               (res (acp-wait-for-yield-or-done conn run chosen-model)))
-          (when (null (completion-tool-calls res))
-            (setf (acp-connection-sent-messages conn) fingerprints))
+            (bordeaux-threads:with-lock-held ((acp-connection-lock conn))
+              (setf (acp-connection-sent-messages conn) fingerprints)))
           res)))))
 
 ;;;; Model listing, handler registration, OAuth CLI registration, and proactive quota hook.
@@ -928,7 +999,9 @@ inside enchiridion's sandboxed broker."
    :provider-id (provider-id provider)
    :cwd (provider-option provider :cwd)
    :timeout (provider-option provider :timeout 120)
-   :mcp-servers (provider-option provider :mcp-servers)))
+   :mcp-servers (provider-option provider :mcp-servers)
+   :auto-approve-permissions-p (provider-option provider :auto-approve-permissions)
+   :allowed-permissions (provider-option provider :allowed-permissions)))
 
 (register-api-handler
  :antigravity-acp

@@ -707,3 +707,94 @@ previous values are always put back."
     (ok (string= a1 a2))
     (ng (string= a1 b))
     (ok (every (lambda (ch) (find ch "0123456789ABCDEF")) a1))))
+
+(deftest retry-after-parses-http-date-formats ()
+  (let* ((base (encode-universal-time 0 28 7 21 10 2026 0))
+         (enchiridion.llm::*http-date-clock* (lambda () (- base 45))))
+    (testing "IMF-fixdate Retry-After returns seconds until target time"
+      (ok (eql 45 (enchiridion.llm::retry-after-raw-seconds
+                   '(("Retry-After" . "Wed, 21 Oct 2026 07:28:00 GMT")))))
+      (ok (eql 45 (enchiridion.llm::retry-after-seconds
+                   '(("Retry-After" . "Wed, 21 Oct 2026 07:28:00 GMT"))))))
+    (testing "HTTP-date in the past clamps to 0"
+      (let ((enchiridion.llm::*http-date-clock* (lambda () (+ base 120))))
+        (ok (eql 0 (enchiridion.llm::retry-after-raw-seconds
+                    '(("Retry-After" . "Wed, 21 Oct 2026 07:28:00 GMT")))))))
+    (testing "obsolete RFC 850 and asctime formats parse too, invalid calendar dates return NIL"
+      (ok (eql 45 (enchiridion.llm::retry-after-raw-seconds
+                   '(("Retry-After" . "Wednesday, 21-Oct-26 07:28:00 GMT")))))
+      (ok (eql 45 (enchiridion.llm::retry-after-raw-seconds
+                   '(("Retry-After" . "Wed Oct 21 07:28:00 2026")))))
+      (ok (null (enchiridion.llm::retry-after-raw-seconds
+                 '(("Retry-After" . "Sat, 31 Feb 2026 07:28:00 GMT"))))))))
+
+(deftest bounded-response-text-reads-binary-streams-in-chunks ()
+  (let* ((payload (make-string (+ 70000 123) :initial-element #\x))
+         (bytes (enchiridion.compat:encode-utf8 payload))
+         (stream (flexi-streams:make-in-memory-input-stream bytes)))
+    (testing "multi-chunk stream under limit decodes intact"
+      (ok (string= payload (enchiridion.llm::bounded-response-text stream (+ 70000 200)))))
+    (testing "stream exceeding limit raises transport-error"
+      (let* ((over-stream (flexi-streams:make-in-memory-input-stream bytes))
+             (err (handler-case
+                      (progn (enchiridion.llm::bounded-response-text over-stream 1000) nil)
+                    (enchiridion.errors:transport-error (c) c))))
+        (ok err)))))
+
+(defclass test-sse-acceptor (hunchentoot:acceptor)
+  ((handler :initarg :handler :reader test-sse-acceptor-handler)))
+
+(defmethod hunchentoot:acceptor-dispatch-request ((acceptor test-sse-acceptor) request)
+  (declare (ignore request))
+  (funcall (test-sse-acceptor-handler acceptor)))
+
+(deftest sse-stream-resets-idle-timeout-per-chunk-and-aborts-when-stalled ()
+  (let* ((port (enchiridion.mcp::pick-free-loopback-port))
+         (mode :steady))
+    (flet ((dispatch ()
+             (setf (hunchentoot:content-type*) "text/event-stream; charset=utf-8")
+             (let ((out (hunchentoot:send-headers)))
+               (ecase mode
+                 (:steady
+                  ;; Emit 3 chunks spaced 0.15s apart (total ~0.45s > 0.35s idle timeout).
+                  (loop for i from 1 to 3
+                        do (write-sequence
+                            (enchiridion.compat:encode-utf8
+                             (format nil "data: chunk-~D~%~%" i))
+                            out)
+                           (finish-output out)
+                           (sleep 0.15)))
+                 (:stall
+                  (write-sequence
+                   (enchiridion.compat:encode-utf8 (format nil "data: first~%~%"))
+                   out)
+                  (finish-output out)
+                  (sleep 1.5))))))
+      (let ((acceptor (make-instance 'test-sse-acceptor
+                                     :handler #'dispatch
+                                     :address "127.0.0.1"
+                                     :port port
+                                     :access-log-destination nil
+                                     :message-log-destination nil)))
+        (hunchentoot:start acceptor)
+        (unwind-protect
+             (let ((req (enchiridion.llm:make-http-request
+                         :url (format nil "http://127.0.0.1:~D/sse" port)
+                         :timeout 5))
+                   (enchiridion.llm::*sse-idle-timeout-seconds* 0.35)
+                   (enchiridion.llm::*sse-max-duration-seconds* 10))
+               (testing "healthy stream active past idle-timeout succeeds"
+                 (let ((seen '()))
+                   (enchiridion.llm:http-post-sse
+                    req (lambda (ev data) (declare (ignore ev)) (push data seen)))
+                   (ok (equal '("chunk-1" "chunk-2" "chunk-3") (nreverse seen)))))
+               (testing "stalled stream raises http-deadline-exceeded"
+                 (setf mode :stall)
+                 (let ((err (handler-case
+                                (progn
+                                  (enchiridion.llm:http-post-sse
+                                   req (lambda (ev data) (declare (ignore ev data))))
+                                  nil)
+                              (enchiridion.errors:http-deadline-exceeded (c) c))))
+                   (ok err))))
+          (ignore-errors (hunchentoot:stop acceptor :soft t)))))))

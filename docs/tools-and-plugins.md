@@ -1,6 +1,6 @@
 # Tools and plugins
 
-Tools are functions the model can call during a turn. Enchiridion ships with 12
+Tools are functions the model can call during a turn. Enchiridion ships with 18
 built-in tools and lets you (or the agent) add more as Lisp plugins under
 `agents/default/tools/` or `agents/default/skills/`.
 
@@ -25,7 +25,13 @@ Run `enchiridion tools list` to see token costs and descriptions, or
 | `blockops` | Lists, reads, patches, or appends to `SOUL.md`, `OPERATOR.md`, or `WORLD.md` |
 | `memory` | Saves a named memory to the store |
 | `canary` | Proposes a shadow T2 retrieval canary check |
+| `recall-children` | Drills down into a summary node to inspect its child summaries and source episodes |
 | `meta` | Reads `journey`, authors `tools/NAME.lsp` or `skills/NAME.md`, records bootstrap steps, undoes last commit, or triggers `reload` |
+| `discover-tools` | Searches deferred tools by query or activates one by name |
+| `presence` | Sets or clears a short (at most 128 chars) public custom status |
+| `paperclip` | Files, lists, or resolves harness feedback (`paperclips`) for the operator |
+| `send-message` | Sends a chat message immediately while a turn is still running (supported chat channels) |
+| `message-operator` | Sends a proactive DM to the operator during sleep passes when enabled |
 | `web` | Fetches an `http(s)://` URL or queries DuckDuckGo's JSON API (20s timeout) |
 
 Tool results over 8,000 characters are truncated in the prompt, with the full

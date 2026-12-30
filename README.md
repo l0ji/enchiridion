@@ -4,8 +4,8 @@ enchiridion is an unstable autonomous agent harness with a strange memory model.
 
 ## Requirements
 
-- UNIX box
-- Nix, Docker or SBCL knowledge
+- UNIX box (Linux required for Docker Compose's default `hidepid=2` `/proc` isolation; macOS Docker Desktop and rootless Docker need `ENCHIRIDION_HIDEPID=0` and `ENCHIRIDION_REQUIRE_HIDEPID=0`)
+- Nix or Docker (host SBCL also works with Quicklisp dependencies and Git on `PATH`)
 
 ## Build and test
 
@@ -29,6 +29,9 @@ nix run .#enchiridion -- help               # more!
 ```
 
 ## Docker
+
+Copy `config.example.lsp` to `config.lsp` before running `docker compose` so
+Docker does not create an empty `./config.lsp` directory.
 
 ```sh
 cp config.example.lsp config.lsp              # modify these two

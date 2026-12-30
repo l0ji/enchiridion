@@ -3,11 +3,22 @@
 Docker Compose is the supported server deployment. It runs the supervisor as
 `root` (holding secrets in memory), drops the broker, tools, and agent code to
 `uid 1000`, and keeps state in a named volume. Requirements: Linux with Docker
-Engine and Compose v2.
+Engine and Compose >= 2.24 (required for `env_file` `required: false`).
+
+`compose.yml` enables `ENCHIRIDION_REQUIRE_HIDEPID: "1"` with `cap_add:
+[SYS_ADMIN]` to remount `/proc` with `hidepid=2`. This requires a Linux host
+with Docker Engine and fails on macOS Docker Desktop, rootless Docker, or
+AppArmor-restricted hosts that block `/proc` remounts. On macOS Docker Desktop
+or rootless Docker, override `ENCHIRIDION_HIDEPID: "0"` and
+`ENCHIRIDION_REQUIRE_HIDEPID: "0"` in a `compose.override.yml`. On AppArmor-restricted
+Linux hosts, either permit `/proc` remounts in your container AppArmor profile
+or opt out the same way.
 
 ## Docker Compose setup
 
-1. Copy the config and secret templates:
+1. Copy the config and secret templates **before** running `docker compose`
+   (if `./config.lsp` is missing, Docker creates an empty directory at that
+   path):
 
    ```sh
    cp config.example.lsp config.lsp
@@ -182,10 +193,12 @@ The container relies on four entrypoint checks (do not set `user:` or `--user`):
    process to `uid 1000` (`agent`).
 2. **`/run/secrets` tmpfs (`mode=0700`):** secrets are read once into memory and
    unlinked from disk.
-3. **`/proc` remounted `hidepid=2`** (requires `SYS_ADMIN`, enforced by
-   `ENCHIRIDION_REQUIRE_HIDEPID=1`): prevents `uid 1000` from inspecting
-   `/proc/1/environ`. Set `ENCHIRIDION_HIDEPID=0` only if you accept that
-   tradeoff.
+3. **`/proc` remounted `hidepid=2`** (requires Linux, `SYS_ADMIN`, and
+   permission to remount `/proc`; enforced by `ENCHIRIDION_REQUIRE_HIDEPID=1`):
+   prevents `uid 1000` from inspecting `/proc/1/environ`. On macOS Docker
+   Desktop, rootless Docker, or AppArmor-restricted hosts that block `/proc`
+   remounts, set both `ENCHIRIDION_HIDEPID=0` and `ENCHIRIDION_REQUIRE_HIDEPID=0`
+   only if you accept that tradeoff.
 4. **Root-owned `config.lsp`:** Compose mounts your host `config.lsp` read-only
    and the entrypoint copies it to `/etc/enchiridion/config.lsp` so `uid 1000`
    cannot modify it.

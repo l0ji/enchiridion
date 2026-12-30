@@ -20,7 +20,8 @@ section keywords followed by `(key value)` entries:
 ```
 
 Use `t` / `nil` for booleans, quotes for strings, and unquoted numbers. Unknown
-keys are silently ignored; verify key spelling carefully.
+keys and mistyped numeric settings emit warnings on startup; verify key spelling
+carefully.
 
 ## `:llm`
 
@@ -33,7 +34,11 @@ keys are silently ignored; verify key spelling carefully.
 | `:model-primary` | `nil` | Conversation/tool model (unset uses provider default) |
 | `:model-cheap` | `nil` | Memory summary/maintenance model (falls back to primary) |
 | `:model-sleep` | `nil` | Background work model (falls back to primary) |
+| `:model-critic` | `nil` | Critic model for evaluations (falls back to primary) |
 | `:max-tokens` | `4096` (in example) | Max reply tokens (omitting removes OpenAI cap; Messages defaults to `4096`) |
+| `:rotation-cooldown-seconds` | `300` | Cooldown in seconds after a rate-limit or quota failure before retrying a rotated model |
+| `:mcp-servers` | `nil` | External MCP servers (list of plists with `:name` and `:url` or `:command`/`:args`) |
+| `:adaptation-operator-channels` | `("cli")` | Channels whose DMs count as `ADAPT.md` operator evidence |
 | `:providers` | shipped rows | List of provider rows to add or override by `:id` |
 | `:providers-url` | `"https://models.dev/api.json"` | Catalog source URL |
 | `:providers-ttl-seconds` | `86400` (in example) | Catalog cache TTL in seconds (omitting makes cache always stale) |
@@ -150,6 +155,8 @@ Default `:block-limits`: `(:persona 6000 :operator 1600 :world 3000 :adapt 1200
 | `:push-max-fraction` | `0.5` | Context share reserved for push candidates |
 | `:record-sleep` | `t` | Log sleep and compaction turns |
 | `:pack-chars` | `4450` | Character budget for the retrieved context pack |
+| `:min-pack-score` | `0.0` | Minimum retrieval score required to include a record in the context pack |
+| `:scope-filter` | `nil` | When non-nil, filter learned state rows to the active channel/context scope |
 | `:maintenance-batch` | `200` | Episodes scored per maintenance batch |
 | `:graph-limit` | `20000` | Max lexical link rows loaded per retrieval |
 | `:rerank` | `nil` | Use `:model-cheap` to rerank top 30 candidates per turn |
@@ -238,4 +245,18 @@ toward the scheduled allowance.
 | `ENCHIRIDION_HTTP_TOKEN` | Default HTTP webhook bearer token |
 | `DISCORD_BOT_TOKEN` | Default Discord bot token |
 | `ENCHIRIDION_LOG_FILE` | Readable service log for Discord `/logs` |
+| `ENCHIRIDION_LOG_LEVEL` | Override log level (`debug`, `info`, `warn`, `error`) |
+| `ENCHIRIDION_AGENT_HOME` | Home directory (`HOME` and XDG base) passed to the unprivileged broker child |
+| `ENCHIRIDION_AGENT_PATH` | `PATH` passed to the unprivileged broker child |
+| `ENCHIRIDION_OAUTH_STORE` | Path to the OAuth credential store file |
 | `FLUXER_BOT_TOKEN` | Default Fluxer bot token |
+
+## Compose interpolation variables
+
+`compose.yml` reads these optional variables from `.env` or the shell:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ENCHIRIDION_IMAGE` | `enchiridion:0.1.0` | Image name and tag |
+| `ENCHIRIDION_BUILD_TARGET` | `runtime` | Dockerfile build target (`runtime`, `nix-runtime`, `nix-browser-client`, `browser-worker`) |
+| `ENCHIRIDION_PORT` | `8787` | Host loopback port mapped to container port `8787` |

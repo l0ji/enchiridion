@@ -485,19 +485,36 @@ slash."
                     (and root
                          (merge-pathnames
                           "config.lsp" (uiop:ensure-directory-pathname root)))))))))
-    (when (and path (probe-file path))
-      (if root-p (check-root-config-path path) (probe-file path)))))
+    (let ((resolved (and path (probe-file path))))
+      (when resolved
+        (when (uiop:directory-pathname-p resolved)
+          (error 'enchiridion.errors:configuration-error
+                 :key :config
+                 :detail (format nil "~A is a directory, not a file. ~
+                                      If Docker created it, remove the directory, ~
+                                      copy config.example.lsp to config.lsp, and retry."
+                                 resolved)))
+        (if root-p (check-root-config-path path) resolved)))))
 
 (declaim (ftype (function () t) read-config))
 
 (defun read-config ()
   "Load config.lsp if present, set *CONFIG* and *CONFIG-SOURCE*, and return it.
-Falls back to DEFAULT-CONFIG when no file is found."
+Falls back to DEFAULT-CONFIG when no file is found. Signals CONFIGURATION-ERROR
+when a config file loads without setting ENCHIRIDION.USER:*ENCHIRIDION-CONFIG*."
   (let ((path (config-path)))
     (setf *config-source* (or path :defaults))
     (when path
+      (set 'enchiridion.user::*enchiridion-config* nil)
       ;; Load operator-authored config.lsp.
-      (load path :verbose nil :print nil))
+      (load path :verbose nil :print nil)
+      (unless (and (boundp 'enchiridion.user::*enchiridion-config*)
+                   (consp (symbol-value 'enchiridion.user::*enchiridion-config*)))
+        (error 'enchiridion.errors:configuration-error
+               :key :config
+               :detail (format nil "~A did not set enchiridion.user:*enchiridion-config* to a configuration list. ~
+                                    Ensure the file starts with (in-package #:enchiridion.user) and sets *enchiridion-config*."
+                               path))))
     (setf *config*
           (or (and (boundp 'enchiridion.user::*enchiridion-config*)
                    (symbol-value 'enchiridion.user::*enchiridion-config*))
@@ -553,9 +570,9 @@ Falls back to DEFAULT-CONFIG when no file is found."
 (declaim (ftype (function (t) list) config-warnings))
 
 (defun config-warnings (config)
-  "Return warning strings for unrecognized sections, channels, or keys in CONFIG.
-Never includes configured values so secrets are never echoed."
-  (when (and (consp config) (keywordp (first config)) (consp (second config)))
+  "Return warning strings for unrecognized sections, channels, keys, or mistyped
+numeric settings in CONFIG. Never includes configured values so secrets are never echoed."
+  (when (and (consp config) (keywordp (first config)))
     (let* ((shipped (default-config))
            (warnings '())
            (current-section nil)
@@ -565,35 +582,75 @@ Never includes configured values so secrets are never echoed."
                    (push (format nil "unknown ~A ~S~@[ in ~S~]~@[ (did you mean ~S?)~]"
                                  kind unknown context near)
                          warnings)))
+               (value-kind (value)
+                 (cond ((stringp value) "a string")
+                       ((keywordp value) "a keyword")
+                       ((symbolp value) "a symbol")
+                       ((consp value) "a list")
+                       (t "a non-number")))
+               (check-numeric (key value default context)
+                 (cond
+                   ((null value) nil)
+                   ((and (integerp default) (not (integerp value)))
+                    (push (format nil "~S~@[ in ~S~] expects an integer, not ~A"
+                                  key context (value-kind value))
+                          warnings))
+                   ((and (realp default) (not (integerp default)) (not (realp value)))
+                    (push (format nil "~S~@[ in ~S~] expects a number, not ~A"
+                                  key context (value-kind value))
+                          warnings))))
                (section-known-keys (section)
                  (let ((base (mapcar #'first (config-section shipped section))))
                    (if (eq section :llm)
                        (append base +extra-llm-keys+)
                        base))))
-        (dolist (item config)
-          (cond
-            ((keywordp item)
-             (setf current-section item)
-             (unless (member item +config-sections+ :test #'eq)
-               (note-unknown item "section" nil +config-sections+ 2)))
-            ((and (consp item) (keywordp (first item)) current-section)
-             (cond
-               ((not (member current-section +config-sections+ :test #'eq))
-                nil)
-               ((eq current-section :channels)
-                (let ((channel (first item)))
-                  (if (member channel known-channels :test #'eq)
-                      (let ((known-opts (mapcar #'first
-                                                (rest (assoc channel
-                                                             (config-section shipped :channels)
-                                                             :test #'eq)))))
-                        (dolist (opt (rest item))
-                          (when (and (consp opt) (keywordp (first opt))
-                                     (not (member (first opt) known-opts :test #'eq)))
-                            (note-unknown (first opt) "channel option" channel known-opts 3))))
-                      (note-unknown channel "channel" :channels known-channels 2))))
-               (t
-                (let ((known (section-known-keys current-section)))
-                  (unless (member (first item) known :test #'eq)
-                    (note-unknown (first item) "key" current-section known 3)))))))))
+        (if (consp (second config))
+            (dolist (item config)
+              (cond
+                ((keywordp item)
+                 (setf current-section item)
+                 (unless (member item +config-sections+ :test #'eq)
+                   (note-unknown item "section" nil +config-sections+ 2)))
+                ((and (consp item) (keywordp (first item)) current-section)
+                 (cond
+                   ((not (member current-section +config-sections+ :test #'eq))
+                    nil)
+                   ((eq current-section :channels)
+                    (let ((channel (first item)))
+                      (if (member channel known-channels :test #'eq)
+                          (let* ((shipped-opts (rest (assoc channel
+                                                            (config-section shipped :channels)
+                                                            :test #'eq)))
+                                 (known-opts (mapcar #'first shipped-opts)))
+                            (dolist (opt (rest item))
+                              (when (and (consp opt) (keywordp (first opt)))
+                                (if (member (first opt) known-opts :test #'eq)
+                                    (check-numeric (first opt) (second opt)
+                                                   (second (assoc (first opt) shipped-opts :test #'eq))
+                                                   channel)
+                                    (note-unknown (first opt) "channel option" channel known-opts 3)))))
+                          (note-unknown channel "channel" :channels known-channels 2))))
+                   (t
+                    (let ((known (section-known-keys current-section)))
+                      (if (member (first item) known :test #'eq)
+                          (check-numeric (first item) (second item)
+                                         (second (assoc (first item)
+                                                        (config-section shipped current-section)
+                                                        :test #'eq))
+                                         current-section)
+                          (note-unknown (first item) "key" current-section known 3))))))))
+            (let ((known (section-known-keys :llm))
+                  (shipped-llm (config-section shipped :llm)))
+              (when (oddp (length config))
+                (push "flat configuration has an odd number of elements" warnings))
+              (loop for tail on config by #'cddr
+                    while (cdr tail)
+                    for key = (first tail)
+                    for value = (second tail)
+                    when (keywordp key)
+                      do (if (member key known :test #'eq)
+                             (check-numeric key value
+                                            (second (assoc key shipped-llm :test #'eq))
+                                            :llm)
+                             (note-unknown key "key" :llm known 3))))))
       (nreverse warnings))))

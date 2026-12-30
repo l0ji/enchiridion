@@ -1,9 +1,13 @@
 # Configuration
 
 Settings live in `config.lsp` (a quoted Lisp plist) and credentials live in
-`.env` (`NAME=VALUE`, mode `600`). Both files are gitignored; start by copying
-`config.example.lsp` and `.env.example`. Restart enchiridion after editing
-either file.
+`.env` (`NAME=VALUE`, mode `600`). Both files are gitignored; copy
+`config.example.lsp` to `config.lsp` and `.env.example` to `.env` before
+starting (especially before `docker compose`, so Docker does not create an empty
+`./config.lsp` directory). `config.lsp` must begin with
+`(in-package #:enchiridion.user)` and set `*enchiridion-config*`. Unknown keys
+and mistyped numeric settings emit warnings on startup. Restart enchiridion
+after editing either file.
 
 This page covers the settings most deployments need. For every configuration key
 and environment variable, see the [Settings reference](config-reference.md).

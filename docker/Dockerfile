@@ -151,6 +151,8 @@ CMD ["/usr/local/bin/browser-start"]
 
 # Optional self-contained Nix runtime (uid 1000 single-user store, persisted via /nix volume).
 FROM runtime AS nix-runtime
+ARG NIX_VERSION=2.28.0
+ARG NIX_INSTALL_SHA256=c8a3eba46efa6bbaae55b97cf40ff55edcdb7d1425b4f428c7b02df3ab1bf7af
 USER 0:0
 RUN set -eux; \
     apt-get update; \
@@ -168,7 +170,10 @@ RUN set -eux; \
       'build-users-group =' \
       'auto-optimise-store = true' \
       > /etc/nix/nix.conf; \
-    su -s /bin/sh agent -c 'curl -fsSL https://nixos.org/nix/install | sh -s -- --no-daemon --no-modify-profile'; \
+    curl -fsSLo /tmp/nix-install "https://releases.nixos.org/nix/nix-${NIX_VERSION}/install"; \
+    echo "${NIX_INSTALL_SHA256}  /tmp/nix-install" | sha256sum -c -; \
+    su -s /bin/sh agent -c 'sh /tmp/nix-install --no-daemon --no-modify-profile'; \
+    rm -f /tmp/nix-install; \
     cp -a /nix /opt/nix-seed
 ENV NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     NIX_PATH=nixpkgs=channel:nixos-unstable

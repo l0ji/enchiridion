@@ -432,3 +432,193 @@
     (ok (search ":CHANNELS" joined))
     (ok (search ":ROOM-DEBOUNCE-SECONDS" joined))
     (ok (null (search "sk-secret-value" joined)))))
+
+
+(deftest config-path-rejects-directory-config-lsp ()
+  (with-config-scratch (scratch)
+    (let ((dir-config (merge-pathnames "dir/config.lsp/" scratch)))
+      (ensure-directories-exist dir-config)
+      (with-environment ("ENCHIRIDION_CONFIG"
+                         (string-right-trim "/" (namestring dir-config)))
+        (ok (signals (enchiridion::config-path)
+                     'enchiridion.errors:configuration-error))
+        (ok (signals (enchiridion:read-config)
+                     'enchiridion.errors:configuration-error))))))
+
+(deftest read-config-rejects-file-that-does-not-set-config-var ()
+  (with-config-scratch (scratch)
+    (let ((bad-pkg (merge-pathnames "wrong-pkg-config.lsp" scratch))
+          (nil-cfg (merge-pathnames "nil-config.lsp" scratch)))
+      (with-open-file (stream bad-pkg :direction :output :if-exists :supersede)
+        (write-string "(defparameter *enchiridion-config* '(:llm (:provider :openai)))"
+                      stream))
+      (with-open-file (stream nil-cfg :direction :output :if-exists :supersede)
+        (write-string "(in-package #:enchiridion.user) (defparameter *enchiridion-config* nil)"
+                      stream))
+      (dolist (path (list bad-pkg nil-cfg))
+        (with-environment ("ENCHIRIDION_CONFIG" (namestring path))
+          (let ((enchiridion:*config* nil)
+                (enchiridion:*config-source* nil))
+            (progv '(enchiridion.user::*enchiridion-config*)
+                '((:llm (:provider :stale)))
+              (ok (signals (enchiridion:read-config)
+                           'enchiridion.errors:configuration-error)))))))))
+
+(deftest config-warnings-check-flat-configs-and-numeric-types ()
+  (testing "flat config unknown keys and mistyped numeric values"
+    (let* ((bad '(:backend :openai :max-token 4096 :max-tokens "4096"
+                  :api-key-env "sk-secret-value"))
+           (warnings (enchiridion:config-warnings bad))
+           (joined (format nil "~{~A~^~%~}" warnings)))
+      (ok (= 2 (length warnings)))
+      (ok (search ":MAX-TOKENS" joined))
+      (ok (search "integer" joined))
+      (ok (null (search "sk-secret-value" joined)))))
+  (testing "flat config odd length"
+    (let ((warnings (enchiridion:config-warnings '(:backend :openai :max-tokens))))
+      (ok (some (lambda (w) (search "odd" w)) warnings))))
+  (testing "sectioned config mistyped numeric values"
+    (let* ((bad '(:llm (:max-tokens "4096")
+                  :channels (:http (:port "8787"))
+                  :sleep (:interval-seconds :fast)
+                  :memory (:min-pack-score "0.5")))
+           (warnings (enchiridion:config-warnings bad))
+           (joined (format nil "~{~A~^~%~}" warnings)))
+      (ok (= 4 (length warnings)))
+      (ok (search ":MAX-TOKENS" joined))
+      (ok (search ":PORT" joined))
+      (ok (search ":INTERVAL-SECONDS" joined))
+      (ok (search ":MIN-PACK-SCORE" joined)))))
+
+(defun ensure-main-test-definitions ()
+  "Load the target definitions from src/main.lsp into ENCHIRIDION.MAIN."
+  (unless (find-package :enchiridion.main)
+    (let ((*read-eval* nil)
+          (*package* (find-package :cl-user)))
+      (with-open-file (stream (asdf:system-relative-pathname "enchiridion" "src/main.lsp"))
+        (loop for form = (read stream nil nil)
+              while form
+              when (and (consp form)
+                        (eq (first form) 'defpackage)
+                        (string= (string (second form)) "ENCHIRIDION.MAIN"))
+                do (eval form) (return)))))
+  (let ((*read-eval* nil)
+        (*package* (find-package :enchiridion.main))
+        (targets '("WAIT-FOR-TERMINAL-WORKER" "CLOSE-CONTEXT" "PARSE-PORT-STRING"
+                   "HTTP-ENTRY" "SPLIT-OPTIONS" "VALIDATE-OPTIONS"
+                   "SUPERVISOR-COMMAND-P" "RUN-DOCTOR" "FIRST-LAUNCH-P" "MAIN")))
+    (with-open-file (stream (asdf:system-relative-pathname "enchiridion" "src/main.lsp"))
+      (loop for form = (read stream nil nil)
+            while form
+            when (or (and (consp form)
+                          (eq (first form) 'defstruct)
+                          (let ((head (second form)))
+                            (and head
+                                 (string= (symbol-name (if (consp head) (first head) head))
+                                          "CONTEXT"))))
+                     (and (consp form)
+                          (eq (first form) 'defun)
+                          (symbolp (second form))
+                          (member (symbol-name (second form)) targets :test #'string=)))
+              do (eval form)))))
+
+(deftest main-port-validation-rejects-non-integer-and-out-of-range ()
+  (ensure-main-test-definitions)
+  (let ((validate (find-symbol "VALIDATE-OPTIONS" :enchiridion.main))
+        (http-entry (find-symbol "HTTP-ENTRY" :enchiridion.main))
+        (parse-port (find-symbol "PARSE-PORT-STRING" :enchiridion.main)))
+    (ok (= 1 (funcall parse-port "1")))
+    (ok (= 8787 (funcall parse-port "8787")))
+    (ok (= 65535 (funcall parse-port "65535")))
+    (dolist (bad '("8787abc" "0" "65536" "99999" "-1" "+8787" " 8787" ""))
+      (ok (null (funcall parse-port bad)))
+      (ok (stringp (funcall validate (list :channel "http" :port bad))))
+      (ok (signals (funcall http-entry (enchiridion:default-config) (list :port bad))
+                   'enchiridion.errors:usage-error)))
+    (ok (null (funcall validate (list :channel "http" :port "8787"))))
+    (ok (= 8787 (getf (funcall http-entry (enchiridion:default-config) (list :port "8787"))
+                      :port)))))
+
+(deftest close-context-tears-down-even-when-terminal-worker-is-alive ()
+  (ensure-main-test-definitions)
+  (let* ((make-ctx (find-symbol "%MAKE-CONTEXT" :enchiridion.main))
+         (close-ctx (find-symbol "CLOSE-CONTEXT" :enchiridion.main))
+         (stop-flag nil)
+         (worker (bordeaux-threads:make-thread
+                  (lambda ()
+                    (loop until stop-flag do (sleep 0.02)))
+                  :name "test-terminal-worker"))
+         (ctx (funcall make-ctx
+                       :broker :fake-broker
+                       :session :fake-session
+                       :store :fake-store
+                       :started-p t
+                       :terminal-worker worker))
+         (browser-shut nil)
+         (broker-stopped nil)
+         (session-ended nil)
+         (store-forgotten nil)
+         (store-closed nil)
+         (orig-browser (symbol-function 'enchiridion.browser:shutdown))
+         (orig-broker (symbol-function 'enchiridion.tools.broker:broker-stop))
+         (orig-session (symbol-function 'enchiridion.kernel:end-session))
+         (orig-flush (symbol-function 'enchiridion.memory:flush-retrieval-captures))
+         (orig-forget (symbol-function 'enchiridion.media:forget-store))
+         (orig-close (symbol-function 'enchiridion.memory.store:close-store)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'enchiridion.browser:shutdown)
+                 (lambda () (setf browser-shut t))
+                 (symbol-function 'enchiridion.tools.broker:broker-stop)
+                 (lambda (b) (declare (ignore b)) (setf broker-stopped t))
+                 (symbol-function 'enchiridion.kernel:end-session)
+                 (lambda (s) (declare (ignore s)) (setf session-ended t))
+                 (symbol-function 'enchiridion.memory:flush-retrieval-captures)
+                 (lambda (&key timeout) (declare (ignore timeout)) nil)
+                 (symbol-function 'enchiridion.media:forget-store)
+                 (lambda (s) (declare (ignore s)) (setf store-forgotten t))
+                 (symbol-function 'enchiridion.memory.store:close-store)
+                 (lambda (s) (declare (ignore s)) (setf store-closed t)))
+           ;; Simulate a worker that finishes shortly after close-context starts waiting.
+           (bordeaux-threads:make-thread
+            (lambda () (sleep 0.05) (setf stop-flag t))
+            :name "test-terminal-worker-stopper")
+           (funcall close-ctx ctx)
+           (ok browser-shut)
+           (ok broker-stopped)
+           (ok session-ended)
+           (ok store-forgotten)
+           (ok store-closed))
+      (setf stop-flag t)
+      (setf (symbol-function 'enchiridion.browser:shutdown) orig-browser
+            (symbol-function 'enchiridion.tools.broker:broker-stop) orig-broker
+            (symbol-function 'enchiridion.kernel:end-session) orig-session
+            (symbol-function 'enchiridion.memory:flush-retrieval-captures) orig-flush
+            (symbol-function 'enchiridion.media:forget-store) orig-forget
+            (symbol-function 'enchiridion.memory.store:close-store) orig-close))))
+
+(deftest main-channel-flags-are-not-hijacked-by-first-launch ()
+  (ensure-main-test-definitions)
+  (let* ((main-fn (find-symbol "MAIN" :enchiridion.main))
+         (first-launch-sym (find-symbol "FIRST-LAUNCH-P" :enchiridion.main))
+         (print-launch-sym (find-symbol "PRINT-FIRST-LAUNCH" :enchiridion.main))
+         (run-sup-sym (find-symbol "RUN-SUPERVISED-COMMAND" :enchiridion.main))
+         (called nil)
+         (orig-first (symbol-function first-launch-sym))
+         (orig-print (and (fboundp print-launch-sym) (symbol-function print-launch-sym)))
+         (orig-sup (and (fboundp run-sup-sym) (symbol-function run-sup-sym))))
+    (unwind-protect
+         (progn
+           (setf (symbol-function first-launch-sym) (lambda () t)
+                 (symbol-function print-launch-sym)
+                 (lambda () (setf called :first-launch) 0)
+                 (symbol-function run-sup-sym)
+                 (lambda (name args &optional options)
+                   (setf called (list :supervised name args options))
+                   0))
+           (ok (zerop (funcall main-fn "--channel" "http" "--bind" "127.0.0.1" "--port" "8787")))
+           (ok (equal '(:supervised "serve" () (:channel "http" :bind "127.0.0.1" :port "8787"))
+                      called)))
+      (setf (symbol-function first-launch-sym) orig-first)
+      (when orig-print (setf (symbol-function print-launch-sym) orig-print))
+      (when orig-sup (setf (symbol-function run-sup-sym) orig-sup)))))

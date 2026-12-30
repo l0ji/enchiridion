@@ -632,11 +632,23 @@ turn: the builtins still work, and the agent is told what happened."
     (setf (context-started-p context) t))
   context)
 
+(defun wait-for-terminal-worker (context &key (seconds 2))
+  "Wait up to SECONDS for the interactive terminal worker thread to exit."
+  (let ((worker (context-terminal-worker context))
+        (self (bordeaux-threads:current-thread)))
+    (when (and worker
+               (not (eq worker self))
+               (bordeaux-threads:thread-alive-p worker))
+      (let ((deadline (+ (get-internal-real-time)
+                         (* seconds internal-time-units-per-second))))
+        (loop while (and (bordeaux-threads:thread-alive-p worker)
+                         (< (get-internal-real-time) deadline))
+              do (sleep 0.05)))))
+  nil)
+
 (defun close-context (context)
   "Stop the broker, close the session and the store, and return NIL."
-  (when (and (context-terminal-worker context)
-             (bordeaux-threads:thread-alive-p (context-terminal-worker context)))
-    (return-from close-context nil))
+  (wait-for-terminal-worker context)
   (enchiridion.browser:shutdown)
   (when (context-started-p context)
     (ignore-errors (enchiridion.tools.broker:broker-stop (context-broker context))))
@@ -1415,6 +1427,17 @@ answers 503 with the reason and the process keeps running."
           (error (condition) (list :ok-p nil :error (princ-to-string condition))))
         (list :ok-p nil :error "no memory store is open"))))
 
+(declaim (ftype (function (t) (or null (integer 1 65535))) parse-port-string))
+
+(defun parse-port-string (text)
+  "Parse TEXT as a TCP port number in 1..65535, or return NIL."
+  (when (and (stringp text)
+             (plusp (length text))
+             (every #'digit-char-p text))
+    (let ((number (parse-integer text :junk-allowed nil)))
+      (when (and number (<= 1 number 65535))
+        number))))
+
 (declaim (ftype (function (t list) list) http-entry))
 
 (defun http-entry (config options)
@@ -1428,7 +1451,12 @@ number in range."
     (when (getf options :bind)
       (setf (getf entry :bind) (getf options :bind)))
     (when (getf options :port)
-      (setf (getf entry :port) (parse-integer (getf options :port) :junk-allowed t)))
+      (setf (getf entry :port)
+            (or (parse-port-string (getf options :port))
+                (error 'enchiridion.errors:usage-error
+                       :argument (getf options :port)
+                       :detail (format nil "The port must be a number between 1 and 65535, not ~A."
+                                       (getf options :port))))))
     (when (getf options :token-env)
       (setf (getf entry :token-env) (getf options :token-env)))
     entry))
@@ -1790,9 +1818,7 @@ a port that is not a port."
         ((and (or (getf options :bind) (getf options :port) (getf options :token-env))
               (not (and channel (string= channel "http"))))
          "The --bind, --port and --token-env flags belong to --channel http.")
-        ((and port
-              (let ((number (parse-integer port :junk-allowed t)))
-                (or (null number) (< number 1) (> number 65535))))
+        ((and port (null (parse-port-string port)))
          (format nil "The port must be a number between 1 and 65535, not ~A." port))
         (t nil)))))
 
@@ -1813,9 +1839,9 @@ store Git on PATH and in ENCHIRIDION_GIT. A host install must do the same."
 Return an exit status.
 
 A bad flag, an unknown channel and a refused configuration are exit 2, the
-status the command table already uses for a call it could not use. A first
-launch is checked before the channel flags, because nothing may start before
-the operator has had a chance to edit the seed files."
+status the command table already uses for a call it could not use. Explicit
+channel flags without a subcommand run `serve` directly instead of falling into
+first-launch initialization."
   ;; SBCL starts every process from the same random state, so without this
   ;; every session id and temporary file name repeats from one run to the next.
   (setf *random-state* (make-random-state t))
@@ -1872,16 +1898,16 @@ the operator has had a chance to edit the seed files."
                               (finish-output)
                               2)
                        (run-command command (rest arguments))))))
+            ;; `enchiridion --channel http --bind 127.0.0.1 --port 8787` is a
+            ;; whole invocation with no subcommand, so a channel flag with no
+            ;; command is a request to serve.
+            (options (run-supervised-command "serve" '() options))
             ;; Nothing before this point loaded a configuration, so the paths
             ;; that only print a line work on a fresh install with no config.
             ((first-launch-p)
              (load-config)
              (require-git)
              (print-first-launch))
-            ;; `enchiridion --channel http --bind 127.0.0.1 --port 8787` is a
-            ;; whole invocation with no subcommand, so a channel flag with no
-            ;; command is a request to serve.
-            (options (run-supervised-command "serve" '() options))
             (t
              (format t "~&Agent directory is ready. Run `enchiridion chat`, or `enchiridion help`.~%")
              (finish-output)

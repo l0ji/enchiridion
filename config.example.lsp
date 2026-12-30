@@ -14,10 +14,10 @@
     (:model-sleep nil)               ; background work
     (:max-tokens 4096)               ; reply token cap
     (:providers-ttl-seconds 86400)   ; catalog cache lifetime, seconds
-    (:adaptation-operator-channels ("cli"))   ; add "fluxer" so DMs count as ADAPT.md evidence
+    (:adaptation-operator-channels ("cli"))   ; add "fluxer" or "discord" so DMs count as ADAPT.md evidence
 
     :channels
-    ;; HTTP and Fluxer are off until enabled here or with --channel
+    ;; HTTP, Fluxer and Discord are off until enabled here or with --channel
     (:http
      (:enabled nil)
      (:bind "127.0.0.1")
@@ -34,6 +34,20 @@
      (:max-mid-turn-messages 8)      ; max send-message calls per DM turn (0 disables)
      (:custom-status t)              ; temporary public mood
      (:custom-status-user nil))      ; optionally restrict status to one user
+
+    (:discord
+     (:enabled nil)
+     (:allowed-users nil)            ; e.g. ("your-discord-user-id")
+     (:guild-id nil)                 ; guild for immediate slash command registration
+     (:token-env "DISCORD_BOT_TOKEN")
+     (:operator-user nil)            ; optional pinned operator user ID
+     (:dm-debounce-seconds 2)        ; coalesce rapid bursts of small DMs (0 disables)
+     (:typing-wait-seconds 8)        ; wait for a sender who is typing
+     (:outbound-typing t)            ; show typing indicator while working on a DM
+     (:max-mid-turn-messages 8)      ; max send-message calls per turn (0 disables)
+     (:custom-status t)              ; temporary public mood
+     (:custom-status-ttl-seconds 300)
+     (:custom-status-cooldown-seconds 60))
 
     :sleep
     ;; Background work during serve. NIL disables the schedule

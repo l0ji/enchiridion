@@ -145,7 +145,7 @@
                    'enchiridion.errors:tool-error)))))
 
 (deftest presence-proposes-one-line-and-refuses-an-ambiguous-call ()
-  (ok (search "Proposed a Fluxer custom status"
+  (ok (search "Proposed a custom status"
               (enchiridion.tools.builtin:presence-run
                (list :text "Working on retries"))))
   (ok (search "clearing"

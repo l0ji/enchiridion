@@ -149,7 +149,7 @@ Remembered at open time because the container copy is unlinked after loading."
 
 (defparameter +credential-variable-names+
   '("OPENAI_API_KEY" "OPENCODE_API_KEY" "ANTHROPIC_API_KEY"
-    "FLUXER_BOT_TOKEN" "ENCHIRIDION_HTTP_TOKEN")
+    "FLUXER_BOT_TOKEN" "DISCORD_BOT_TOKEN" "ENCHIRIDION_HTTP_TOKEN")
   "Explicit credential environment variable names used by the shipped configuration.")
 
 (declaim (ftype (function (t) boolean) credential-variable-p))

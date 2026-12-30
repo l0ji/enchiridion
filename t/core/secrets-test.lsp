@@ -431,7 +431,7 @@ mode, and a mode is not worth reading on a filesystem that refused the write."
 (deftest credential-shaped-names-are-recognised-and-plain-names-are-not ()
   (testing "the names the shipped configuration reads"
     (dolist (name '("OPENAI_API_KEY" "OPENCODE_API_KEY" "ANTHROPIC_API_KEY"
-                    "FLUXER_BOT_TOKEN" "ENCHIRIDION_HTTP_TOKEN"))
+                    "FLUXER_BOT_TOKEN" "DISCORD_BOT_TOKEN" "ENCHIRIDION_HTTP_TOKEN"))
       (testing name
         (ok (enchiridion.llm.secrets:credential-variable-p name)))))
   (testing "the names the operator's own tooling brings"

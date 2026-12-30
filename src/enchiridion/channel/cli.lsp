@@ -181,11 +181,19 @@ an answer, so it is reported and the status is 1."
   (let ((number (and (stringp text) (parse-integer text :junk-allowed t))))
     (and number (plusp number) number)))
 
+(defparameter *safe-read-max-bytes* 262144
+  "Maximum bytes SAFE-READ-FILE reads from a regular file.")
+
 (declaim (ftype (function (t) string) safe-read-file))
 
 (defun safe-read-file (path)
-  "Return PATH as a string, or a one line note when it cannot be read."
-  (handler-case (uiop:read-file-string path :external-format :utf-8)
+  "Return regular file PATH as a bounded string without following symlinks."
+  (handler-case
+      (multiple-value-bind (text truncated-p)
+          (enchiridion.compat:read-regular-file-bounded path *safe-read-max-bytes*)
+        (if truncated-p
+            (format nil "~A~%[truncated at ~D bytes]" text *safe-read-max-bytes*)
+            text))
     (error (condition) (format nil "cannot read ~A: ~A" path condition))))
 
 (declaim (ftype (function (t) boolean) lisp-source-p))
@@ -200,11 +208,15 @@ an answer, so it is reported and the status is 1."
 (declaim (ftype (function (string) list) agent-files-in))
 
 (defun agent-files-in (subdirectory)
-  "Return the Lisp files directly under SUBDIRECTORY of the agent directory."
+  "Return the Lisp files directly under real directory SUBDIRECTORY of the agent directory."
   (let* ((root (agent-root))
-         (path (merge-pathnames subdirectory root)))
-    (when (probe-file path)
-      (sort (remove-if-not #'lisp-source-p (uiop:directory-files path))
+         (path (merge-pathnames subdirectory root))
+         (entry (enchiridion.memory::strip-trailing-slash path)))
+    (when (eq (enchiridion.compat:file-kind entry) :directory)
+      (sort (remove-if-not (lambda (p)
+                             (and (lisp-source-p p)
+                                  (eq (enchiridion.compat:file-kind p) :file)))
+                           (uiop:directory-files path))
             #'string< :key #'file-namestring))))
 
 (declaim (ftype (function (list) integer) list-numbered))
@@ -495,10 +507,10 @@ here: their handlers own that refusal."
      ("heartbeat off" "Pause scheduled background work.")
      ("heartbeat run" "Trigger one background tick now."))
     ("chat"
-     ("chat [--channel cli|http|fluxer] [--bind ADDR] [--port N] [--token-env VAR]"
+     ("chat [--channel cli|http|fluxer|discord] [--bind ADDR] [--port N] [--token-env VAR]"
       "Start the interactive REPL with a live supervisor."))
     ("serve"
-     ("serve [--channel cli|http|fluxer] [--bind ADDR] [--port N] [--token-env VAR]"
+     ("serve [--channel cli|http|fluxer|discord] [--bind ADDR] [--port N] [--token-env VAR]"
       "Start the supervisor, enabled channels, and background schedule."))
     ("stop"
      ("stop" "Cancel the turn currently in flight."))
@@ -578,7 +590,7 @@ here: their handlers own that refusal."
         (unless *repl-p*
           (say "")
           (say "Flags (for chat and serve):")
-          (say "  --channel NAME      Enable cli, http, or fluxer for this run")
+          (say "  --channel NAME      Enable cli, http, fluxer, or discord for this run")
           (say "  --bind ADDRESS      HTTP bind address (requires --channel http)")
           (say "  --port NUMBER       HTTP port, 1 to 65535 (requires --channel http)")
           (say "  --token-env NAME    Env var for HTTP bearer token (requires --channel http)")
@@ -1325,17 +1337,20 @@ file is read with *READ-EVAL* NIL and nothing is evaluated: a listing must not
 run the code it lists. A file that will not read has no trigger, and that is
 not an error for a listing."
   (handler-case
-      (with-open-file (stream path :direction :input :external-format :utf-8)
-        (let ((*read-eval* nil)
-              (*package* (find-package :enchiridion.channel.cli)))
-          (loop for form = (read stream nil :eof)
-                until (eq form :eof)
-                when (and (consp form)
-                          (eq (first form) 'defparameter)
-                          (symbolp (second form))
-                          (string-equal "+TRIGGER+" (symbol-name (second form)))
-                          (stringp (third form)))
-                  do (return (third form)))))
+      (multiple-value-bind (text truncated-p)
+          (enchiridion.compat:read-regular-file-bounded path 16384)
+        (declare (ignore truncated-p))
+        (with-input-from-string (stream text)
+          (let ((*read-eval* nil)
+                (*package* (find-package :enchiridion.channel.cli)))
+            (loop for form = (read stream nil :eof)
+                  until (eq form :eof)
+                  when (and (consp form)
+                            (eq (first form) 'defparameter)
+                            (symbolp (second form))
+                            (string-equal "+TRIGGER+" (symbol-name (second form)))
+                            (stringp (third form)))
+                    do (return (third form))))))
     (error () nil)))
 
 (declaim (ftype (function (list) integer) cmd-skills))
@@ -2534,6 +2549,7 @@ enough for a shell command in another process to believe it."
       (return-from cmd-serve 1))
     (enchiridion.supervisor:supervisor-start supervisor)
     (enchiridion.supervisor:supervisor-poll-loop supervisor)
+    (ignore-errors (enchiridion.supervisor:supervisor-finish supervisor))
     0))
 
 ;;;; Filling the table.
@@ -2660,7 +2676,9 @@ and archives BOOTSTRAP.md."
     (unless agent
       (say "context: no live agent in this command context.")
       (return-from cmd-context 1))
-    (let ((remaining (if (and arguments (string-equal (first arguments) "preview"))
+    (let ((channel :cli)
+          (private-p t)
+          (remaining (if (and arguments (string-equal (first arguments) "preview"))
                          (rest arguments)
                          arguments)))
       (loop while remaining
@@ -2668,10 +2686,16 @@ and archives BOOTSTRAP.md."
             do (cond
                  ((string= arg "--cue")
                   (setf cue (pop remaining)))
+                 ((string= arg "--channel")
+                  (let ((raw (pop remaining)))
+                    (when (and (stringp raw) (plusp (length raw)))
+                      (setf channel (intern (string-upcase raw) :keyword)))))
+                 ((string= arg "--public")
+                  (setf private-p nil))
                  ((string= arg "--full")
-                  (setf full-p t)))))
-    (let ((preview (enchiridion.kernel:preview-turn-context
-                    agent :cue cue :store store)))
+                  (setf full-p t))))
+      (let ((preview (enchiridion.kernel:preview-turn-context
+                      agent :channel channel :cue cue :store store :private-p private-p)))
       (say "Agent: ~A (~(~A~))" (getf preview :agent) (getf preview :channel))
       (say "System prompt: ~D chars (~D est. tokens)"
            (getf preview :system-chars) (getf preview :system-tokens-approx))
@@ -2685,8 +2709,8 @@ and archives BOOTSTRAP.md."
              (minusp (getf blk :slack))))
       (when (getf preview :retrieval-pack)
         (say "Retrieval pack: ~D chars" (getf preview :retrieval-chars)))
-      (when full-p
-        (say "---~%~A" (getf preview :system-prompt))))
+        (when full-p
+          (say "---~%~A" (getf preview :system-prompt)))))
     0))
 
 (declaim (ftype (function (list) integer) cmd-router))
@@ -2728,19 +2752,30 @@ and archives BOOTSTRAP.md."
 
 (defun cmd-backup (arguments)
   "Create a SHA-256 verified backup of the agent directory into DEST-DIR."
-  (let ((dir (command-context-directory (context)))
-        (dest (first arguments)))
-    (unless (and dest (plusp (length dest)))
+  (let* ((ctx (context))
+         (dir (command-context-directory ctx))
+         (store (command-context-store ctx))
+         (cfg (command-context-config ctx))
+         (dest (first arguments)))
+    (unless (and dest (plusp (length dest)) (null (rest arguments)))
       (say "backup: give a destination directory path.")
       (return-from cmd-backup 2))
-    (handler-case
-        (let ((result (enchiridion.memory:create-backup (pathname dir) (pathname dest))))
-          (say "Backed up ~D file~:P to ~A"
-               (length (getf result :files)) (getf result :directory))
-          0)
-      (error (c)
-        (say "backup: ~A" c)
-        1))))
+    (let* ((configured-db (and cfg (enchiridion:config-memory-db cfg)))
+           (db-path (or (and store (enchiridion.memory.store:store-path store))
+                        (and (stringp configured-db) (plusp (length configured-db))
+                             (pathname configured-db)))))
+      (handler-case
+          (let ((result (enchiridion.memory:create-backup
+                         (pathname dir) (pathname dest) :db-path db-path)))
+            (say "Backed up ~D file~:P to ~A"
+                 (length (getf result :files)) (getf result :directory))
+            0)
+        (error (c)
+          (say "backup: ~A"
+               (or (and (typep c 'enchiridion.errors:enchiridion-error)
+                        (enchiridion.errors:error-detail c))
+                   c))
+          1)))))
 
 (declaim (ftype (function (list) integer) cmd-restore))
 

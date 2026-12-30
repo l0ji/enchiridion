@@ -83,7 +83,7 @@ providers that omit a counter do not count as reports.
 Run `enchiridion pause` to close admission, then check `enchiridion health`
 until it says `admission paused: drained`. Already accepted work can finish.
 The HTTP listener stays up. `/health` reports not ready (503) while paused, so
-use a separate process-level liveness check. New turns are refused, and Fluxer
+use a separate process-level liveness check. New turns are refused, and Discord or Fluxer
 messages received while paused are not replayed. Run `enchiridion resume` to
 reopen admission.
 

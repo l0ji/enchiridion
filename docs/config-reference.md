@@ -76,6 +76,11 @@ field by field.
 | `:http` | `:token-env` | `"ENCHIRIDION_HTTP_TOKEN"` | Env var for bearer token (prefer over `:token`) |
 | `:http` | `:token` | `nil` | Literal bearer token (avoid; use `:token-env`) |
 | `:http` | `:max-body-bytes` | `65536` | Max request body size |
+| `:discord` | `:enabled` | `nil` | Enable Discord DMs under `serve` |
+| `:discord` | `:allowed-users` | `nil` | String user IDs, empty admits nobody |
+| `:discord` | `:operator-user` | `nil` | Pinned allowed user, defaults to the sole allowed user |
+| `:discord` | `:guild-id` | `nil` | Private server ID for [guild commands](channels.md#discord) |
+| `:discord` | `:token-env` | `"DISCORD_BOT_TOKEN"` | Env var for the bot token |
 | `:fluxer` | `:enabled` | `nil` | Enable Fluxer gateway under `serve` |
 | `:fluxer` | `:allowed-users` | `nil` | List of allowed string user IDs (empty admits nobody) |
 | `:fluxer` | `:operator-user` | `nil` | Private DM operator ID, defaults to the sole allowed user |
@@ -84,14 +89,14 @@ field by field.
 | `:fluxer` | `:room-gate` | `nil` | Optional `(guild-id channel-id)` pair for the experimental mention-only room responder |
 | `:fluxer` | `:room-debounce-seconds` | `nil` | Optional quiet period from 1 to 30 seconds before ambient room traffic wakes the bot; other values disable debounce |
 | `:fluxer` | `:room-probe` | `nil` | Optional `(guild-id channel-id)` pair of strings; log the first matching human message without queuing it |
-| `:fluxer` | `:dm-debounce-seconds` | `2` | Quiet window in seconds to coalesce a rapid burst of DMs from the same sender before starting a turn (`0` to `15`, `0` disables) |
-| `:fluxer` | `:typing-wait-seconds` | `8` | Maximum wait for a typing sender before starting a burst or sending a ready reply (`0` to `30`, `0` disables) |
-| `:fluxer` | `:outbound-typing` | `t` | Send periodic outbound typing indicators while working on a DM turn |
-| `:fluxer` | `:max-mid-turn-messages` | `8` | Maximum `send-message` calls allowed per DM turn (`0` to `32`, `0` disables) |
-| `:fluxer` | `:custom-status` | `t` | Publish a temporary public mood after replies |
+| `:discord`, `:fluxer` | `:dm-debounce-seconds` | `2` | Quiet window in seconds to coalesce a rapid burst of DMs from the same sender before starting a turn (`0` to `15`, `0` disables) |
+| `:discord`, `:fluxer` | `:typing-wait-seconds` | `8` | Maximum wait for a typing sender before starting a burst or sending a ready reply (`0` to `30`, `0` disables) |
+| `:discord`, `:fluxer` | `:outbound-typing` | `t` | Send periodic outbound typing indicators while working on a DM turn |
+| `:discord`, `:fluxer` | `:max-mid-turn-messages` | `8` | Maximum `send-message` calls allowed per DM turn (`0` to `32`, `0` disables) |
+| `:discord`, `:fluxer` | `:custom-status` | `t` | Publish a temporary public mood after replies |
 | `:fluxer` | `:custom-status-user` | `nil` | Restrict updates to one allowed user and permit custom text |
-| `:fluxer` | `:custom-status-ttl-seconds` | `300` | Status lifetime before clearing |
-| `:fluxer` | `:custom-status-cooldown-seconds` | `60` | Minimum seconds between status changes (`0` disables) |
+| `:discord`, `:fluxer` | `:custom-status-ttl-seconds` | `300` | Status lifetime before clearing |
+| `:discord`, `:fluxer` | `:custom-status-cooldown-seconds` | `60` | Minimum seconds between status changes (`0` disables) |
 
 ## `:sleep`, `:budget`, and `:sandbox`
 
@@ -231,4 +236,6 @@ toward the scheduled allowance.
 | `ENCHIRIDION_HIDEPID` | Container `/proc` remount option (default `2`; `0` skips remount) |
 | `ENCHIRIDION_REQUIRE_HIDEPID` | Set `1` to make a failed `/proc` remount fatal |
 | `ENCHIRIDION_HTTP_TOKEN` | Default HTTP webhook bearer token |
+| `DISCORD_BOT_TOKEN` | Default Discord bot token |
+| `ENCHIRIDION_LOG_FILE` | Readable service log for Discord `/logs` |
 | `FLUXER_BOT_TOKEN` | Default Fluxer bot token |

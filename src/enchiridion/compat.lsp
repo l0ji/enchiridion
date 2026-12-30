@@ -615,6 +615,115 @@ exists; MODE NIL requires PATH to exist. NOFOLLOW refuses a final symlink."
   (declare (ignore path))
   nil)
 
+(declaim (ftype (function (t (integer 1 *)) (values string boolean))
+                read-regular-file-bounded))
+
+#+sbcl
+(defun read-regular-file-bounded (path max-bytes)
+  "Read at most MAX-BYTES from regular file PATH without following symlinks.
+Returns (VALUES TEXT TRUNCATED-P). Signals an error for symlinks or non-regular files."
+  (let* ((flags (logior sb-posix:o-rdonly sb-posix:o-nofollow sb-posix:o-nonblock))
+         (fd (sb-posix:open (pathname path) flags)))
+    (unwind-protect
+         (let ((info (sb-posix:fstat fd)))
+           (unless (eql (logand (sb-posix:stat-mode info) #o170000) #o100000)
+             (error "Refusing to read non-regular file: ~A" path))
+           (let* ((stream (sb-sys:make-fd-stream fd :input t
+                                                    :element-type '(unsigned-byte 8)
+                                                    :auto-close nil))
+                  (limit (1+ max-bytes))
+                  (buffer (make-array limit :element-type '(unsigned-byte 8)))
+                  (count (read-sequence buffer stream))
+                  (truncated-p (> count max-bytes))
+                  (octets (subseq buffer 0 (if truncated-p max-bytes count))))
+             (values (decode-utf8-lenient octets) truncated-p)))
+      (sb-posix:close fd))))
+
+#-sbcl
+(defun read-regular-file-bounded (path max-bytes)
+  "Read at most MAX-BYTES from PATH as UTF-8 text. Returns (VALUES TEXT TRUNCATED-P)."
+  (with-open-file (in path :direction :input :element-type '(unsigned-byte 8))
+    (let* ((limit (1+ max-bytes))
+           (buffer (make-array limit :element-type '(unsigned-byte 8)))
+           (count (read-sequence buffer in))
+           (truncated-p (> count max-bytes))
+           (octets (subseq buffer 0 (if truncated-p max-bytes count))))
+      (values (decode-utf8-lenient octets) truncated-p))))
+
+(declaim (ftype (function (t t &key (:mode integer)) pathname) copy-regular-file-nofollow))
+
+#+sbcl
+(defun copy-regular-file-nofollow (source destination &key (mode #o600))
+  "Copy regular file SOURCE to new file DESTINATION without following symlinks.
+Fails if SOURCE is not a regular file or DESTINATION already exists."
+  (let* ((src-flags (logior sb-posix:o-rdonly sb-posix:o-nofollow sb-posix:o-nonblock))
+         (dst-flags (logior sb-posix:o-wronly sb-posix:o-creat sb-posix:o-excl
+                            sb-posix:o-nofollow))
+         (src-fd (sb-posix:open (pathname source) src-flags)))
+    (unwind-protect
+         (let ((info (sb-posix:fstat src-fd)))
+           (unless (eql (logand (sb-posix:stat-mode info) #o170000) #o100000)
+             (error "Refusing to copy non-regular file: ~A" source))
+           (let ((dst-fd (sb-posix:open (pathname destination) dst-flags mode)))
+             (unwind-protect
+                  (let ((in (sb-sys:make-fd-stream src-fd :input t
+                                                          :element-type '(unsigned-byte 8)
+                                                          :auto-close nil))
+                        (out (sb-sys:make-fd-stream dst-fd :output t
+                                                           :element-type '(unsigned-byte 8)
+                                                           :auto-close nil))
+                        (buffer (make-array 65536 :element-type '(unsigned-byte 8))))
+                    (loop for count = (read-sequence buffer in)
+                          while (plusp count)
+                          do (write-sequence buffer out :end count))
+                    (finish-output out))
+               (sb-posix:close dst-fd))))
+      (sb-posix:close src-fd)))
+  (pathname destination))
+
+#-sbcl
+(defun copy-regular-file-nofollow (source destination &key (mode #o600))
+  "Copy SOURCE to new file DESTINATION, failing if DESTINATION already exists."
+  (declare (ignore mode))
+  (let ((buffer (make-array 65536 :element-type '(unsigned-byte 8))))
+    (with-open-file (in source :direction :input :element-type '(unsigned-byte 8))
+      (with-open-file (out destination :direction :output
+                                       :if-exists :error
+                                       :if-does-not-exist :create
+                                       :element-type '(unsigned-byte 8))
+        (loop for count = (read-sequence buffer in)
+              while (plusp count)
+              do (write-sequence buffer out :end count)))))
+  (pathname destination))
+
+(declaim (ftype (function (t string &key (:mode integer)) pathname)
+                write-file-exclusive-nofollow))
+
+#+sbcl
+(defun write-file-exclusive-nofollow (path text &key (mode #o600))
+  "Write UTF-8 TEXT to new file PATH with O_CREAT|O_EXCL|O_NOFOLLOW."
+  (let* ((octets (encode-utf8 text))
+         (flags (logior sb-posix:o-wronly sb-posix:o-creat sb-posix:o-excl
+                        sb-posix:o-nofollow))
+         (fd (sb-posix:open (pathname path) flags mode)))
+    (unwind-protect
+         (let ((out (sb-sys:make-fd-stream fd :output t
+                                              :element-type '(unsigned-byte 8)
+                                              :auto-close nil)))
+           (write-sequence octets out)
+           (finish-output out))
+      (sb-posix:close fd)))
+  (pathname path))
+
+#-sbcl
+(defun write-file-exclusive-nofollow (path text &key (mode #o600))
+  "Write UTF-8 TEXT to new file PATH, failing if it already exists."
+  (declare (ignore mode))
+  (with-open-file (out path :direction :output :if-exists :error
+                            :if-does-not-exist :create :external-format :utf-8)
+    (write-string text out))
+  (pathname path))
+
 ;;;; Backtraces.
 
 (declaim (ftype (function (&optional integer) string) backtrace-string))

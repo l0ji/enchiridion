@@ -1057,7 +1057,8 @@ process's permissions."
       (testing "the shipped defaults disable the network channels and they are listed"
         (ok (member "http" names :test #'string=))
         (ok (member "fluxer" names :test #'string=))
-        (dolist (name '("http" "fluxer"))
+        (ok (member "discord" names :test #'string=))
+        (dolist (name '("http" "fluxer" "discord"))
           (let ((row (channel-row-named rows name)))
             (ok (string= "disabled" (gethash "state" row)))
             (ng (gethash "enabled" row)
@@ -1066,7 +1067,7 @@ process's permissions."
         (let ((from-file (enchiridion.supervisor:status-channels
                           (enchiridion.supervisor:read-status run))))
           (ok (= (length rows) (length from-file)))
-          (dolist (name '("http" "fluxer"))
+          (dolist (name '("http" "fluxer" "discord"))
             (ok (channel-row-named from-file name))))))))
 
 (deftest disabling-a-channel-is-reported-and-reversible ()

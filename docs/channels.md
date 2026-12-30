@@ -1,13 +1,13 @@
 # Channels
 
 Channels are how messages reach the agent: the terminal REPL, an HTTP webhook,
-or Fluxer direct messages. Under `serve`, the supervisor runs each enabled
+or Discord and Fluxer direct messages. Under `serve`, the supervisor runs each enabled
 channel on its own thread and restarts it after 1 second if it exits (unless it
 reports `:unavailable`, like the terminal channel without a TTY).
 
 Enable channels in `config.lsp` under `:channels` (see
 [Configuration](configuration.md#channels)), or turn one on for a single run
-with `--channel http` or `--channel fluxer`.
+with `--channel http`, `--channel discord`, or `--channel fluxer`.
 
 ## Attachments
 
@@ -17,7 +17,8 @@ enchiridion ask --attach chart.png --attach notes.pdf 'Do the totals agree?'
 
 Attach up to eight files, 16 MiB total per turn (UTF-8 text files up to 256 KiB each), including screenshots.
 Claude images are limited to 10 MB after base64 encoding, or 5 MB on Bedrock.
-Fluxer accepts uploads from its attachment CDN in authorized DMs. The harness keeps file bytes in memory,
+Discord and Fluxer accept uploads from their own attachment CDNs in authorized
+DMs. The harness keeps file bytes in memory,
 not in the conversation database. Recent turns can reuse them on the same
 route for up to 30 minutes, subject to eviction. HTTP routes last one turn.
 The model provider receives supported files, and replies may quote them.
@@ -165,6 +166,58 @@ curl -sS -X POST http://127.0.0.1:8787/message \
 *(Read/write socket timeout is 5 seconds; shutdown drains in-flight turns for up
 to 6 seconds.)*
 
+## Discord
+
+1. Create a dedicated bot and install it in a private server with the `bot`
+   and `applications.commands` scopes. Leave the Interactions Endpoint URL
+   empty so commands arrive over the gateway. DMs and DM typing do not require
+   the privileged Message Content intent. Ordinary server messages are ignored.
+2. Put `DISCORD_BOT_TOKEN=...` in `.env`. Enable Developer Mode in Discord to
+   copy your user ID and server ID. Add this under `:channels` in `config.lsp`:
+
+   ```lisp
+   (:discord
+    (:enabled t)
+    (:allowed-users ("123456789012345678"))
+    (:guild-id "234567890123456789")
+    (:token-env "DISCORD_BOT_TOKEN")
+    (:custom-status t)
+    (:custom-status-ttl-seconds 86400)
+    (:custom-status-cooldown-seconds 60))
+   ```
+
+3. Run `enchiridion serve` and DM the bot. Only the sole allowed user or the
+   allowlisted `:operator-user` can run commands or start private turns. Omit
+   `:guild-id` for DMs only. With a guild ID, startup replaces **all of this
+   app's commands in that guild**. Global commands are not changed.
+
+### Commands
+
+`/ask`, `/recall`, and `/digest` use the agent and post in the channel.
+**Anyone who can read that channel can see the reply**, including answers
+based on private memory or files. Use a DM or `/ask ephemeral:true` for a
+private reply. Ephemeral controls Discord visibility, not conversation storage.
+
+Other commands reply only to you. Long reports arrive as `output.txt`.
+
+| Purpose | Commands |
+| --- | --- |
+| Runtime | `/health`, `/doctor`, `/version`, `/pause`, `/resume`, `/reload`, `/heartbeat`, `/channels`, `/stop-if-idle` |
+| Providers | `/usage`, `/budget`, `/providers`, `/router`, `/secrets`, `/config` |
+| Work | `/paperclips`, `/tasks`, `/tools`, `/skills`, `/quarantine` |
+| Read-only | `/memory`, `/blocks`, `/identity`, `/sessions`, `/journey`, `/context` |
+| Controls | `/stop` cancels the current Discord turn. `/presence` shows, sets, or clears the public status. `/quiet` overrides proactive quiet hours until restart. |
+| Files | `/backup` takes a new name under the agent's `backups/` (refused in root-supervisor containers; stop and run `enchiridion backup` offline there). `/logs` reads the file named by `ENCHIRIDION_LOG_FILE`. |
+
+### Switching from Fluxer
+
+Leave Fluxer enabled and `:sleep`'s `:proactive-channel` set to `"fluxer"`
+while testing. Check DMs, bursts, uploads, typing, mid-turn messages, silence,
+status and command visibility. After a successful DM, set `(:proactive-channel
+"discord")` under `:sleep` and restart. Verify proactive delivery before
+setting `(:enabled nil)` under `:fluxer`. A guild command never sets the DM
+target.
+
 ## Fluxer
 
 By default Fluxer answers **1-on-1 direct messages only** from users on
@@ -215,7 +268,7 @@ To check room delivery without enabling room turns, add `(:room-probe ("guild-id
 "channel-id"))` to `:fluxer` with that room's numeric IDs as strings. Give the
 bot permission to view the room, restart the channel, then post as a human.
 The first matching message logs `room probe received a human message`. The
-probe keeps no message text and sends no reply or reaction.
+probe keeps no message text and sends no reply.
 
 For a mention-only pilot, set `(:room-gate ("guild-id" "channel-id"))` for
 one room. Use a disposable bot first. Only `:allowed-users` can contribute to
@@ -229,18 +282,16 @@ extend the debounce past 60 seconds. Actual replies still wait for the worker.
 
 Room batches go to the configured cheap model with the public prompt. The
 responder gets no tools, agent files, DM context, or transcript store. Only its
-numeric token usage goes into the usage ledger. It sends no reactions and
-disables mentions on replies. Room inference shares the channel worker and has
+numeric token usage goes into the usage ledger. Replies disable mentions. Room inference shares the channel worker and has
 a 30-second deadline. A pause drops ambient text that has not triggered a wake;
 already queued room batches drain. A restart drops pending room text. Only operator
 DMs use the normal agent.
 
-### Behavior
+## DM behavior on Discord and Fluxer
 
-- **Queue and reactions:** Incoming DMs queue on a single worker thread
-  (capacity 32) so turns never block the heartbeat. The bot reacts with ⏳ while
-  queued, 🔧 while running, removes the reaction on delivery, and marks ⚠️ on
-  failure or queue eviction.
+- **Feedback:** Each channel queues up to 32 messages on one turn worker.
+  The agent uses typing indicators, not reactions. If inference fails, it sends
+  a short chat message without provider errors or credentials.
 - **Burst coalescing and follow-ups:** Rapid bursts of small DMs from the same
   sender wait through a brief quiet window (`:dm-debounce-seconds`, default `2`,
   extended while typing up to `:typing-wait-seconds`) so they enter a single
@@ -263,8 +314,8 @@ DMs use the normal agent.
   `send-message`, it can finish with `[enchiridion:no-reply]` without posting a
   duplicate final message.
 - **Silence:** The agent can choose not to reply to a DM. It still records the
-  incoming message and clears the processing reaction. An empty model response
-  without that decision counts as a failed turn.
+  incoming message. An empty model response without that decision counts as
+  a failed turn.
 - **Reply links:** The first chunk of a reply links to the original DM without
   notifying its author as a mention. If the original message is gone, the bot
   sends the reply without the link.
@@ -274,14 +325,7 @@ DMs use the normal agent.
 
 ### Custom status
 
-After a successful reply, Fluxer can show the agent's mood on its public profile.
-By default, it uses fixed labels such as `Curious`, `Focused`, and `Concerned`,
-never text from the conversation. Status updates are rate-limited and expire
-after five minutes by default. Unless you set `:custom-status-user`, a reply to
-any allowed user can update the mood.
-
-Set `:custom-status nil` in `:fluxer` to turn this off. Set
-`:custom-status-user` to an allowed user ID to limit updates to that user and
-permit custom status requests. The channel accepts one line of up to 128
-characters and rejects embedded control characters or text the secret scrubber
-would redact.
+The agent can propose a short public status. Updates are rate-limited and
+expire after five minutes by default. Set `:custom-status nil` on either
+channel to disable them. Discord's `/presence` command uses the same limits:
+one line, at most 128 characters, with checks for sensitive text and secrets.

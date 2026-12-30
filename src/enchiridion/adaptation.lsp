@@ -302,7 +302,7 @@ Configured via :ADAPTATION-OPERATOR-CHANNELS in config.lsp.")
                  store
                  "SELECT id, substr(body, 1, 160) AS sample FROM episodes
                     WHERE id > (SELECT COALESCE(MAX(id), 0) - 128 FROM episodes)
-                      AND role = 'assistant' AND final_p = 1 AND channel IN ('cli', 'fluxer')
+                      AND role = 'assistant' AND final_p = 1 AND channel IN ('cli', 'fluxer', 'discord')
                       AND length(trim(body)) > 0
                       AND ts > COALESCE((SELECT ts FROM adaptations WHERE kind = 'voice'
                                           ORDER BY id DESC LIMIT 1), 0)

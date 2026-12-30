@@ -42,7 +42,7 @@
                        (enchiridion:config-setting
                         config section (first entry)))))))
       (testing "channels retain their defaults"
-        (dolist (channel '(:cli :http :fluxer))
+        (dolist (channel '(:cli :http :fluxer :discord))
           (ok (equal (enchiridion:channel-config channel shipped)
                      (enchiridion:channel-config channel config)))))
       (testing "each shipped provider resolves with the shortened config"
@@ -130,23 +130,24 @@
   (testing "the shipped names, so an unconfigured harness still loads them"
     ;; The shipped config names no LLM key variable: the provider table in the
     ;; LLM module decides that name, and main.lsp unions provider-key-names in
-    ;; before it loads anything. The two channel tokens are still shipped here,
+    ;; before it loads anything. The channel tokens are still shipped here,
     ;; because no provider table can supply them, and so is the dense
     ;; retrieval key, which the embedder reads whenever :embed is turned on.
-    (ok (equal '("FLUXER_BOT_TOKEN" "ENCHIRIDION_HTTP_TOKEN" "OPENAI_API_KEY")
+    (ok (equal '("FLUXER_BOT_TOKEN" "DISCORD_BOT_TOKEN" "ENCHIRIDION_HTTP_TOKEN" "OPENAI_API_KEY")
                (enchiridion:configured-secret-names (enchiridion:default-config)))))
   (testing "a configured name wins and the channels are still read"
     (let ((config '(:llm (:api-key-env "MY_LLM_KEY")
                     :channels (:http (:enabled t) (:token-env "MY_WEBHOOK_TOKEN"))
-                               (:fluxer (:enabled t) (:token-env "MY_FLUXER_TOKEN")))))
-      (ok (equal '("MY_LLM_KEY" "MY_FLUXER_TOKEN" "MY_WEBHOOK_TOKEN" "OPENAI_API_KEY")
+                               (:fluxer (:enabled t) (:token-env "MY_FLUXER_TOKEN"))
+                               (:discord (:enabled t) (:token-env "MY_DISCORD_TOKEN")))))
+      (ok (equal '("MY_LLM_KEY" "MY_FLUXER_TOKEN" "MY_DISCORD_TOKEN" "MY_WEBHOOK_TOKEN" "OPENAI_API_KEY")
                  (enchiridion:configured-secret-names config)))))
   (testing "an empty name is skipped rather than turned back into a default"
     ;; The operator wrote the empty string, so it wins over the shipped name
     ;; the way every other explicit value does; there is simply nothing to
     ;; read. FLUXER_BOT_TOKEN is still collected because :fluxer was not
     ;; configured at all.
-    (ok (equal '("FLUXER_BOT_TOKEN" "OPENAI_API_KEY")
+    (ok (equal '("FLUXER_BOT_TOKEN" "DISCORD_BOT_TOKEN" "OPENAI_API_KEY")
                (enchiridion:configured-secret-names
                 '(:llm (:api-key-env "")
                   :channels (:http (:enabled t) (:token-env "")))))))
@@ -158,25 +159,25 @@
   (testing "a name repeated in two places is collected once"
     (let ((config '(:llm (:api-key-env "SAME_NAME")
                     :channels (:http (:enabled t) (:token-env "SAME_NAME")))))
-      (ok (equal '("SAME_NAME" "FLUXER_BOT_TOKEN" "OPENAI_API_KEY")
+      (ok (equal '("SAME_NAME" "FLUXER_BOT_TOKEN" "DISCORD_BOT_TOKEN" "OPENAI_API_KEY")
                  (enchiridion:configured-secret-names config))))))
 
 (deftest a-key-variable-list-is-collected-for-the-loader ()
   ;; A row may name more than one variable for its key, and the top level key
   ;; takes the same two shapes. Only the string was collected, so a list read
   ;; neither name and the provider was built with no key.
-  (ok (equal '("FIRST_KEY" "SECOND_KEY" "FLUXER_BOT_TOKEN"
+  (ok (equal '("FIRST_KEY" "SECOND_KEY" "FLUXER_BOT_TOKEN" "DISCORD_BOT_TOKEN"
                "ENCHIRIDION_HTTP_TOKEN" "OPENAI_API_KEY")
              (enchiridion:configured-secret-names
               '(:llm (:api-key-env ("FIRST_KEY" "SECOND_KEY"))))))
   (testing "an unusable member is dropped rather than loaded"
-    (ok (equal '("FIRST_KEY" "FLUXER_BOT_TOKEN" "ENCHIRIDION_HTTP_TOKEN"
-                 "OPENAI_API_KEY")
+    (ok (equal '("FIRST_KEY" "FLUXER_BOT_TOKEN" "DISCORD_BOT_TOKEN"
+                 "ENCHIRIDION_HTTP_TOKEN" "OPENAI_API_KEY")
                (enchiridion:configured-secret-names
                 '(:llm (:api-key-env ("FIRST_KEY" "" 42)))))))
   (testing "and a single name still reads the way it always did"
-    (ok (equal '("ONE_KEY" "FLUXER_BOT_TOKEN" "ENCHIRIDION_HTTP_TOKEN"
-                 "OPENAI_API_KEY")
+    (ok (equal '("ONE_KEY" "FLUXER_BOT_TOKEN" "DISCORD_BOT_TOKEN"
+                 "ENCHIRIDION_HTTP_TOKEN" "OPENAI_API_KEY")
                (enchiridion:configured-secret-names
                 '(:llm (:api-key-env "ONE_KEY")))))))
 

@@ -8,6 +8,36 @@
 (defparameter +restore-preimage-dir+ ".restore-preimage"
   "Subdirectory inside an agent directory holding the pre-restore snapshot.")
 
+(defparameter *sqlite3-program* "sqlite3"
+  "Executable invoked for online SQLite VACUUM INTO snapshots.")
+
+(defun strip-trailing-slash (path)
+  "Return PATH without a trailing directory slash so lstat inspects the entry itself."
+  (let ((text (namestring (pathname path))))
+    (if (and (> (length text) 1)
+             (char= #\/ (char text (1- (length text)))))
+        (pathname (subseq text 0 (1- (length text))))
+        (pathname text))))
+
+(defun check-real-directory (path label)
+  "Signal a CONFIGURATION-ERROR unless PATH is an existing non-symlink directory."
+  (let* ((entry (strip-trailing-slash path))
+         (kind (enchiridion.compat:file-kind entry)))
+    (unless (eq kind :directory)
+      (error 'enchiridion.errors:configuration-error
+             :key :backup
+             :detail (format nil "~A must be a real directory (found ~(~A~)): ~A"
+                             label (or kind :missing) path)))
+    entry))
+
+(defun check-online-privilege-boundary (dir label)
+  "Refuse live online backup when running as root (uid 0)."
+  (when (eql (enchiridion.compat:process-uid) 0)
+    (error 'enchiridion.errors:configuration-error
+           :key :backup
+           :detail (format nil "Refusing live backup as root over ~A (~A); stop the service and run enchiridion backup offline."
+                           label dir))))
+
 (declaim (ftype (function (pathname) string) file-sha256-hex))
 
 (defun file-sha256-hex (path)
@@ -37,32 +67,50 @@
     (rename-file tmp destination)
     destination))
 
-(declaim (ftype (function (pathname pathname) pathname) snapshot-sqlite-file))
+(declaim (ftype (function (pathname pathname &key (:allow-offline-copy-p boolean)) pathname)
+                snapshot-sqlite-file))
 
-(defun snapshot-sqlite-file (source destination)
-  "Copy SQLite database SOURCE to DESTINATION using sqlite3 VACUUM INTO when available."
-  (ensure-directories-exist destination)
-  (let* ((src-str (namestring (truename source)))
+(defun snapshot-sqlite-file (source destination &key (allow-offline-copy-p t))
+  "Snapshot SQLite database SOURCE to DESTINATION via sqlite3 VACUUM INTO.
+When ALLOW-OFFLINE-COPY-P is NIL, fail closed instead of raw-copying a live database."
+  (unless (eq (enchiridion.compat:file-kind source) :file)
+    (error 'enchiridion.errors:configuration-error
+           :key :backup
+           :detail (format nil "Refusing to snapshot non-regular SQLite source: ~A" source)))
+  (when (enchiridion.compat:file-kind destination)
+    (error 'enchiridion.errors:configuration-error
+           :key :backup
+           :detail (format nil "SQLite backup destination already exists: ~A" destination)))
+  (let* ((src-str (namestring source))
          (dst-str (namestring destination))
          (escaped (with-output-to-string (out)
                     (loop for ch across dst-str
                           do (if (char= ch #\')
                                  (write-string "''" out)
                                  (write-char ch out)))))
-         (used-vacuum nil))
-    (when (probe-file destination)
-      (delete-file destination))
+         (used-vacuum nil)
+         (failure nil))
     (handler-case
         (multiple-value-bind (out err code)
             (uiop:run-program
-             (list "sqlite3" src-str (format nil "VACUUM INTO '~A';" escaped))
+             (list *sqlite3-program* src-str (format nil "VACUUM INTO '~A';" escaped))
              :output :string :error-output :string :ignore-error-status t)
-          (declare (ignore out err))
-          (when (and (eql code 0) (probe-file destination))
-            (setf used-vacuum t)))
-      (error () nil))
+          (declare (ignore out))
+          (if (and (eql code 0) (eq (enchiridion.compat:file-kind destination) :file))
+              (setf used-vacuum t)
+              (setf failure (or (and (stringp err) (plusp (length err)) err)
+                                (format nil "sqlite3 exited with status ~A" code)))))
+      (error (c)
+        (setf failure (princ-to-string c))))
     (unless used-vacuum
-      (copy-file-bytes source destination))
+      (unless allow-offline-copy-p
+        (when (eq (enchiridion.compat:file-kind destination) :file)
+          (ignore-errors (delete-file destination)))
+        (error 'enchiridion.errors:configuration-error
+               :key :backup
+               :detail (format nil "Online SQLite snapshot failed (~A); refusing raw file copy of live database."
+                               (or failure "unknown error"))))
+      (enchiridion.compat:copy-regular-file-nofollow source destination :mode #o600))
     destination))
 
 (declaim (ftype (function (pathname) list) backup-source-files))
@@ -110,40 +158,90 @@ Return (VALUES OK-P PROBLEMS)."
                (gethash "files" manifest)))
     (values (null problems) (nreverse problems))))
 
-(declaim (ftype (function (pathname pathname) list) create-backup))
+(declaim (ftype (function (pathname pathname &key (:online-p boolean) (:db-path t)) list)
+                create-backup))
 
-(defun create-backup (agent-dir dest-dir)
+(defun same-pathname-p (left right)
+  "Return T when LEFT and RIGHT resolve to the same existing file or equal namestring."
+  (let ((a (or (ignore-errors (truename left)) (pathname left)))
+        (b (or (ignore-errors (truename right)) (pathname right))))
+    (equal (namestring a) (namestring b))))
+
+(defun create-backup (agent-dir dest-dir &key (online-p nil) (db-path nil))
   "Create a SHA-256 verified backup of AGENT-DIR into empty/new DEST-DIR.
+When ONLINE-P is true, require online SQLite snapshots, enforce regular no-follow
+file boundaries, refuse root-over-agent privilege crossings, and verify DB-PATH.
 Return a summary plist (:DIRECTORY :FILES :MANIFEST)."
-  (let ((src (uiop:ensure-directory-pathname agent-dir))
-        (dst (uiop:ensure-directory-pathname dest-dir)))
-    (when (and (probe-file dst)
+  (let* ((src (uiop:ensure-directory-pathname agent-dir))
+         (dst (uiop:ensure-directory-pathname dest-dir))
+         (dst-entry (strip-trailing-slash dst))
+         (dst-parent (uiop:pathname-directory-pathname dst-entry))
+         (dst-kind (enchiridion.compat:file-kind dst-entry)))
+    (check-real-directory src "Backup source directory")
+    (when online-p
+      (check-online-privilege-boundary src "agent directory"))
+    (when (eq dst-kind :symlink)
+      (error 'enchiridion.errors:configuration-error
+             :key :backup
+             :detail (format nil "Backup destination must not be a symlink: ~A" dst)))
+    (when (and dst-kind (not (eq dst-kind :directory)))
+      (error 'enchiridion.errors:configuration-error
+             :key :backup
+             :detail (format nil "Backup destination already exists and is not a directory: ~A" dst)))
+    (when (and online-p dst-kind)
+      (error 'enchiridion.errors:configuration-error
+             :key :backup
+             :detail (format nil "Live backup destination already exists: ~A" dst)))
+    (when (and (eq dst-kind :directory)
                (or (uiop:directory-files dst) (uiop:subdirectories dst)))
       (error 'enchiridion.errors:configuration-error
              :key :backup
              :detail (format nil "Backup destination ~A already exists and is not empty." dst)))
-    (ensure-directories-exist dst)
+    (when db-path
+      (let ((default-db (merge-pathnames #p"memory.db" src)))
+        (unless (same-pathname-p db-path default-db)
+          (error 'enchiridion.errors:configuration-error
+                 :key :backup
+                 :detail (format nil "Active memory database (~A) is not ~A; custom :memory :db layouts are unsupported for backup."
+                                 db-path default-db)))))
+    (if dst-kind
+        (check-real-directory dst "Backup destination")
+        (progn
+          (when (enchiridion.compat:file-kind (strip-trailing-slash dst-parent))
+            (check-real-directory dst-parent "Backup parent directory")
+            (when online-p
+              (check-online-privilege-boundary dst-parent "backups directory")))
+          (ensure-directories-exist dst-parent)
+          (check-real-directory dst-parent "Backup parent directory")
+          (when online-p
+            (check-online-privilege-boundary dst-parent "backups directory"))
+          (enchiridion.compat:make-directory dst-entry :mode #o700)))
     (let ((files (backup-source-files src))
           (digests (make-hash-table :test #'equal))
           (manifest (make-hash-table :test #'equal)))
+      (when (and db-path (not (member "memory.db" files :test #'string=)))
+        (error 'enchiridion.errors:configuration-error
+               :key :backup
+               :detail (format nil "Active memory database ~A was not found in ~A." db-path src)))
       (dolist (fname files)
         (let ((s-path (merge-pathnames (pathname fname) src))
               (d-path (merge-pathnames (pathname fname) dst)))
+          (unless (eq (enchiridion.compat:file-kind s-path) :file)
+            (error 'enchiridion.errors:configuration-error
+                   :key :backup
+                   :detail (format nil "Refusing to back up non-regular entry: ~A" fname)))
           (if (string= fname "memory.db")
-              (snapshot-sqlite-file s-path d-path)
-              (copy-file-bytes s-path d-path))
+              (snapshot-sqlite-file s-path d-path :allow-offline-copy-p (not online-p))
+              (enchiridion.compat:copy-regular-file-nofollow s-path d-path :mode #o600))
           (setf (gethash fname digests) (file-sha256-hex d-path))))
       (setf (gethash "version" manifest) +backup-manifest-version+
             (gethash "created_ts" manifest) (get-universal-time)
             (gethash "files" manifest) digests)
       (let ((manifest-path (merge-pathnames #p"manifest.json" dst)))
-        (with-open-file (out manifest-path
-                             :direction :output
-                             :if-exists :supersede
-                             :if-does-not-exist :create
-                             :external-format :utf-8)
-          (write-string (com.inuoe.jzon:stringify manifest :pretty t) out)
-          (terpri out))
+        (enchiridion.compat:write-file-exclusive-nofollow
+         manifest-path
+         (format nil "~A~%" (com.inuoe.jzon:stringify manifest :pretty t))
+         :mode #o600)
         (multiple-value-bind (ok-p problems) (verify-backup dst)
           (unless ok-p
             (error 'enchiridion.errors:configuration-error

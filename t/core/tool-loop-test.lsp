@@ -232,7 +232,7 @@
                (ok (string= "Working on retries" proposal)))
              (testing "the tool result tells the model the channel decides"
                (let ((tool (fourth (first (scripted-backend-transcripts backend)))))
-                 (ok (search "Proposed a Fluxer custom status"
+                 (ok (search "Proposed a custom status"
                              (enchiridion.llm:message-content tool)))))))
          (let* ((backend (make-scripted-backend
                           :replies (list (completion "" :tool-calls

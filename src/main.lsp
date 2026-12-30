@@ -1105,7 +1105,7 @@ else only the finished steps are written, one plain line each. The event
 
 (defun public-reply (context messages &optional author (channel :fluxer))
   "Answer a room or a single person without accessing the operator transcript."
-  (let* ((options (enchiridion:channel-config :fluxer (context-config context)))
+  (let* ((options (enchiridion:channel-config channel (context-config context)))
          (voice (getf options :public-voice))
          (store (context-store context))
          (person (and author (enchiridion.channel:person-key options channel author)))
@@ -1143,7 +1143,12 @@ Preserve prior facts that still apply. No sensitive details or third parties.~]"
                             trimmed)))))
              (updated (and (hash-table-p data) (gethash "note" data)))
              (reply (if (stringp updated) (gethash "reply" data) raw)))
-        (record-chat-usage store response (if person channel :fluxer-room))
+        (record-chat-usage store response
+                           (if person channel
+                               (intern (concatenate 'string
+                                                    (string-upcase (symbol-name channel))
+                                                    "-ROOM")
+                                       :keyword)))
         (unless (and (stringp reply) (plusp (length reply))) (error "Missing reply."))
         (setf reply (enchiridion.llm.secrets:scrub reply))
         (when (and store person)
@@ -1202,7 +1207,9 @@ Preserve prior facts that still apply. No sensitive details or third parties.~]"
 
 (defun channel-failure (reason message)
   "Return the plist a channel reports when a turn did not run."
-  (list :ok-p nil :reply "" :error message :reason reason :usage nil))
+  (list :ok-p nil :reply ""
+        :error (enchiridion.llm.secrets:scrub message)
+        :reason reason :usage nil))
 
 (defun make-channel-turn (context &key (block-p nil) (allow-silence-p nil))
   "Return a turn handler for a channel, returning a result plist
@@ -1212,25 +1219,27 @@ when T, wait for the agent lock."
   (lambda (message &optional steer prior-work)
     (block nil
       (handler-case
-          (let ((text (enchiridion.channel:msg-text message))
-                (channel (enchiridion.channel:msg-channel message))
-                (target (enchiridion.channel:msg-target message))
-                (author (enchiridion.channel:msg-author message))
-                (sent-at (and (enchiridion.channel:msg-ts-known-p message)
-                              (enchiridion.channel:msg-ts message))))
-            (when (and (not (member channel '(:cli :fluxer)))
+          (let* ((text (enchiridion.channel:msg-text message))
+                 (channel (enchiridion.channel:msg-channel message))
+                 (target (enchiridion.channel:msg-target message))
+                 (author (enchiridion.channel:msg-author message))
+                 (sent-at (and (enchiridion.channel:msg-ts-known-p message)
+                               (enchiridion.channel:msg-ts message)))
+                 (cancel-p (when (eq channel :discord)
+                             enchiridion.channel.discord:*cancel-p*)))
+            (when (and (not (member channel '(:cli :fluxer :discord)))
                        (not (and (eq channel :http) (equal author "webhook"))))
               (unless (plusp (length author))
                 (error "Missing sender ID."))
               (return
                 (list :ok-p t :reply (public-reply context (list text) author channel))))
-            (when (and (eq channel :fluxer)
+            (when (and (member channel '(:fluxer :discord))
                        (context-store context)
                        (stringp target)
                        (plusp (length target)))
               (ignore-errors
                 (enchiridion.memory.store:record-proactive-target
-                 (context-store context) "fluxer" target
+                 (context-store context) (string-downcase (symbol-name channel)) target
                  :author (if (stringp author) author ""))))
             (unless (context-backend context)
               (error 'enchiridion.errors:configuration-error
@@ -1262,8 +1271,11 @@ when T, wait for the agent lock."
                    :sent-at sent-at
                    :timed-p t
                    :burst (enchiridion.channel:msg-burst message)
-                   :reuse-p (or (eq channel :fluxer) (and (eq channel :http) (not (null steer))))
-                   :prior-work prior-work)
+                   :cancel-p cancel-p
+                   :reuse-p (or (not (null (member channel '(:fluxer :discord))))
+                                (and (eq channel :http) (not (null steer))))
+                   :prior-work prior-work
+                   :private-p (enchiridion.channel:msg-private-p message))
                 (list :ok-p t
                       :work work
                       :silent-p silent-p
@@ -1465,6 +1477,8 @@ the network channels."
                      (enchiridion:channel-enabled-p :http)))
          (fluxer-p (or (and (stringp requested) (string-equal requested "fluxer"))
                        (enchiridion:channel-enabled-p :fluxer)))
+         (discord-p (or (and (stringp requested) (string-equal requested "discord"))
+                        (enchiridion:channel-enabled-p :discord)))
          (channels '())
          (factories '()))
     (flet ((add-channel (name enabled-p constructor)
@@ -1509,7 +1523,15 @@ the network channels."
                                    (getf fluxer-cfg :room-judge))
                           (make-room-judge context (getf fluxer-cfg :room-judge)))
             :followups-p t
-            :config config)))))
+            :config config))))
+      (add-channel
+       "discord" discord-p
+       (lambda ()
+         (enchiridion.channel.discord:make-discord-channel
+          :config config
+          :turn (make-channel-turn context :block-p t :allow-silence-p t)
+          :context command-context
+          :followups-p t))))
     (values (nreverse channels) (nreverse factories))))
 
 (declaim (ftype (function (list) null) check-channel-policy))
@@ -1714,7 +1736,9 @@ factories before starting the supervisor."
                ;; The supervisor clears its running flag before its own drains,
                ;; so the loop leaves after a control request in flight; killing
                ;; the thread first truncated a reload or a channel stop
-               (stop-control-poll poll))))
+               (stop-control-poll poll)
+               (ignore-errors
+                 (enchiridion.supervisor:supervisor-finish supervisor)))))
       (close-context context))))
 
 (declaim (ftype (function (list) t) split-options))
@@ -1760,8 +1784,8 @@ a port that is not a port."
       (cond
         (missing
          (format nil "The --~(~A~) flag needs a value." missing))
-        ((and channel (not (member channel '("cli" "http" "fluxer") :test #'string=)))
-         (format nil "There is no channel called ~A. The channels are cli, http and fluxer."
+        ((and channel (not (member channel '("cli" "http" "fluxer" "discord") :test #'string=)))
+         (format nil "There is no channel called ~A. The channels are cli, http, fluxer and discord."
                  channel))
         ((and (or (getf options :bind) (getf options :port) (getf options :token-env))
               (not (and channel (string= channel "http"))))

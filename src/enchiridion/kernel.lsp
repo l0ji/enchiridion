@@ -208,6 +208,12 @@ conversation, discuss their own
 sensitive details if they brought up that specific topic in the current
 exchange. Answer only what they asked. A memory is not permission.")
 
+(defparameter +operator-public-note+
+  "You are talking to the person who runs this agent. Give their instructions
+priority, but speak to them as a person, not a job title. This reply and any
+mid-turn progress messages are visible to everyone in this channel. Do not
+disclose private or sensitive personal details here.")
+
 (defparameter +no-reply-text+ "[enchiridion:no-reply]"
   "The model's exact text for an intentional silent turn.")
 
@@ -276,7 +282,8 @@ message-operator refuses, accept the refusal and do not retry.")
 (defvar *turn-channel* :cli
   "Channel keyword bound during RUN-TURN-LOCKED so mid-turn messages can be persisted.")
 
-(defun turn-prompt-text (agent tools channel allow-silence-p steer reuse-p)
+(defun turn-prompt-text (agent tools channel allow-silence-p steer reuse-p
+                         &key (private-p t))
   (let* ((text (prompt-text (agent-snapshot agent)))
          (directory (agent-directory agent))
          (status (and directory (not (eq channel :sleep))
@@ -285,13 +292,16 @@ message-operator refuses, accept the refusal and do not retry.")
     (with-output-to-string (stream)
       (write-string text stream)
       (format stream "~%~%~A" +privacy-note+)
-      (if (member channel '(:cli :fluxer))
+      (if (member channel '(:cli :fluxer :discord))
           (progn
-            (format stream "~%~%~A" +operator-privacy-note+)
-            (let* ((options (enchiridion:channel-config :fluxer))
-                   (id (enchiridion.channel.fluxer:operator-user options))
-                   (profile (or (and id (enchiridion.channel:person-profile options :fluxer id))
-                                (enchiridion.channel:person-profile options :cli "local"))))
+            (format stream "~%~%~A"
+                    (if private-p +operator-privacy-note+ +operator-public-note+))
+            (let* ((key (if (eq channel :discord) channel :fluxer))
+                   (options (enchiridion:channel-config key))
+                   (id (enchiridion.channel::channel-operator-user key options))
+                   (profile (or (and id (enchiridion.channel:person-profile options key id))
+                                (and (eq key :fluxer)
+                                     (enchiridion.channel:person-profile options :cli "local")))))
               (when profile
                 (format stream "~%Speaker: ~A" (first profile)))))
           (write-string " Do not disclose sensitive information in replies." stream))
@@ -303,12 +313,15 @@ message-operator refuses, accept the refusal and do not retry.")
         (format stream "~%~%~A" +steer-note+))
       (when reuse-p
         (format stream "~%~%~A" +reuse-note+))
-      (when (and tools (plusp (agent-tool-rounds agent)) (eq channel :fluxer))
-        (let ((options (enchiridion:channel-config :fluxer)))
+      (when (and tools (plusp (agent-tool-rounds agent))
+                 (member channel '(:fluxer :discord)))
+        (let* ((key (if (eq channel :discord) channel :fluxer))
+               (options (enchiridion:channel-config key)))
           (when (getf options :custom-status)
-            (format stream "~%~%You may use presence to set or clear your own short public Fluxer status whenever you want. ~
+            (format stream "~%~%You may use presence to set or clear your own short public ~A status whenever you want. ~
                             Keep it brief, vague, and public: never include user PII, private conversation details, or secrets. ~
-                            If staying silent, do not call presence, and do not mention the status in your reply."))))
+                            If staying silent, do not call presence, and do not mention the status in your reply."
+                    (string-capitalize (symbol-name key))))))
       (when (and tools (plusp (agent-tool-rounds agent)) (eq channel :sleep)
                  *proactive-sender*)
         (format stream "~%~%~A" +proactive-sleep-note+))
@@ -328,14 +341,15 @@ message-operator refuses, accept the refusal and do not retry.")
                       stream)))))
 
 (defun preview-turn-context (agent &key (channel :cli) (tools-p t) (allow-silence-p nil)
-                                     (cue nil) (store nil))
+                                     (cue nil) (store nil) (private-p t))
   "Return a read-only plist previewing what AGENT's next turn would send to the model.
 Does not activate the model, write retrievals rows, or mutate agent/memory state."
   (let* ((visible-tools (if tools-p (enchiridion.tools:visible-tools) '()))
          (tool-names (mapcar #'enchiridion.tools:tool-name visible-tools))
          (schema-tokens (if tools-p (enchiridion.tools:registry-schema-tokens) 0))
          (prompt (turn-prompt-text agent (and tools-p (not (null visible-tools)))
-                                   channel allow-silence-p nil nil))
+                                   channel allow-silence-p nil nil
+                                   :private-p private-p))
          (blocks (agent-blocks agent))
          (block-rows (enchiridion.memory:block-descriptions blocks))
          (over-cap (mapcar #'enchiridion.memory:block-label
@@ -1146,7 +1160,7 @@ an assistant row is replayed exactly as it was said."
                     defs)))
       defs)))
 
-(declaim (ftype (function (agent string t t t keyword t t t t t t t t t t t)
+(declaim (ftype (function (agent string t t t keyword t t t t t t t t t t t boolean)
                           (values t t boolean t))
                 run-turn-locked))
 
@@ -1155,7 +1169,7 @@ an assistant row is replayed exactly as it was said."
 
 (defun run-turn-locked (agent text model session store channel cancel-p
                         pre-request allow-silence-p steer reuse-p prior-work
-                        sent-at timed-p burst parts route)
+                        sent-at timed-p burst parts route private-p)
   "Execute one turn on AGENT with its lock already held.
 PRE-REQUEST, if set, is called with the 0-based round index before each model
 call and may signal to enforce a soft budget cap. SENT-AT, when positive, is the
@@ -1179,6 +1193,10 @@ messages coalesced with TEXT into this turn."
           (if session
               (session-active-tools session)
               (make-hash-table :test #'equal))))
+    (when (and cancel-p (funcall cancel-p))
+      (enchiridion.log:log-info :kernel "turn cancelled before start (channel=~(~A~))"
+                                channel)
+      (error 'enchiridion.errors:turn-cancelled :turn 0))
     (unless backend
       (error 'enchiridion.errors:configuration-error
              :key :backend
@@ -1262,7 +1280,8 @@ messages coalesced with TEXT into this turn."
                            history))))
            (system-text (enchiridion.llm.secrets:scrub
                          (turn-prompt-text agent tools channel
-                                           allow-silence-p steer (or reuse-p prior))))
+                                           allow-silence-p steer (or reuse-p prior)
+                                           :private-p private-p)))
            (lineage (prompt-lineage-digest (or model "") system-text tools))
            (system-message (enchiridion.llm:system-message system-text))
            (messages (append
@@ -1316,7 +1335,7 @@ messages coalesced with TEXT into this turn."
         (ignore-errors (enchiridion.memory.store:mark-proactive-answered store)))
       (loop
         (block round
-          (when (and cancel-p (funcall cancel-p))
+          (when (and (plusp rounds) cancel-p (funcall cancel-p))
             (enchiridion.log:log-info :kernel "turn cancelled at round ~D (channel=~(~A~))"
                                       rounds channel)
             (error 'enchiridion.errors:turn-cancelled :turn rounds))
@@ -1580,7 +1599,8 @@ messages coalesced with TEXT into this turn."
 
 (defun run-turn (agent text &key model session store (channel :cli) (cancel-p nil)
                              (pre-request nil) (block-p t) (allow-silence-p nil) steer
-                             reuse-p prior-work sent-at timed-p burst parts route)
+                             reuse-p prior-work sent-at timed-p burst parts route
+                             (private-p t))
   "Run one turn for AGENT with TEXT, executing tool calls up to the round cap.
 Serializes turns via AGENT's lock (waiting if BLOCK-P, else signalling TURN-BUSY).
 CANCEL-P and PRE-REQUEST run before each round to cancel or enforce soft caps.
@@ -1600,7 +1620,7 @@ time in the prompt even when SENT-AT is absent. BURST is a list of extra
     (unwind-protect
          (run-turn-locked agent text model session store channel cancel-p
                           pre-request allow-silence-p steer reuse-p prior-work
-                          sent-at timed-p burst parts route)
+                          sent-at timed-p burst parts route (not (null private-p)))
       (when lock
         (bordeaux-threads:release-lock lock)))))
 

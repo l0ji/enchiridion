@@ -1547,6 +1547,27 @@ for them, so a pass reaches its build."
         (ok (equal "dm" (target "dm")))
         (ng (target "old"))))))
 
+(deftest proactive-discord-target-requires-an-operator-pin-or-sole-user ()
+  (with-scratch-world (store supervisor)
+    (flet ((target (config &optional pin)
+             (let ((channel (enchiridion.channel.discord:make-discord-channel :config config)))
+               (enchiridion.kernel::resolve-proactive-target
+                channel store (append config (list :sleep (list :proactive-target pin)))))))
+      (let ((config '(:channels (:discord (:allowed-users ("owner" "guest"))
+                                          (:operator-user "owner")))))
+        (enchiridion.memory.store:record-proactive-target store "discord" "old" :author "guest")
+        (ng (target config))
+        (enchiridion.memory.store:record-proactive-target store "discord" "dm" :author "owner")
+        (ok (equal "dm" (target config)))
+        (ng (target config "old")))
+      (let ((config '(:channels (:discord (:allowed-users ("owner"))))))
+        (enchiridion.memory.store:record-proactive-target store "discord" "dm" :author "owner")
+        (ok (equal "dm" (target config))))
+      (let ((config '(:channels (:discord (:allowed-users ("owner"))
+                                          (:operator-user "")))))
+        (enchiridion.memory.store:record-proactive-target store "discord" "dm" :author "owner")
+        (ng (target config))))))
+
 (deftest proactive-sleep-pass-sends-once-and-stops-until-reply ()
   (enchiridion.tools:clear-registry)
   (unwind-protect

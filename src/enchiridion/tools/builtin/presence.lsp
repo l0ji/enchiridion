@@ -16,7 +16,7 @@
 (declaim (ftype (function (t) t) presence-run))
 
 (defun presence-run (args)
-  "Validate a custom status proposal (TEXT or CLEAR); the Fluxer channel enforces limits and publishing."
+  "Validate a custom status proposal (TEXT or CLEAR); the channel enforces limits and publishing."
   (let ((text (argument args "text"))
         (clear (argument args "clear")))
     (cond
@@ -32,15 +32,15 @@
        (error 'enchiridion.errors:schema-error
               :detail "The status text is blank."))
       ((not (null clear))
-       "Proposed clearing the Fluxer custom status.")
+       "Proposed clearing the custom status.")
       (t
-       "Proposed a Fluxer custom status. The channel decides whether to show it."))))
+       "Proposed a custom status. The channel decides whether to show it."))))
 
 (defparameter +presence-tools+
   (list
    (enchiridion.tools:make-tool
     :name "presence"
-    :description "Set a short, one-line public Fluxer custom status (at most 128 characters) reflecting what you are thinking, doing, or feeling, or pass clear true to remove it. Keep it vague and public: never include user PII (real names, emails, phone numbers, addresses, IPs, handles), private message content, or secrets."
+    :description "Set a short, one-line public custom status (at most 128 characters) reflecting what you are thinking, doing, or feeling, or pass clear true to remove it. Keep it vague and public: never include user PII (real names, emails, phone numbers, addresses, IPs, handles), private message content, or secrets."
     :schema '(:object :properties ((:text :string) (:clear :boolean)))
     :handler #'presence-run)))
 

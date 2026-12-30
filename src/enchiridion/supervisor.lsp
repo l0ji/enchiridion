@@ -825,6 +825,14 @@ Initializes LAST-TICK to now so the first scheduled tick waits one interval."
   (supervisor-try-write-status supervisor)
   supervisor)
 
+(declaim (ftype (function (supervisor) supervisor) supervisor-finish))
+
+(defun supervisor-finish (supervisor)
+  "Run post-shutdown channel finalizers after the control poll loop exits."
+  (dolist (channel (supervisor-channels supervisor))
+    (ignore-errors (enchiridion.channel:channel-finish channel)))
+  supervisor)
+
 ;;;; The heartbeat.
 
 (declaim (ftype (function (supervisor) boolean) supervisor-heartbeat-due-p))

@@ -806,6 +806,31 @@ UTC-OFFSET is hours east of UTC (e.g. -5 for EST, -4 for EDT); NIL uses the loca
         ((< start end) (and (>= hour start) (< hour end)))
         (t (or (>= hour start) (< hour end)))))))
 
+(defvar *quiet-hours-override* nil
+  "Temporary operator override: :ON forces quiet hours, :OFF ignores them, and NIL follows config.")
+
+(defun quiet-hours-override ()
+  "Return the current quiet-hours override: :ON, :OFF, or NIL."
+  *quiet-hours-override*)
+
+(defun (setf quiet-hours-override) (value)
+  "Set the quiet-hours override to VALUE and return it."
+  (unless (member value '(nil :on :off))
+    (error 'enchiridion.errors:configuration-error
+           :key :quiet-hours-override
+           :detail "Use :ON, :OFF, or NIL."))
+  (setf *quiet-hours-override* value))
+
+(declaim (ftype (function (t &key (:now integer) (:utc-offset t)) boolean)
+                quiet-hours-active-p))
+
+(defun quiet-hours-active-p (quiet-hours &key (now (get-universal-time)) utc-offset)
+  "Return T when quiet hours apply at NOW, honoring QUIET-HOURS-OVERRIDE."
+  (case *quiet-hours-override*
+    (:on t)
+    (:off nil)
+    (t (quiet-hours-p quiet-hours :now now :utc-offset utc-offset))))
+
 (declaim (ftype (function (t t t &key (:config t) (:now integer)) (or null string))
                 proactive-refusal))
 
@@ -829,9 +854,11 @@ UTC-OFFSET is hours east of UTC (e.g. -5 for EST, -4 for EDT); NIL uses the loca
             (>= (enchiridion.memory.store:proactive-unanswered-count store)
                 unanswered-limit))
        "Your previous proactive message has not been answered yet. Wait until the operator writes back.")
-      ((quiet-hours-p quiet :now now :utc-offset offset)
-       (format nil "It is currently quiet hours (~2,'0D:00-~2,'0D:00 local time). Wait until quiet hours end."
-               (first quiet) (second quiet)))
+      ((quiet-hours-active-p quiet :now now :utc-offset offset)
+       (if (eq *quiet-hours-override* :on)
+           "Quiet hours are forced on by an operator override."
+           (format nil "It is currently quiet hours (~2,'0D:00-~2,'0D:00 local time). Wait until quiet hours end."
+                   (first quiet) (second quiet))))
       ((and store (integerp cap) (not (minusp cap))
             (>= (enchiridion.memory.store:proactive-send-count-since
                  store (- now 86400))
@@ -847,14 +874,15 @@ UTC-OFFSET is hours east of UTC (e.g. -5 for EST, -4 for EDT); NIL uses the loca
          (enchiridion.supervisor:find-channel supervisor name))))
 
 (defun resolve-proactive-target (channel store config)
-  "Resolve a Fluxer DM only when its stored author matches the operator."
+  "Resolve a Fluxer or Discord DM only when its stored author matches the operator."
   (let* ((configured (enchiridion:config-setting config :sleep :proactive-target))
          (pin (and (stringp configured) (not (blank-text-p configured)) configured))
          (name (and channel (enchiridion.channel:channel-name channel))))
     (if (typep channel 'enchiridion.channel.fluxer:fluxer-channel)
-        (let* ((operator (enchiridion.channel.fluxer:operator-user
-                          (enchiridion:channel-config :fluxer config)))
-               (target (and operator store
+        (let* ((channel-key (enchiridion.channel.fluxer::service channel))
+               (options (enchiridion:channel-config channel-key config))
+               (operator (enchiridion.channel::channel-operator-user channel-key options))
+               (target (and operator store name
                             (enchiridion.memory.store:proactive-target
                              store name :author operator))))
           (and (or (null pin) (equal pin target)) target))

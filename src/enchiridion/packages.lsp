@@ -50,6 +50,8 @@
    #:temp-directory
    #:set-file-mode #:file-mode #:file-kind #:file-owner
    #:open-append-stream #:make-directory #:symlink-target
+   #:read-regular-file-bounded #:copy-regular-file-nofollow
+   #:write-file-exclusive-nofollow
    #:with-interrupt-handler #:signal-interactive-interrupt
    #:install-shutdown-signals #:shutdown-interrupt-p #:signal-shutdown-interrupt)
   (:documentation "Implementation-specific portability layer; everything above is standard CL."))
@@ -497,11 +499,12 @@ before text reaches models, transcripts, or channels."))
   (:use #:cl)
   (:export
    #:channel #:channel-start #:channel-stop #:channel-send #:channel-status
-   #:channel-pause #:channel-resume #:channel-drained-p
+   #:channel-pause #:channel-resume #:channel-drained-p #:channel-finish
    #:define-channel #:channel-name #:channel-live-p #:channel-state
    #:channel-paused-p #:channel-thread
    #:msg #:msg-p #:msg-parts #:make-msg #:msg-id #:msg-channel #:msg-target #:msg-thread #:msg-author
-   #:msg-text #:msg-ts #:msg-ts-known-p #:msg-reply-to #:msg-burst #:normalize #:deliver
+   #:msg-text #:msg-ts #:msg-ts-known-p #:msg-reply-to #:msg-burst #:msg-private-p
+   #:normalize #:deliver
    #:person-profile #:person-key #:speaker-label
    #:*turn-sender*
    #:message-digest #:digest-text #:make-followup-selector
@@ -550,10 +553,18 @@ before text reaches models, transcripts, or channels."))
            #:make-fluxer-channel #:propose-custom-status #:custom-status)
   (:documentation "Fluxer DM channel; allowlist-gated direct messages only."))
 
+(defpackage #:enchiridion.channel.discord
+  (:use #:cl)
+  (:local-nicknames (#:gateway #:enchiridion.channel.fluxer)
+                    (#:channel #:enchiridion.channel))
+  (:export #:discord-channel #:make-discord-channel #:*cancel-p*)
+  (:documentation "Discord direct messages and guild commands."))
+
 (defpackage #:enchiridion.supervisor
   (:use #:cl)
   (:export
    #:supervisor #:make-supervisor #:supervisor-start #:supervisor-stop
+   #:supervisor-finish
    #:supervisor-directory #:supervisor-config #:supervisor-store
    #:supervisor-agent #:supervisor-session #:supervisor-broker
    #:supervisor-run-directory

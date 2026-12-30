@@ -292,7 +292,7 @@ message: the frame tests do that once, at the edge.")
 (deftest the-custom-status-is-on-unless-disabled ()
   (let* ((socket (status-socket))
          (channel (status-channel :custom-status nil :socket socket)))
-    (ok (equal '(:outcome :disabled :reason "the Fluxer channel is not opted in to a custom status." :sent nil)
+    (ok (equal '(:outcome :disabled :reason "this channel is not opted in to a custom status." :sent nil)
                (enchiridion.channel.fluxer:propose-custom-status
                 channel "Working" :now 1000)))
     (ok (null (getf (enchiridion.channel.fluxer:custom-status channel :now 1000)
@@ -1234,231 +1234,6 @@ message: the frame tests do that once, at the edge.")
                      'enchiridion.errors:transport-error))
         (ok (= 1 posts))))))
 
-;;;; The reaction lifecycle.
-;;;;
-;;;; A message carries one marker at a time: an hourglass while it waits, a
-;;;; wrench while its turn runs, a warning when the turn or its reply fails, and
-;;;; nothing once the reply is delivered. The queue coalesces per message, so
-;;;; the tests read the queue directly where the thread is not the subject, and
-;;;; start the thread where it is.
-
-(deftest a-reaction-key-names-the-channel-and-the-message ()
-  (ok (string= "d-1/m-1"
-               (enchiridion.channel.fluxer::message-reaction-key
-                +direct-message+)))
-  (testing "a payload without both ids has no message to mark"
-    (ng (enchiridion.channel.fluxer::message-reaction-key '(:id "m-1")))
-    (ng (enchiridion.channel.fluxer::message-reaction-key '(:channel_id "d-1")))
-    (ng (enchiridion.channel.fluxer::message-reaction-key nil))))
-
-(deftest the-three-markers-are-the-documented-emoji ()
-  (ok (string= "⏳" enchiridion.channel.fluxer::+queued-reaction+))
-  (ok (string= "🔧" enchiridion.channel.fluxer::+processing-reaction+))
-  (ok (string= "⚠️" enchiridion.channel.fluxer::+failed-reaction+)))
-
-(deftest the-emoji-is-utf-8-percent-encoded-in-the-own-reaction-route ()
-  (testing "an emoji is its UTF-8 octets, not its code point"
-    (ok (string= "%E2%8F%B3"
-                 (enchiridion.channel.fluxer::percent-encode-segment
-                  enchiridion.channel.fluxer::+queued-reaction+)))
-    (ok (string= "%F0%9F%94%A7"
-                 (enchiridion.channel.fluxer::percent-encode-segment
-                  enchiridion.channel.fluxer::+processing-reaction+)))
-    ;; The warning is a base character and a variation selector, so this is
-    ;; also the test that both code points reach the path.
-    (ok (string= "%E2%9A%A0%EF%B8%8F"
-                 (enchiridion.channel.fluxer::percent-encode-segment
-                  enchiridion.channel.fluxer::+failed-reaction+))))
-  (testing "the route is the bot's own reaction on the message"
-    (ok (string= (concatenate 'string
-                              "https://api.fluxer.app/v1/channels/d-1"
-                              "/messages/m-1/reactions/%E2%8F%B3/@me")
-                 (enchiridion.channel.fluxer::reaction-url
-                  "d-1/m-1" enchiridion.channel.fluxer::+queued-reaction+)))))
-
-(deftest a-marker-follows-a-message-and-a-delivery-clears-it ()
-  (let* ((calls '())
-         (channel (enchiridion.channel.fluxer:make-fluxer-channel))
-         (enchiridion.llm::*http-request-function*
-           (lambda (url &rest options)
-             (push (list url (getf options :method)) calls)
-             "")))
-    (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
-    (labels ((url (emoji)
-               (enchiridion.channel.fluxer::reaction-url "d-1/m-1" emoji))
-             (applied ()
-               (enchiridion.channel.fluxer::applied-reaction channel "d-1/m-1"))
-             (apply-state (state)
-               (enchiridion.channel.fluxer::apply-reaction-state
-                channel "d-1/m-1" state)))
-      (testing "acceptance puts the hourglass with one PUT"
-        (apply-state :queued)
-        (ok (equal (list (list (url enchiridion.channel.fluxer::+queued-reaction+)
-                               :put))
-                   (reverse calls)))
-        (ok (string= enchiridion.channel.fluxer::+queued-reaction+ (applied))))
-      (testing "processing replaces it with the wrench"
-        (apply-state :processing)
-        (ok (equal (list (list (url enchiridion.channel.fluxer::+queued-reaction+)
-                               :delete)
-                         (list (url enchiridion.channel.fluxer::+processing-reaction+)
-                               :put))
-                   (reverse (subseq calls 0 2))))
-        (ok (string= enchiridion.channel.fluxer::+processing-reaction+
-                     (applied))))
-      (testing "a delivered reply removes the wrench and remembers nothing"
-        (apply-state :delivered)
-        (ok (equal (list (url enchiridion.channel.fluxer::+processing-reaction+)
-                         :delete)
-                   (first calls)))
-        (ok (null (applied))))
-      (testing "a failure puts the warning over the wrench"
-        (apply-state :processing)
-        (apply-state :failed)
-        (ok (equal (list (list (url enchiridion.channel.fluxer::+processing-reaction+)
-                               :delete)
-                         (list (url enchiridion.channel.fluxer::+failed-reaction+)
-                               :put))
-                   (reverse (subseq calls 0 2))))
-        (ok (string= enchiridion.channel.fluxer::+failed-reaction+ (applied))))
-      (testing "a state for a marker that was never put issues no delete"
-        (setf calls '())
-        (enchiridion.channel.fluxer::apply-reaction-state
-         channel "d-2/m-2" :processing)
-        (ok (equal (list (list (enchiridion.channel.fluxer::reaction-url
-                                "d-2/m-2"
-                                enchiridion.channel.fluxer::+processing-reaction+)
-                               :put))
-                   (reverse calls))))
-      (testing "and a message delivered before the worker started costs nothing"
-        (setf calls '())
-        (enchiridion.channel.fluxer::apply-reaction-state
-         channel "d-3/m-3" :delivered)
-        (ok (null calls))))))
-
-(deftest a-gone-message-is-not-a-reaction-failure ()
-  (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel)))
-    (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
-    (testing "a 404 says the message or the reaction is already gone"
-      (let ((enchiridion.llm::*http-request-function*
-              (lambda (url &rest options)
-                (declare (ignore url options))
-                (error 'dexador.error:http-request-failed
-                       :status 404 :body "{\"message\":\"Unknown Message\"}"
-                       :headers nil :uri nil :method :delete))))
-        (ok (enchiridion.channel.fluxer::reaction-call
-             channel "d-9/gone"
-             enchiridion.channel.fluxer::+failed-reaction+ nil))))
-    (testing "and a 500 is"
-      (let ((enchiridion.llm::*http-request-function*
-              (lambda (url &rest options)
-                (declare (ignore url options))
-                (error 'dexador.error:http-request-failed
-                       :status 500 :body "{\"message\":\"boom\"}"
-                       :headers nil :uri nil :method :put))))
-        (ng (enchiridion.channel.fluxer::reaction-call
-             channel "d-9/m-9"
-             enchiridion.channel.fluxer::+queued-reaction+ t))))))
-
-(deftest a-429-on-a-reaction-is-retried ()
-  (let ((calls 0)
-        (channel (enchiridion.channel.fluxer:make-fluxer-channel)))
-    (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
-    (let ((enchiridion.llm::*http-request-function*
-            (lambda (url &rest options)
-              (declare (ignore url options))
-              (incf calls)
-              (if (= calls 1)
-                  (error 'dexador.error:http-request-failed
-                         :status 429 :body "{\"retry_after\":0}"
-                         :headers nil :uri nil :method :put)
-                  ""))))
-      (ok (enchiridion.channel.fluxer::reaction-call
-           channel "d-1/m-1"
-           enchiridion.channel.fluxer::+queued-reaction+ t)))
-    (ok (= 2 calls))))
-
-(deftest the-reaction-queue-coalesces-one-message-to-one-state ()
-  (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel)))
-    (enchiridion.channel.fluxer::enqueue-reaction channel "d-1/m-1" :queued)
-    (enchiridion.channel.fluxer::enqueue-reaction channel "d-2/m-2" :queued)
-    (enchiridion.channel.fluxer::enqueue-reaction channel "d-1/m-1" :processing)
-    (testing "two messages are two entries and the newer state wins"
-      (ok (= 2 (length (enchiridion.channel.fluxer::fluxer-channel-reaction-order
-                        channel))))
-      (ok (eq :processing
-              (gethash "d-1/m-1"
-                       (enchiridion.channel.fluxer::fluxer-channel-reaction-pending
-                        channel)))))
-    (testing "and the queue is oldest first"
-      (let ((first (enchiridion.channel.fluxer::dequeue-reaction channel)))
-        (ok (string= "d-1/m-1" (car first)))
-        (ok (eq :processing (cdr first))))
-      (let ((second (enchiridion.channel.fluxer::dequeue-reaction channel)))
-        (ok (string= "d-2/m-2" (car second)))
-        (ok (eq :queued (cdr second))))
-      (ok (null (enchiridion.channel.fluxer::dequeue-reaction channel))))))
-
-(deftest a-message-delivered-before-the-worker-started-never-flickers ()
-  (let* ((calls 0)
-         (channel (enchiridion.channel.fluxer:make-fluxer-channel))
-         (enchiridion.llm::*http-request-function*
-           (lambda (url &rest options)
-             (declare (ignore url options))
-             (incf calls)
-             "")))
-    (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
-    (enchiridion.channel.fluxer::enqueue-reaction channel "d-1/m-1" :queued)
-    (enchiridion.channel.fluxer::enqueue-reaction channel "d-1/m-1" :processing)
-    (enchiridion.channel.fluxer::enqueue-reaction channel "d-1/m-1" :delivered)
-    (let ((entry (enchiridion.channel.fluxer::dequeue-reaction channel)))
-      (ok (eq :delivered (cdr entry))))
-    (enchiridion.channel.fluxer::apply-reaction-state
-     channel "d-1/m-1" :delivered)
-    (testing "the coalesced history costs no request at all"
-      (ok (zerop calls)))))
-
-(deftest the-reaction-worker-applies-the-states-in-order ()
-  (let* ((calls '())
-         (done (bordeaux-threads:make-semaphore))
-         (channel (enchiridion.channel.fluxer:make-fluxer-channel)))
-    (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
-    (unwind-protect
-         (progn
-           (setf (enchiridion.channel.fluxer::fluxer-channel-reaction-worker channel)
-                 (bordeaux-threads:make-thread
-                  (lambda ()
-                    (let ((enchiridion.llm::*http-request-function*
-                            (lambda (url &rest options)
-                              (push (list url (getf options :method)) calls)
-                              (bordeaux-threads:signal-semaphore done)
-                              "")))
-                      (enchiridion.channel.fluxer::run-reaction-worker channel)))))
-           (enchiridion.channel.fluxer::enqueue-reaction
-            channel "d-1/m-1" :queued)
-           (ok (bordeaux-threads:wait-on-semaphore done :timeout 2))
-           (enchiridion.channel.fluxer::enqueue-reaction
-            channel "d-1/m-1" :processing)
-           (ok (bordeaux-threads:wait-on-semaphore done :timeout 2))
-           (ok (bordeaux-threads:wait-on-semaphore done :timeout 2))
-           (enchiridion.channel.fluxer::enqueue-reaction
-            channel "d-1/m-1" :delivered)
-           (ok (bordeaux-threads:wait-on-semaphore done :timeout 2))
-           (labels ((url (emoji)
-                      (enchiridion.channel.fluxer::reaction-url "d-1/m-1" emoji)))
-             (ok (equal (list
-                         (list (url enchiridion.channel.fluxer::+queued-reaction+)
-                               :put)
-                         (list (url enchiridion.channel.fluxer::+queued-reaction+)
-                               :delete)
-                         (list (url enchiridion.channel.fluxer::+processing-reaction+)
-                               :put)
-                         (list (url enchiridion.channel.fluxer::+processing-reaction+)
-                               :delete))
-                        (reverse calls)))))
-      (enchiridion.channel.fluxer::stop-reaction-worker channel))
-    (ok (null (enchiridion.channel.fluxer::fluxer-channel-reaction-worker channel)))))
-
 (deftest the-room-probe-confirms-delivery-without-queuing-a-turn
   (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel
                   :config '(:room-probe ("g-1" "c-1"))))
@@ -1479,8 +1254,7 @@ message: the frame tests do that once, at the edge.")
       (offer channel "g-1" "c-1" "u-1")
       (ok (enchiridion.channel.fluxer::fluxer-channel-room-probe-seen-p channel))
       (ok (null (enchiridion.channel.fluxer::claim-inkbound channel)))
-      (ok (zerop (hash-table-count
-                  (enchiridion.channel.fluxer::fluxer-channel-reaction-pending channel)))))))
+      (ok (null (enchiridion.channel.fluxer::fluxer-channel-pending channel))))))
 
 (deftest the-room-gate-wakes-only-on-an-authorized-platform-mention
   (let* ((calls nil)
@@ -1521,8 +1295,7 @@ message: the frame tests do that once, at the edge.")
       (ok (null (claim)))
       (offer "m-6" "after cooldown" 20 :mention t)
       (ok (enchiridion.channel.fluxer::room-batch-p (claim)))
-      (ok (zerop (hash-table-count
-                  (enchiridion.channel.fluxer::fluxer-channel-reaction-pending channel)))))))
+      (ok (null (enchiridion.channel.fluxer::fluxer-channel-pending channel))))))
 
 (deftest room-debounce-is-bounded-even-with-continuous-traffic
   (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel
@@ -1598,8 +1371,12 @@ message: the frame tests do that once, at the edge.")
            (ok (bordeaux-threads:wait-on-semaphore sending :timeout 2))
            (enchiridion.channel:channel-pause channel)
            (ng (enchiridion.channel:channel-drained-p channel))
-           (enchiridion.channel.fluxer::offer-message
-            channel (list* :id "late" +direct-message+))
+           (let ((enchiridion.llm::*http-request-function*
+                   (lambda (url &rest options)
+                     (declare (ignore url options))
+                     "{\"id\":\"paused-notice\"}")))
+             (enchiridion.channel.fluxer::offer-message
+              channel (list* :id "late" +direct-message+)))
            (ok (null (enchiridion.channel.fluxer::fluxer-channel-pending channel)))
            (bordeaux-threads:signal-semaphore release)
            (ok (loop repeat 100
@@ -1610,32 +1387,28 @@ message: the frame tests do that once, at the edge.")
       (bordeaux-threads:signal-semaphore release)
       (enchiridion.channel.fluxer::stop-worker channel))))
 
-(deftest an-accepted-message-is-marked-before-it-can-run ()
+(deftest an-accepted-message-is-queued-and-its-reply-is-posted ()
   (let* ((channel (enchiridion.channel.fluxer:make-fluxer-channel
                    :config '(:allowed-users ("u-1"))
                    :turn (lambda (message)
                            (declare (ignore message))
-                           (list :ok-p t :reply "answer")))))
+                           (list :ok-p t :reply "answer"))))
+         (posted nil))
     (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
     (enchiridion.channel.fluxer::offer-message channel +direct-message+)
-    (testing "the worker has it and the marker says it is waiting"
-      (ok (= 1 (length (enchiridion.channel.fluxer::fluxer-channel-pending channel))))
-      (ok (eq :queued
-              (gethash "d-1/m-1"
-                       (enchiridion.channel.fluxer::fluxer-channel-reaction-pending
-                        channel)))))
+    (testing "the worker has it queued"
+      (ok (= 1 (length (enchiridion.channel.fluxer::fluxer-channel-pending channel)))))
     (let ((enchiridion.llm::*http-request-function*
             (lambda (url &rest options)
-              (declare (ignore url options))
+              (declare (ignore url))
+              (push (enchiridion.llm:parse-json (getf options :content)) posted)
               "{\"id\":\"reply-1\"}")))
       (enchiridion.channel.fluxer::handle-inkbound
        channel
        (enchiridion.channel.fluxer::claim-inkbound channel)))
-    (testing "and a delivered reply is the terminal state"
-      (ok (eq :delivered
-              (gethash "d-1/m-1"
-                       (enchiridion.channel.fluxer::fluxer-channel-reaction-pending
-                        channel)))))))
+    (testing "and the reply is posted"
+      (ok (= 1 (length posted)))
+      (ok (equal "answer" (getf (first posted) :content))))))
 
 (deftest typing-follows-only-a-known-dm-route-and-clears-when-a-message-arrives ()
   (let* ((route '("d-1" "u-1"))
@@ -1742,102 +1515,90 @@ message: the frame tests do that once, at the edge.")
                folded))
     (ok (= 1 (length posted)))
     (ok (equal '(:message_id "m-1") (getf (first posted) :message_reference)))
-    (let ((reactions (enchiridion.channel.fluxer::fluxer-channel-reaction-pending channel))
-          (pending (enchiridion.channel.fluxer::fluxer-channel-pending channel)))
-      (ok (eq :delivered (gethash "d-1/m-1" reactions)))
-      (ok (eq :delivered (gethash "d-1/m-folded" reactions)))
+    (let ((pending (enchiridion.channel.fluxer::fluxer-channel-pending channel)))
       (ok (equal '("m-other-dm" "m-other-user" "m-attachment" "m-later")
                  (mapcar (lambda (data) (getf data :id)) pending))))))
 
-(deftest intentional-silence-clears-the-reaction-without-posting ()
-  (let* ((posts 0)
+(deftest intentional-silence-posts-nothing-and-a-missing-reply-gets-a-notice ()
+  (let* ((posts '())
          (*error-output* (make-string-output-stream))
          (enchiridion.llm::*http-request-function*
            (lambda (url &rest options)
-             (declare (ignore url options))
-             (incf posts)
-             "{\"id\":\"unexpected-message\"}")))
-    (dolist (silent-p '(t nil))
+             (declare (ignore url))
+             (push (enchiridion.llm:parse-json (getf options :content)) posts)
+             "{\"id\":\"reply-1\"}")))
+    (testing "intentional silence sends nothing"
       (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel
                       :turn (lambda (message)
                               (declare (ignore message))
-                              (list :ok-p t :silent-p silent-p :reply "")))))
+                              (list :ok-p t :silent-p t :reply "")))))
         (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
         (enchiridion.channel.fluxer::handle-inkbound
          channel (list* :content "private disclosure" +direct-message+))
-        (ok (eq (if silent-p :delivered :failed)
-                (gethash "d-1/m-1"
-                         (enchiridion.channel.fluxer::fluxer-channel-reaction-pending channel))))))
-    (ok (zerop posts))
+        (ng posts)))
+    (testing "a turn with no reply sends a short friendly notice"
+      (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel
+                      :turn (lambda (message)
+                              (declare (ignore message))
+                              (list :ok-p t :silent-p nil :reply "")))))
+        (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
+        (enchiridion.channel.fluxer::handle-inkbound
+         channel (list* :content "private disclosure" +direct-message+))
+        (ok (= 1 (length posts)))
+        (ok (string= enchiridion.channel.fluxer::+turn-failure-message+
+                     (getf (first posts) :content)))))
     (let ((log (get-output-stream-string *error-output*)))
       (ok (search "chose not to reply to message m-1" log))
       (ok (search "returned no reply for message m-1" log))
       (ng (search "private disclosure" log)))))
 
-(deftest a-failed-turn-marks-the-message-failed ()
-  (dolist (turn (list (lambda (message)
-                        (declare (ignore message))
-                        (list :ok-p nil :error "boom"))
-                      (lambda (message)
-                        (declare (ignore message))
-                        (error "kaboom"))))
-    (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel
-                    :config '(:allowed-users ("u-1"))
-                    :turn turn)))
-      (enchiridion.channel.fluxer::handle-inkbound channel +direct-message+)
-      (ok (eq :failed
-              (gethash "d-1/m-1"
-                       (enchiridion.channel.fluxer::fluxer-channel-reaction-pending
-                        channel))))))
-  (testing "and a channel with no turn function has nothing to deliver"
-    (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel)))
-      (enchiridion.channel.fluxer::handle-inkbound channel +direct-message+)
-      (ok (eq :failed
-              (gethash "d-1/m-1"
-                       (enchiridion.channel.fluxer::fluxer-channel-reaction-pending
-                        channel)))))))
-
-(deftest a-failed-marker-removal-keeps-the-old-marker ()
-  (let* ((delete-fails nil)
-         (calls '())
-         (channel (enchiridion.channel.fluxer:make-fluxer-channel))
-         (enchiridion.llm::*http-request-function*
-           (lambda (url &rest options)
-             (let ((method (getf options :method)))
-               (push (list url method) calls)
-               (if (and delete-fails (eq method :delete))
-                   (error 'dexador.error:http-request-failed
-                          :status 500 :body "{\"message\":\"boom\"}"
-                          :headers nil :uri nil :method :delete)
-                   "")))))
-    (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
-    (labels ((url (emoji)
-               (enchiridion.channel.fluxer::reaction-url "d-1/m-1" emoji))
-             (applied ()
-               (enchiridion.channel.fluxer::applied-reaction channel "d-1/m-1"))
-             (apply-state (state)
-               (enchiridion.channel.fluxer::apply-reaction-state
-                channel "d-1/m-1" state)))
-      (apply-state :queued)
-      (setf calls '()
-            delete-fails t)
-      (testing "a delete that fails stops the transition"
-        (apply-state :processing)
-        (ok (equal (list (list (url enchiridion.channel.fluxer::+queued-reaction+)
-                               :delete))
-                   (reverse calls)))
-        (ok (string= enchiridion.channel.fluxer::+queued-reaction+ (applied))))
-      (testing "and a later attempt that can delete still moves it"
-        (setf calls '()
-              delete-fails nil)
-        (apply-state :processing)
-        (ok (equal (list (list (url enchiridion.channel.fluxer::+queued-reaction+)
-                               :delete)
-                         (list (url enchiridion.channel.fluxer::+processing-reaction+)
-                               :put))
-                   (reverse calls)))
-        (ok (string= enchiridion.channel.fluxer::+processing-reaction+
-                     (applied)))))))
+(deftest a-failed-turn-sends-a-short-friendly-message ()
+  (dolist (case (list
+                 (list (lambda (message)
+                         (declare (ignore message))
+                         (list :ok-p nil :error "boom"))
+                       enchiridion.channel.fluxer::+turn-failure-message+ "boom")
+                 (list (lambda (message)
+                         (declare (ignore message))
+                         (error "kaboom"))
+                       enchiridion.channel.fluxer::+turn-failure-message+ "kaboom")
+                 (list (lambda (message)
+                         (declare (ignore message))
+                         (list :ok-p nil :reason :busy :error "already busy"))
+                       enchiridion.channel.fluxer::+turn-busy-message+ "already busy")
+                 (list (lambda (message)
+                         (declare (ignore message))
+                         (list :ok-p nil :reason :cancelled :error "cancelled by operator"))
+                       enchiridion.channel.fluxer::+turn-cancelled-message+
+                       "cancelled by operator")))
+    (destructuring-bind (turn expected forbidden) case
+      (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel
+                      :config '(:allowed-users ("u-1"))
+                      :turn turn))
+            (posted '()))
+        (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
+        (let ((enchiridion.llm::*http-request-function*
+                (lambda (url &rest options)
+                  (declare (ignore url))
+                  (push (enchiridion.llm:parse-json (getf options :content)) posted)
+                  "{\"id\":\"reply-1\"}")))
+          (enchiridion.channel.fluxer::handle-inkbound channel +direct-message+))
+        (ok (= 1 (length posted)))
+        (ok (string= expected (getf (first posted) :content)))
+        (ng (search forbidden (getf (first posted) :content))))))
+  (testing "and a channel with no turn function still answers conversationally"
+    (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel))
+          (posted '()))
+      (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
+      (let ((enchiridion.llm::*http-request-function*
+              (lambda (url &rest options)
+                (declare (ignore url))
+                (push (enchiridion.llm:parse-json (getf options :content)) posted)
+                "{\"id\":\"reply-1\"}")))
+        (enchiridion.channel.fluxer::handle-inkbound channel +direct-message+))
+      (ok (= 1 (length posted)))
+      (ok (string= enchiridion.channel.fluxer::+turn-failure-message+
+                   (getf (first posted) :content))))))
 
 (deftest a-stop-rechecks-before-claiming-waiting-work ()
   (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel)))
@@ -1850,13 +1611,10 @@ message: the frame tests do that once, at the edge.")
       (ok (null (enchiridion.channel.fluxer::claim-inkbound channel)))
       (ok (= 1 (length (enchiridion.channel.fluxer::fluxer-channel-pending
                         channel)))))
-    (testing "and the stop drains it as failed rather than losing it"
+    (testing "and the stop clears the queue rather than keeping work for a gone worker"
       (enchiridion.channel.fluxer::stop-worker channel)
       (ok (null (enchiridion.channel.fluxer::fluxer-channel-pending channel)))
-      (ok (eq :failed
-              (gethash "d-1/m-1"
-                       (enchiridion.channel.fluxer::fluxer-channel-reaction-pending
-                        channel)))))))
+      (ok (null (enchiridion.channel.fluxer::fluxer-channel-worker channel))))))
 
 (deftest a-message-that-arrives-after-the-stop-is-not-queued ()
   (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel)))
@@ -1866,12 +1624,8 @@ message: the frame tests do that once, at the edge.")
     (enchiridion.channel.fluxer::enqueue-inkbound
      channel '(:id "m-late" :channel_id "d-1"))
     (testing "nothing is left for a worker that has gone"
-      (ok (null (enchiridion.channel.fluxer::fluxer-channel-pending channel))))
-    (testing "and the message that was not queued is marked failed"
-      (ok (eq :failed
-              (gethash "d-1/m-late"
-                       (enchiridion.channel.fluxer::fluxer-channel-reaction-pending
-                        channel)))))))
+      (ok (null (enchiridion.channel.fluxer::fluxer-channel-pending channel)))
+      (ok (enchiridion.channel.fluxer::fluxer-channel-stopping-p channel)))))
 
 (deftest a-markdown-reply-is-posted-as-complete-code-blocks ()
   (let* ((line (make-string 1200 :initial-element #\λ))
@@ -1896,7 +1650,7 @@ message: the frame tests do that once, at the edge.")
         (ok (equal (list :content expected) second))))))
 
 (deftest a-reply-that-fails-mid-chunk-is-not-delivered ()
-  (let* ((posts 0)
+  (let* ((posts '())
          (channel (enchiridion.channel.fluxer:make-fluxer-channel
                    :config '(:allowed-users ("u-1"))
                    :turn (lambda (message)
@@ -1905,24 +1659,21 @@ message: the frame tests do that once, at the edge.")
                                  :reply (make-string 2500 :initial-element #\a)))))
          (enchiridion.llm::*http-request-function*
            (lambda (url &rest options)
-             (declare (ignore url options))
-             (incf posts)
-             (if (= posts 1)
-                 "{\"id\":\"first\"}"
+             (declare (ignore url))
+             (push (enchiridion.llm:parse-json (getf options :content)) posts)
+             (if (= (length posts) 2)
                  (error 'dexador.error:http-request-failed
                         :status 500 :body "{\"message\":\"boom\"}"
-                        :headers nil :uri nil :method :post)))))
+                        :headers nil :uri nil :method :post)
+                 "{\"id\":\"reply-1\"}"))))
     (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
     (enchiridion.channel.fluxer::handle-inkbound channel +direct-message+)
-    (testing "both pieces were attempted and the second failed"
-      (ok (= 2 posts)))
-    (testing "so the marker is the warning and not a clear"
-      (ok (eq :failed
-              (gethash "d-1/m-1"
-                       (enchiridion.channel.fluxer::fluxer-channel-reaction-pending
-                        channel)))))))
+    (testing "both chunks were attempted, the second failed, and a friendly notice followed"
+      (ok (= 3 (length posts)))
+      (ok (string= enchiridion.channel.fluxer::+turn-failure-message+
+                   (getf (first posts) :content))))))
 
-(deftest a-message-evicted-from-the-turn-queue-is-marked-failed ()
+(deftest a-message-evicted-from-the-turn-queue-is-counted ()
   (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel)))
     (dotimes (index enchiridion.channel.fluxer::+max-pending-messages+)
       (enchiridion.channel.fluxer::enqueue-inkbound
@@ -1933,82 +1684,40 @@ message: the frame tests do that once, at the edge.")
       (ok (= enchiridion.channel.fluxer::+max-pending-messages+
              (length (enchiridion.channel.fluxer::fluxer-channel-pending channel))))
       (ok (= 1 (enchiridion.channel.fluxer::fluxer-channel-dropped channel))))
-    (testing "the oldest waiting message carries the warning"
-      (ok (eq :failed
-              (gethash "d-1/m-0"
-                       (enchiridion.channel.fluxer::fluxer-channel-reaction-pending
-                        channel)))))
-    (testing "and the message that was admitted does not"
-      (ng (gethash "d-1/m-new"
-                   (enchiridion.channel.fluxer::fluxer-channel-reaction-pending
-                    channel))))))
+    (testing "the oldest waiting message was the one dropped"
+      (ok (equal "m-1"
+                 (getf (first (enchiridion.channel.fluxer::fluxer-channel-pending channel))
+                       :id))))))
 
-(deftest the-reaction-queue-is-bounded ()
-  (let ((channel (enchiridion.channel.fluxer:make-fluxer-channel)))
-    (dotimes (index (1+ enchiridion.channel.fluxer::+max-pending-reactions+))
-      (enchiridion.channel.fluxer::enqueue-reaction
-       channel (format nil "d-1/m-~D" index) :queued))
-    (ok (= enchiridion.channel.fluxer::+max-pending-reactions+
-           (length (enchiridion.channel.fluxer::fluxer-channel-reaction-order
-                    channel))))))
 
-(deftest a-stop-marks-an-abandoned-turn-and-leaves-the-warning ()
-  (let* ((channel (enchiridion.channel.fluxer:make-fluxer-channel
+(deftest a-stop-ends-an-abandoned-turn-and-clears-waiting-work ()
+  (let* ((started (bordeaux-threads:make-semaphore))
+         (channel (enchiridion.channel.fluxer:make-fluxer-channel
                    :config '(:allowed-users ("u-1"))
                    :turn (lambda (message)
                            (declare (ignore message))
+                           (bordeaux-threads:signal-semaphore started)
                            (sleep 5)
                            (list :ok-p t :reply "late"))))
          (enchiridion.channel.fluxer::+stop-join-seconds+ 0.05))
     (setf (enchiridion.channel.fluxer::fluxer-channel-token channel) "fake")
     (unwind-protect
          (progn
-           (setf (enchiridion.channel.fluxer::fluxer-channel-reaction-worker channel)
-                 (bordeaux-threads:make-thread
-                  (lambda ()
-                    (let ((enchiridion.llm::*http-request-function*
-                            (lambda (url &rest options)
-                              (declare (ignore url options))
-                              "")))
-                      (enchiridion.channel.fluxer::run-reaction-worker channel)))
-                  :name "fluxer test reactions"))
            (setf (enchiridion.channel.fluxer::fluxer-channel-worker channel)
                  (bordeaux-threads:make-thread
                   (lambda () (enchiridion.channel.fluxer::run-worker channel))
                   :name "fluxer test worker"))
-           (enchiridion.channel.fluxer::enqueue-reaction
-            channel "d-1/m-1" :queued)
            (enchiridion.channel.fluxer::enqueue-inkbound
             channel '(:id "m-1" :channel_id "d-1" :channel_type 1
                       :author (:id "u-1")))
-           ;; Wait for the worker to be inside the turn, so the stop has a turn
-           ;; to abandon rather than a message to dequeue and mark normally.
-           (loop repeat 200
-                 until (member "d-1/m-1"
-                                (bordeaux-threads:with-lock-held
-                                    ((enchiridion.channel.fluxer::fluxer-channel-pending-lock
-                                      channel))
-                                  (enchiridion.channel.fluxer::fluxer-channel-active-reactions
-                                   channel))
-                                :test #'equal)
-                 do (sleep 0.01))
-           ;; A second message waits behind the abandoned turn and must be
-           ;; marked failed by the drain, not left for a worker that is gone.
+           (ok (bordeaux-threads:wait-on-semaphore started :timeout 2))
            (enchiridion.channel.fluxer::enqueue-inkbound
             channel '(:id "m-2" :channel_id "d-1" :channel_type 1
                       :author (:id "u-1")))
            (enchiridion.channel.fluxer::shutdown channel)
-           (testing "the abandoned turn ends on the warning marker"
-             (ok (string= enchiridion.channel.fluxer::+failed-reaction+
-                          (enchiridion.channel.fluxer::applied-reaction
-                           channel "d-1/m-1"))))
-           (testing "and the waiting message behind it is marked failed too"
-             (ok (string= enchiridion.channel.fluxer::+failed-reaction+
-                          (enchiridion.channel.fluxer::applied-reaction
-                           channel "d-1/m-2"))))
-           (testing "and the reaction thread is gone"
-             (ok (null (enchiridion.channel.fluxer::fluxer-channel-reaction-worker
-                        channel)))))
+           (testing "the worker is gone and waiting work is cleared"
+             (ok (null (enchiridion.channel.fluxer::fluxer-channel-worker channel)))
+             (ok (null (enchiridion.channel.fluxer::fluxer-channel-pending channel)))))
       (ignore-errors (enchiridion.channel.fluxer::shutdown channel)))))
 
 ;;;; The session cursor, the reconnect budget, and a socket that goes quiet.
@@ -2309,10 +2018,7 @@ message: the frame tests do that once, at the edge.")
         (ok (equal '(:message_id "m-1") (getf (first ordered) :message_reference)))
         (ok (equal "second update" (getf (second ordered) :content)))
         (ng (getf (second ordered) :message_reference)))
-      (ok cap-signalled)
-      (let ((reactions (enchiridion.channel.fluxer::fluxer-channel-reaction-pending channel)))
-        (ok (eq :delivered (gethash "d-1/m-1" reactions)))
-        (ok (eq :delivered (gethash "d-1/m-2" reactions)))))))
+      (ok cap-signalled))))
 
 (deftest room-judge-defers-ambient-batches-and-bypasses-direct-mentions ()
   (let* ((judge-verdict nil)
@@ -2476,7 +2182,7 @@ message: the frame tests do that once, at the edge.")
           (ok (= 1 (length burst)))
           (ok (string= "full question" (getf (first burst) :content))))))))
 
-(deftest outbound-typing-fires-only-when-sending-a-message ()
+(deftest outbound-typing-is-active-during-a-turn-and-precedes-the-reply ()
   (let ((events '())
         (channel nil))
     (setf channel
@@ -2497,8 +2203,8 @@ message: the frame tests do that once, at the edge.")
               "{\"id\":\"reply-1\"}")))
       (enchiridion.channel.fluxer::handle-inkbound channel +direct-message+)
       (let ((ordered (nreverse events)))
-        ;; Typing target is NIL while the turn executes (thinking/tools).
-        (ok (equal '(:during-turn nil) (first ordered)))
+        ;; Typing target is active while the turn executes.
+        (ok (equal '(:during-turn "d-1") (first ordered)))
         ;; POST /typing fires strictly before POST /messages when writing the reply.
         (let ((typing-pos (position-if (lambda (e)
                                          (and (eq :http (first e))

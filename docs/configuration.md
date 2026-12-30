@@ -144,9 +144,9 @@ Useful profiles for custom rows: `:openai-local`, `:ollama`,
 
 ## Channels
 
-HTTP and Fluxer are off by default. Enable them under `:channels` in
-`config.lsp` (or temporarily with `--channel http` / `--channel fluxer` on the
-CLI):
+HTTP, Discord and Fluxer are off by default. Enable them under `:channels` in
+`config.lsp` or temporarily with `--channel http`, `--channel discord` or
+`--channel fluxer`:
 
 ```lisp
 :channels
@@ -156,6 +156,12 @@ CLI):
  (:port 8787)
  (:token-env "ENCHIRIDION_HTTP_TOKEN"))
 
+(:discord
+ (:enabled t)
+ (:allowed-users ("123456789012345678"))
+ (:guild-id "234567890123456789")
+ (:token-env "DISCORD_BOT_TOKEN"))
+
 (:fluxer
  (:enabled t)
  (:allowed-users ("your-user-id"))
@@ -164,9 +170,9 @@ CLI):
 
 Binding HTTP to anything other than loopback (like `"0.0.0.0"`) refuses to start
 unless `ENCHIRIDION_HTTP_TOKEN` is set in `.env` (generate one with `openssl
-rand -hex 32`). For Fluxer, `:allowed-users` is a deny-by-default list of string
+rand -hex 32`). For Discord and Fluxer, `:allowed-users` is a deny-by-default list of string
 user IDs (no extra quote needed inside `config.lsp`). See
-[Channels](channels.md) for routes, request format, and Fluxer custom status.
+[Channels](channels.md) for Discord setup, command visibility and HTTP routes.
 
 ## Background work and budgets
 

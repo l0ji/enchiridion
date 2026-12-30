@@ -17,7 +17,7 @@
   ;; hunchentoot serves the webhook. clack was named in the plan for that job,
   ;; but the core clack system ships no handler: clackup needs
   ;; clack-handler-hunchentoot, which is the same hunchentoot plus a
-  ;; middleware layer nothing here uses. websocket-driver-client is the Fluxer
+  ;; middleware layer nothing here uses. websocket-driver-client serves the chat
   ;; gateway: dexador is an HTTP client and has no WebSocket support at all.
   :serial t
   :depends-on ("alexandria" "cl-ppcre" "dexador" "com.inuoe.jzon"
@@ -165,7 +165,8 @@
          ;; supervisor: it was written only after a live gateway stayed up.
          ;; It needs the protocol, the scrubber, the configuration reader,
          ;; and the websocket client, all of which load before this module.
-         (:file "fluxer")))
+         (:file "fluxer")
+         (:file "discord")))
        (:file "supervisor")
        (:file "browser")
        (:file "kernel")
@@ -183,7 +184,9 @@
         :serial t
         :default-component-class "cl-source-file.lsp"
         :components
-        ((:file "cli"))))))))
+        ((:file "cli")
+         (:file "discord-ops")
+         (:file "discord-commands"))))))))
 
   ;; A warning is a failure. Style warnings nobody reads are warnings nobody
   ;; fixes, and #check is the gate every commit passes through, so the gate

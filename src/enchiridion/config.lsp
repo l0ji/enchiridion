@@ -168,6 +168,16 @@ Signals an error if KEY is not defined in DEFAULT-CONFIG."
              (:custom-status t) (:custom-status-user nil)
              (:custom-status-ttl-seconds 300)
              (:custom-status-cooldown-seconds 60))
+    (:discord (:enabled nil) (:allowed-users nil) (:guild-id nil)
+              (:token-env "DISCORD_BOT_TOKEN")
+              (:operator-user nil)
+              (:dm-debounce-seconds 2)
+              (:typing-wait-seconds 8)
+              (:outbound-typing t)
+              (:max-mid-turn-messages 8)
+              (:custom-status t)
+              (:custom-status-ttl-seconds 300)
+              (:custom-status-cooldown-seconds 60))
 
     :budget
     (:max-tool-rounds 64)
@@ -351,11 +361,12 @@ Explicit NIL values in CONFIG override shipped defaults."
 (declaim (ftype (function (t) list) configured-secret-names))
 
 (defun configured-secret-names (config)
-  "Return all secret env var names referenced by CONFIG (LLM, Fluxer, HTTP, embed)
+  "Return all secret env var names referenced by CONFIG (LLM, Fluxer, Discord, HTTP, embed)
 so the secret loader and scrubber share one authoritative list."
   (let ((names '()))
     (dolist (name (append (config-api-key-env-list config)
                           (list (getf (channel-config :fluxer config) :token-env)
+                                (getf (channel-config :discord config) :token-env)
                                 (getf (channel-config :http config) :token-env)
                                 ;; Dense retrieval key (may differ from chat provider).
                                 (config-setting config :memory :embed-key-env))))

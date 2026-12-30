@@ -20,7 +20,8 @@
   (:ts 0 :type fixnum)           ; unix time; the sender's when known
   (:ts-known-p nil :type boolean) ; true when :ts came from the sender, not the clock
   (:reply-to "" :type string)     ; the message this one answers
-  (:burst nil :type list))        ; additional messages coalesced into this turn
+  (:burst nil :type list)         ; additional messages coalesced into this turn
+  (:private-p t :type boolean))   ; NIL when reply is visible to a public channel
 
 ;;;; Identifiers.
 
@@ -63,7 +64,10 @@ reported as a send time."
      :ts (if ts-known-p ts (get-universal-time))
      :ts-known-p ts-known-p
      :reply-to (or (getf plist :reply-to) "")
-     :burst (getf plist :burst))))
+     :burst (getf plist :burst)
+     :private-p (multiple-value-bind (ind val)
+                    (get-properties plist '(:private-p))
+                  (if ind (not (null val)) t)))))
 
 ;;;; In-flight follow-ups.
 
@@ -174,9 +178,23 @@ marked with an ellipsis when it was cut."
       (or (third (person-profile options channel author)) (list channel author))
     (format nil "~(~A~):~A" platform id)))
 
+(defun channel-operator-user (channel options)
+  "Return the pinned or sole allowlisted human operator for CHANNEL OPTIONS.
+A non-NIL malformed pin (empty or non-string) denies instead of falling back."
+  (let* ((allowed (getf options :allowed-users))
+         (id (or (getf options :operator-user)
+                 (and (consp allowed) (null (rest allowed)) (first allowed)))))
+    (and (stringp id)
+         (plusp (length id))
+         (consp allowed)
+         (alexandria:proper-list-p allowed)
+         (member id allowed :test #'equal)
+         (not (eq :bot (second (person-profile options channel id))))
+         id)))
+
 (defun speaker-label (options channel author)
   (let* ((profile (person-profile options channel author))
-         (index (and (eq channel :fluxer)
+         (index (and (member channel '(:fluxer :discord))
                      (position author (getf options :allowed-users) :test #'equal))))
     (format nil "~A~@[ ~D~]~@[ (~A)~]" (if (eq :bot (second profile)) "Bot" "Person")
             (and index (1+ index)) (first profile))))
@@ -239,6 +257,9 @@ its own accepts the pause, keeps serving, and reports nothing."))
   (:documentation "Return T when CHANNEL has no admitted work left to finish.
 Must not block: the supervisor calls it while writing the status file."))
 
+(defgeneric channel-finish (channel)
+  (:documentation "Complete any post-shutdown cleanup (such as control replies) before process exit."))
+
 (declaim (ftype (function (channel symbol) null) unimplemented-channel-operation))
 
 (defun unimplemented-channel-operation (channel operation)
@@ -282,6 +303,11 @@ so in its own method."
   "Return T: a channel with no bookkeeping admits nothing to wait for."
   (declare (ignore channel))
   t)
+
+(defmethod channel-finish ((channel channel))
+  "Default no-op post-shutdown hook."
+  (declare (ignore channel))
+  nil)
 
 ;;;; Sending a reply.
 

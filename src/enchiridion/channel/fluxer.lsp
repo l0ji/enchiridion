@@ -1,7 +1,7 @@
 ;;;; fluxer.lsp --- Fluxer direct-message channel (gateway websocket inbound, REST outbound).
 ;;;;
 ;;;; Enforces deny-by-default allowlisting, DM-only filtering, and secret scrubbing on outbound
-;;;; replies. Uses bounded reconnects, a single turn worker thread, and a coalescing reaction worker.
+;;;; replies. Uses bounded reconnects and a single turn worker thread.
 
 (in-package #:enchiridion.channel.fluxer)
 
@@ -455,10 +455,7 @@ Deny-by-default: NIL/empty/non-list allowlists and non-string entries match noth
 
 (defun operator-user (options)
   "Return the pinned DM operator or the sole allowed user on a personal bot."
-  (let* ((allowed (getf options :allowed-users))
-         (id (or (getf options :operator-user)
-                 (and (consp allowed) (null (rest allowed)) (first allowed)))))
-    (and (allowed-p allowed id) (not (bot-profile-p options id)) id)))
+  (enchiridion.channel::channel-operator-user :fluxer options))
 
 (defun dm-responder (options private-turn public-reply)
   "Route only the operator to the agent and give guests a text-only reply."
@@ -555,8 +552,15 @@ Deny-by-default: NIL/empty/non-list allowlists and non-string entries match noth
 (defvar *attachment-bytes-left* enchiridion.media:+max-bytes+)
 (defvar *attachment-count-left* enchiridion.media:+max-parts+)
 
+(defvar *dm-service* :fluxer)
+
 (defun trusted-media-url-p (url)
-  (and (stringp url) (uiop:string-prefix-p "https://fluxerusercontent.com/attachments/" url)))
+  (and (stringp url)
+       (uiop:string-prefix-p
+        (ecase *dm-service*
+          (:fluxer "https://fluxerusercontent.com/attachments/")
+          (:discord "https://cdn.discordapp.com/attachments/"))
+        url)))
 
 (defun fetch-attachment (attachment budget)
   (let ((url (text-field attachment :url))
@@ -597,7 +601,7 @@ Uses channel_id as :target and preserves the gateway send time."
          (attachments (getf data :attachments))
          (parts (when (consp attachments) (download-message-parts attachments)))
          (text (text-field data :content)))
-    (append (list :channel :fluxer
+    (append (list :channel *dm-service*
                   :id (text-field data :id)
                   :author (or (author-id data) "")
                   :target (text-field data :channel_id)
@@ -990,7 +994,9 @@ before websocket-driver discards it."))
 ;;;; The channel.
 
 (defclass fluxer-channel (enchiridion.channel:channel)
-  ((turn :accessor fluxer-channel-turn :initarg :turn :initform nil :type t
+  ((service :reader service :initarg :service :initform :fluxer :type keyword)
+   (rest-base :reader rest-base :initarg :rest-base :initform +rest-base+ :type string)
+   (turn :accessor fluxer-channel-turn :initarg :turn :initform nil :type t
          :documentation "Injected turn handler (lambda (msg) ...) returning a result plist.")
    (handling-p :accessor fluxer-channel-handling-p :initform nil :type boolean)
    (room-turn :reader fluxer-channel-room-turn :initarg :room-turn :initform nil)
@@ -1010,7 +1016,7 @@ before websocket-driver discards it."))
                 :type boolean)
    (config :accessor fluxer-channel-config :initarg :config :initform nil
            :type t
-           :documentation "Explicit :FLUXER options or full config; NIL uses the active config.")
+           :documentation "Explicit channel options or full config; NIL uses the active config.")
    (token :accessor fluxer-channel-token :initform nil :type t
           :documentation "Bot token resolved at start; never logged.")
    (socket :accessor fluxer-channel-socket :initform nil :type t
@@ -1027,6 +1033,10 @@ before websocket-driver discards it."))
    (last-dm-target :accessor fluxer-channel-last-dm-target :initform nil
                    :type (or null string)
                    :documentation "Channel ID of the most recent allowlisted inbound DM, or NIL.")
+   (busy-notified :accessor fluxer-channel-busy-notified :initform nil :type list
+                  :documentation "Alist of (target . real-seconds) for rate-limiting overload notices.")
+   (notice-threads :accessor fluxer-channel-notice-threads :initform nil :type list
+                   :documentation "Bounded off-gateway threads sending overload notices.")
    (pending-lock :accessor fluxer-channel-pending-lock
                  :initform (bordeaux-threads:make-lock "fluxer pending")
                  :type t
@@ -1062,39 +1072,8 @@ before websocket-driver discards it."))
                 :documentation "Guards custom status state across worker, read thread (READY), and heartbeat expiry.")
    (dropped :accessor fluxer-channel-dropped :initform 0 :type integer
             :documentation "How many messages a full queue has dropped.")
-   (reaction-pending :accessor fluxer-channel-reaction-pending
-                     :initform (make-hash-table :test #'equal) :type hash-table
-                     :documentation "Coalescing map of \"channel/message\" -> newest pending reaction state.")
-   (reaction-order :accessor fluxer-channel-reaction-order :initform nil :type list
-                   :documentation "FIFO keys in REACTION-PENDING, bounded by +MAX-PENDING-REACTIONS+.")
-   (reaction-lock :accessor fluxer-channel-reaction-lock
-                  :initform (bordeaux-threads:make-lock "fluxer reactions")
-                  :type t
-                  :documentation "Guards REACTION-PENDING and REACTION-ORDER.")
-   (reaction-ready :accessor fluxer-channel-reaction-ready
-                   :initform (bordeaux-threads:make-semaphore
-                              :name "fluxer reactions")
-                   :type t
-                   :documentation "Semaphore counting queued reaction updates.")
-   (reaction-worker :accessor fluxer-channel-reaction-worker :initform nil :type t
-                    :documentation "The one thread that sends reactions, or NIL.")
-   (reaction-stopping-p :accessor fluxer-channel-reaction-stopping-p
-                        :initform nil :type boolean
-                        :documentation "True once reaction worker drain/shutdown has been requested (separate from STOPPING-P).")
-   (reaction-deadline :accessor fluxer-channel-reaction-deadline :initform nil
-                      :type t
-                      :documentation "REAL-SECONDS deadline for draining reactions during stop, or NIL.")
-   (reaction-applied :accessor fluxer-channel-reaction-applied
-                     :initform (make-hash-table :test #'equal) :type hash-table
-                     :documentation "Map of \"channel/message\" -> last applied emoji to skip redundant DELETEs.")
-   (reaction-applied-order :accessor fluxer-channel-reaction-applied-order
-                           :initform nil :type list
-                           :documentation "FIFO keys in REACTION-APPLIED, bounded by +REACTION-TRACKED-LIMIT+.")
    (room-probe-seen-p :accessor fluxer-channel-room-probe-seen-p :initform nil
                       :type boolean)
-   (active-reactions :accessor fluxer-channel-active-reactions :initform nil
-                     :type list
-                     :documentation "Reaction keys for messages claimed by the current turn.")
    (typing-target :accessor fluxer-channel-typing-target :initform nil
                   :type (or null string)
                   :documentation "DM channel ID currently showing outbound typing, or NIL.")
@@ -1115,7 +1094,7 @@ before websocket-driver discards it."))
                       :type boolean
                       :documentation "True once typing worker shutdown has been requested."))
   (:documentation
-   "Fluxer DM and optional room channel with separate turn and reaction workers."))
+   "Fluxer DM and optional room channel with a turn worker."))
 
 (declaim (ftype (function (&key (:turn t) (:room-turn t) (:room-judge t)
                                 (:config t) (:followups-p boolean))
@@ -1133,14 +1112,15 @@ before websocket-driver discards it."))
 (declaim (ftype (function (fluxer-channel) list) channel-options))
 
 (defun channel-options (channel)
-  "Return effective :FLUXER options for CHANNEL.
+  "Return effective gateway options for CHANNEL.
 Merges a section plist over the active config key-by-key so partial overrides preserve :ALLOWED-USERS."
-  (let ((config (fluxer-channel-config channel)))
+  (let ((config (fluxer-channel-config channel))
+        (service (service channel)))
     (cond
-      ((null config) (enchiridion:channel-config :fluxer))
+      ((null config) (enchiridion:channel-config service))
       ((enchiridion:sectioned-config-p config)
-       (enchiridion:channel-config :fluxer config))
-      (t (let ((options (enchiridion:channel-config :fluxer)))
+       (enchiridion:channel-config service config))
+      (t (let ((options (enchiridion:channel-config service)))
            (loop for (key value) on config by #'cddr
                  do (setf (getf options key) value))
            options)))))
@@ -1155,9 +1135,10 @@ Merges a section plist over the active config key-by-key so partial overrides pr
 (declaim (ftype (function (fluxer-channel) string) channel-token-env))
 
 (defun channel-token-env (channel)
-  "Return the configured :TOKEN-ENV name for CHANNEL, or +TOKEN-ENV-DEFAULT+."
+  "Return the configured token variable or this service's default."
   (or (non-blank-string (getf (channel-options channel) :token-env))
-      +token-env-default+))
+      (getf (enchiridion:channel-config (service channel) (enchiridion:default-config))
+            :token-env)))
 
 (declaim (ftype (function (fluxer-channel) boolean) channel-custom-status-p))
 
@@ -1165,11 +1146,10 @@ Merges a section plist over the active config key-by-key so partial overrides pr
   "Return T unless :CUSTOM-STATUS is disabled for CHANNEL."
   (not (null (getf (channel-options channel) :custom-status))))
 
-(declaim (ftype (function (keyword) (or null integer)) shipped-status-seconds))
+(declaim (ftype (function (fluxer-channel keyword) (or null integer)) shipped-status-seconds))
 
-(defun shipped-status-seconds (key)
-  "Return KEY from the shipped :FLUXER entry, or NIL when it names none."
-  (getf (enchiridion:channel-config :fluxer (enchiridion:default-config)) key))
+(defun shipped-status-seconds (channel key)
+  (getf (enchiridion:channel-config (service channel) (enchiridion:default-config)) key))
 
 (declaim (ftype (function (fluxer-channel keyword integer integer) integer)
                 status-seconds))
@@ -1179,7 +1159,7 @@ Merges a section plist over the active config key-by-key so partial overrides pr
   (let ((value (getf (channel-options channel) key)))
     (if (and (integerp value) (<= minimum value maximum))
         value
-        (shipped-status-seconds key))))
+        (shipped-status-seconds channel key))))
 
 (declaim (ftype (function (fluxer-channel) integer) channel-custom-status-ttl))
 
@@ -1209,7 +1189,7 @@ Merges a section plist over the active config key-by-key so partial overrides pr
   (let ((value (getf (channel-options channel) :dm-debounce-seconds)))
     (if (and (realp value) (<= 0 value 15))
         value
-        (or (shipped-status-seconds :dm-debounce-seconds) 0))))
+        (or (shipped-status-seconds channel :dm-debounce-seconds) 0))))
 
 (declaim (ftype (function (fluxer-channel) integer) channel-max-mid-turn-messages))
 
@@ -1220,7 +1200,7 @@ Merges a section plist over the active config key-by-key so partial overrides pr
 ;;;; Saying what happened.
 
 (defparameter *log-lock* (bordeaux-threads:make-lock "fluxer log")
-  "Serializes log lines across the read, turn, and reaction threads.")
+  "Serializes log lines across the read, turn, and typing threads.")
 
 (declaim (ftype (function (t integer) string) short-text))
 
@@ -1245,7 +1225,7 @@ Merges a section plist over the active config key-by-key so partial overrides pr
                                        (substitute #\Space #\Tab text))))
          (line (enchiridion.llm.secrets:scrub flat)))
     (bordeaux-threads:with-lock-held (*log-lock*)
-      (format *error-output* "~&enchiridion fluxer: ~A~%" line)
+      (format *error-output* "~&enchiridion gateway: ~A~%" line)
       (finish-output *error-output*)))
   nil)
 
@@ -1374,6 +1354,9 @@ Returns T if destroyed, NIL if it exited cleanly."
          (integerp expires)
          (< now expires))))
 
+(defmethod status-frame ((channel fluxer-channel) text)
+  (presence-frame text))
+
 (declaim (ftype (function (fluxer-channel (or null string)) (or null string))
                 send-presence))
 
@@ -1381,7 +1364,7 @@ Returns T if destroyed, NIL if it exited cleanly."
   "Send an op 3 presence frame for TEXT (or NIL to clear); returns frame text or NIL if disconnected."
   (let ((socket (fluxer-channel-socket channel)))
     (when socket
-      (send-frame channel socket (presence-frame text)))))
+      (send-frame channel socket (status-frame channel text)))))
 
 (declaim (ftype (function (fluxer-channel t integer) list)
                 apply-status-proposal))
@@ -1469,7 +1452,7 @@ operator intervention. Returns (:outcome KEYWORD :reason STRING-OR-NIL :sent BOO
      (list :outcome :unchanged :reason nil :sent nil))
     ((not (channel-custom-status-p channel))
      (list :outcome :disabled
-           :reason "the Fluxer channel is not opted in to a custom status."
+           :reason "this channel is not opted in to a custom status."
            :sent nil))
     ((eq proposal :clear)
      (apply-status-proposal channel :clear now))
@@ -1508,7 +1491,7 @@ Returns (:outcome (:expired|:unchanged) :reason STRING-OR-NIL :sent BOOL)."
         (handler-case
             (let ((socket (fluxer-channel-socket channel)))
               (when socket
-                (send-frame channel socket (presence-frame nil))
+                (send-frame channel socket (status-frame channel nil))
                 (setf sent t)))
           (error (condition)
             (setf reason (format nil "the expiry clear could not be sent: ~A"
@@ -1590,12 +1573,15 @@ sequence filter does not drop new-session dispatches (which restart at 1) as rep
         (fluxer-channel-session-id channel) nil)
   nil)
 
+(defmethod login-frame ((channel fluxer-channel))
+  (identify-frame (fluxer-channel-token channel)))
+
 (declaim (ftype (function (fluxer-channel fluxer-socket) string) send-identify))
 
 (defun send-identify (channel socket)
   "Reset session state and send op 2 Identify on SOCKET."
   (note-fresh-session channel)
-  (send-frame channel socket (identify-frame (fluxer-channel-token channel))))
+  (send-frame channel socket (login-frame channel)))
 
 (declaim (ftype (function (fluxer-channel fluxer-socket) string) send-resume))
 
@@ -1616,21 +1602,25 @@ sequence filter does not drop new-session dispatches (which restart at 1) as rep
         (cons :content-type "application/json")
         (cons :user-agent "enchiridion/0.1.0")))
 
-(declaim (ftype (function (string) (or null string)) discover-gateway))
+(declaim (ftype (function (string &optional string function) (or null string keyword)) discover-gateway))
 
-(defun discover-gateway (token)
-  "Fetch websocket URL via GET /gateway/bot; logs and returns NIL on error."
+(defun discover-gateway (token &optional (base +rest-base+) (prepare #'gateway-url))
+  "Fetch websocket URL via GET /gateway/bot; returns :AUTH-FAILED on 401/403, NIL on other errors."
   (handler-case
       (let* ((body (enchiridion.llm::bounded-http-request
                      (enchiridion.llm:make-http-request
-                      :url (concatenate 'string +rest-base+ +gateway-path+)
+                      :url (concatenate 'string base +gateway-path+)
                       :headers (bot-headers token) :timeout +http-timeout-seconds+)
                      :method :get :body-limit 65536))
              (data (enchiridion.llm:parse-json body))
-             (url (and (consp data) (gateway-url (getf data :url)))))
+             (url (and (consp data) (funcall prepare (getf data :url)))))
         (unless url
           (note "GET ~A answered without a usable url." +gateway-path+))
         url)
+    (dexador.error:http-request-failed (condition)
+      (let ((status (dexador.error:response-status condition)))
+        (note "gateway discovery failed (HTTP ~A)." status)
+        (if (member status '(401 403)) :auth-failed nil)))
     (error (condition)
       (note "gateway discovery failed: ~A" condition)
       nil)))
@@ -1655,20 +1645,22 @@ sequence filter does not drop new-session dispatches (which restart at 1) as rep
 
 (defvar *send-channel* nil)
 (defvar *send-deadline* nil)
+(defvar *allow-retry-while-stopping* nil)
 (defparameter +reply-deadline-seconds+ 30)
 
 (defun wait-to-retry (seconds)
   "Wait in stop-aware slices within the reply deadline."
   (let ((end (+ (real-seconds) (min seconds +reply-deadline-seconds+))))
     (loop while (< (real-seconds) end)
-          do (when (or (and *send-channel* (fluxer-channel-stopping-p *send-channel*))
+          do (when (or (and (not *allow-retry-while-stopping*)
+                            *send-channel* (fluxer-channel-stopping-p *send-channel*))
                        (and *send-deadline* (>= (real-seconds) *send-deadline*)))
                (error 'enchiridion.errors:transport-error :detail "reply stopped or timed out"))
              (sleep (max 0 (min 0.05 (- end (real-seconds))))))))
 
 (defun post-message (token channel-id text reply-to &key suppress-mentions-p)
   "Post TEXT to CHANNEL-ID, dropping the reference if its message is gone."
-  (let ((url (concatenate 'string +rest-base+ "/channels/" channel-id "/messages"))
+  (let ((url (concatenate 'string (rest-base *send-channel*) "/channels/" channel-id "/messages"))
         (headers (bot-headers token))
         (rate-limits 0))
     (loop for attempt from 1 do
@@ -1693,9 +1685,8 @@ sequence filter does not drop new-session dispatches (which restart at 1) as rep
                (wait-to-retry (or (retry-after-seconds payload)
                                   (next-backoff rate-limits))))
               ((and reply-to (eql status 404)
-                    (equal "UNKNOWN_MESSAGE"
-                           (ignore-errors
-                             (getf (enchiridion.llm:parse-json payload) :code))))
+                    (member (ignore-errors (getf (enchiridion.llm:parse-json payload) :code))
+                            '("UNKNOWN_MESSAGE" 10008) :test #'equal))
                (note "reply target ~A was not found; sending without the reference."
                      reply-to)
                (setf reply-to nil))
@@ -1709,7 +1700,7 @@ sequence filter does not drop new-session dispatches (which restart at 1) as rep
                           (:suppress-mentions-p boolean)) list)
                 send-reply))
 
-(declaim (ftype (function (string string) boolean) post-typing))
+(declaim (ftype (function (string string &optional string) boolean) post-typing))
 
 (defun send-reply (channel target text &key reply-to suppress-mentions-p)
   "Send scrubbed TEXT in chunks, referencing REPLY-TO on the first chunk only.
@@ -1729,71 +1720,51 @@ the indicator only appears while actively writing a message to the channel."
             for anchor = (non-blank-string reply-to) then nil
             for id = (progn
                        (when typing-p
-                         (post-typing token target))
+                         (post-typing token target (rest-base channel)))
                        (post-message token target piece anchor
                                      :suppress-mentions-p suppress-mentions-p))
             when id collect id))))
 
-;;;; Reaction lifecycle: ⏳ queued -> 🔧 processing -> cleared on delivery (or ⚠️ on failure/eviction).
-;;;; Cosmetic REST calls run on a dedicated worker with a bounded, per-message coalescing queue
-;;;; and a bounded applied-marker table to skip redundant DELETEs.
+;;;; Conversational failure notice.
 
-(defparameter +queued-reaction+ "⏳"
-  "The marker on a direct message that is waiting for the worker.")
+(defparameter +turn-failure-message+
+  "Sorry, I couldn't finish that reply. Could you try again in a moment?")
 
-(defparameter +processing-reaction+ "🔧"
-  "The marker on a direct message whose turn is running.")
+(defparameter +turn-busy-message+
+  "I'm still tied up with the last message. Give me a moment and send that again?")
 
-(defparameter +failed-reaction+ "⚠️"
-  "Marker left on a DM whose turn/reply failed or was evicted from the queue.")
+(defparameter +turn-cancelled-message+
+  "Okay, I stopped that one.")
 
-(defparameter +reaction-states+ '(:queued :processing :failed :delivered)
-  "Valid reaction states (:DELIVERED clears the active marker).")
+(declaim (ftype (function (t) string) turn-failure-message))
 
-(defparameter +max-pending-reactions+ 128
-  "Maximum distinct messages queued for the reaction worker (coalesced per message).")
+(defun turn-failure-message (reason)
+  "Return conversational text for a failed turn REASON, never raw error text."
+  (case reason
+    (:busy +turn-busy-message+)
+    (:cancelled +turn-cancelled-message+)
+    (t +turn-failure-message+)))
 
-(defparameter +reaction-tracked-limit+ 512
-  "Maximum entries in the applied-reaction table (FIFO-evicted to bound memory).")
+(declaim (ftype (function (fluxer-channel (or null string) &optional (or null keyword)) boolean)
+                send-turn-failure))
 
-(defparameter +reaction-drain-seconds+ 1
-  "Seconds spent draining final reaction updates (e.g., failure markers) during stop.")
+(defun send-turn-failure (channel target &optional reason)
+  "Send a short conversational message for a failed turn, never raw error text."
+  (when (and (non-blank-string target)
+             (non-blank-string (fluxer-channel-token channel)))
+    (handler-case
+        (progn
+          (send-reply channel target (turn-failure-message reason))
+          t)
+      (error (condition)
+        (note "the failure message could not be sent: ~A" condition)
+        nil))))
 
-(defparameter +reaction-stop-seconds+ 1
-  "Seconds to wait for the reaction thread to exit after drain before destroying it.")
-
-(defparameter +reaction-timeout-seconds+ 5
-  "HTTP timeout in seconds for a single cosmetic reaction request.")
-
-(declaim (ftype (function (t) (or null string)) message-reaction-key))
-
-(defun message-reaction-key (data)
-  "Return \"channel_id/message_id\" key for DATA, or NIL if either ID is missing."
-  (let ((channel (text-field data :channel_id))
-        (message (text-field data :id)))
-    (when (and (plusp (length channel)) (plusp (length message)))
-      (concatenate 'string channel "/" message))))
-
-(declaim (ftype (function (t) boolean) reaction-key-p))
-
-(defun reaction-key-p (key)
-  "Return T when KEY is a channel id and a message id with a slash between."
-  (and (stringp key)
-       (let ((slash (position #\/ key)))
-         (and slash
-              (plusp slash)
-              (< (1+ slash) (length key))))))
-
-(declaim (ftype (function (string) (values string string)) reaction-parts))
-
-(defun reaction-parts (key)
-  "Return the channel id and the message id in KEY as two values."
-  (let ((slash (position #\/ key)))
-    (values (subseq key 0 slash) (subseq key (1+ slash)))))
+;;;; Outbound typing indicator: POST /channels/{channel_id}/typing keepalive.
 
 (defparameter +path-unreserved+
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
-  "RFC 3986 unreserved characters; all other UTF-8 octets (including emoji) are percent-encoded.")
+  "RFC 3986 unreserved characters; all other UTF-8 octets are percent-encoded.")
 
 (declaim (ftype (function (string) string) percent-encode-segment))
 
@@ -1809,288 +1780,21 @@ the indicator only appears while actively writing a message to the channel."
                    (format out "%~2,'0X" octet))))
     (get-output-stream-string out)))
 
-(declaim (ftype (function (string string) string) reaction-url))
+(declaim (ftype (function (string string) string) typing-url))
 
-(defun reaction-url (key emoji)
-  "Return the PUT/DELETE reaction endpoint URL for KEY and EMOJI (using literal @me)."
-  (multiple-value-bind (channel message) (reaction-parts key)
-    (format nil "~A/channels/~A/messages/~A/reactions/~A/@me"
-            +rest-base+
-            (percent-encode-segment channel)
-            (percent-encode-segment message)
-            (percent-encode-segment emoji))))
-
-(declaim (ftype (function (keyword) (or null string)) reaction-emoji))
-
-(defun reaction-emoji (state)
-  "Return the marker STATE shows, or NIL for a state that shows none."
-  (case state
-    (:queued +queued-reaction+)
-    (:processing +processing-reaction+)
-    (:failed +failed-reaction+)
-    (t nil)))
-
-;;;; What the bot has on a message.
-
-(declaim (ftype (function (t string) (or null string)) applied-reaction))
-
-(defun applied-reaction (channel key)
-  "Return the marker CHANNEL last put on KEY, or NIL."
-  (gethash key (fluxer-channel-reaction-applied channel)))
-
-(declaim (ftype (function (t string string) null) track-reaction))
-
-(defun track-reaction (channel key emoji)
-  "Remember that EMOJI is the marker on KEY, evicting the oldest entry when the
-table is full. Return NIL."
-  (let ((table (fluxer-channel-reaction-applied channel))
-        (order (fluxer-channel-reaction-applied-order channel)))
-    (setf (gethash key table) emoji)
-    (setf order (append (remove key order :test #'string=) (list key)))
-    (loop while (> (length order) +reaction-tracked-limit+)
-          do (remhash (pop order) table))
-    (setf (fluxer-channel-reaction-applied-order channel) order))
-  nil)
-
-(declaim (ftype (function (t string) null) forget-reaction))
-
-(defun forget-reaction (channel key)
-  "Forget the marker on KEY. Return NIL."
-  (remhash key (fluxer-channel-reaction-applied channel))
-  (setf (fluxer-channel-reaction-applied-order channel)
-        (remove key (fluxer-channel-reaction-applied-order channel)
-                :test #'string=))
-  nil)
-
-;;;; Sending one change.
-
-(declaim (ftype (function (t real) boolean) reaction-wait))
-
-(defun reaction-wait (channel seconds)
-  "Wait up to SECONDS, stopping early when the channel is shutting down.
-Return T when the wait ran out and NIL when a stop cut it short."
-  (let ((end (+ (real-seconds) (max 0 seconds))))
-    (loop
-      (when (fluxer-channel-reaction-stopping-p channel)
-        (return nil))
-      (when (>= (real-seconds) end)
-        (return t))
-      (sleep (max 0.01 (min 0.05 (- end (real-seconds))))))))
-
-(declaim (ftype (function (t string string boolean &optional integer) boolean)
-                reaction-call))
-
-(defun reaction-call (channel key emoji add-p &optional (attempt 0))
-  "PUT (when ADD-P) or DELETE EMOJI on KEY; return T on success.
-Treats 404 as success, retries 429 up to +RATE-LIMIT-ATTEMPTS+ times, and logs/returns NIL on other errors."
-  (let ((token (non-blank-string (fluxer-channel-token channel))))
-    (if (null token)
-        (progn
-          (note "there is no token, so a ~A marker was not sent." emoji)
-          nil)
-        (handler-case
-            (progn
-              (enchiridion.llm::bounded-http-request
-               (enchiridion.llm:make-http-request
-                :url (reaction-url key emoji)
-                :headers (bot-headers token)
-                :body ""
-                :timeout +reaction-timeout-seconds+)
-               :method (if add-p :put :delete)
-               :body-limit 4096)
-              t)
-          (dexador.error:http-request-failed (failure)
-            (let ((status (dexador.error:response-status failure)))
-              (cond
-                ((eql status 404) t)
-                ((and (eql status 429)
-                      (< attempt +rate-limit-attempts+)
-                      (reaction-wait channel
-                                     (or (retry-after-seconds
-                                          (dexador.error:response-body failure))
-                                         (next-backoff (1+ attempt)))))
-                 (reaction-call channel key emoji add-p (1+ attempt)))
-                (t
-                 (note "the ~A reaction on ~A failed with ~D: ~A"
-                       (if add-p "add" "remove") key status
-                       (error-note (dexador.error:response-body failure)))
-                 nil))))
-          (error (condition)
-            (note "the ~A reaction on ~A failed: ~A"
-                  (if add-p "add" "remove") key condition)
-            nil)))))
-
-(declaim (ftype (function (t string keyword) (or null string))
-                apply-reaction-state))
-
-(defun apply-reaction-state (channel key state)
-  "Transition KEY to STATE using the applied-marker table to skip redundant DELETEs.
-If removing the prior marker fails, aborts before adding the new one to avoid leaving two markers."
-  (let* ((applied (applied-reaction channel key))
-         (want (reaction-emoji state)))
-    (cond
-      ((null want)
-       (when (and applied (reaction-call channel key applied nil))
-         (forget-reaction channel key))
-       nil)
-      ((and applied (string= applied want))
-       applied)
-      (t
-       (let ((removed (or (null applied)
-                          (reaction-call channel key applied nil))))
-         (if (not removed)
-             applied
-             (progn
-               (when applied (forget-reaction channel key))
-               (when (reaction-call channel key want t)
-                 (track-reaction channel key want))
-               (applied-reaction channel key))))))))
-
-;;;; The queue between the two callers and the reaction thread.
-
-(declaim (ftype (function (t t keyword) null) enqueue-reaction))
-
-(defun enqueue-reaction (channel key state)
-  "Non-blocking enqueue of STATE for KEY on the reaction worker.
-Coalesces by replacing any queued state for KEY; drops with a log line if full."
-  (when (and (reaction-key-p key)
-             (member state +reaction-states+))
-    (let ((queued nil)
-          (full nil))
-      (bordeaux-threads:with-lock-held ((fluxer-channel-reaction-lock channel))
-        (let ((states (fluxer-channel-reaction-pending channel)))
-          (cond
-            ((gethash key states)
-             (setf (gethash key states) state))
-            ((>= (length (fluxer-channel-reaction-order channel))
-                 +max-pending-reactions+)
-             (setf full t))
-            (t
-             (setf (gethash key states) state)
-             (setf (fluxer-channel-reaction-order channel)
-                   (nconc (fluxer-channel-reaction-order channel)
-                          (list key)))
-             (setf queued t)))))
-      (when full
-        (note "the reaction queue is full, so a ~(~A~) marker on ~A was dropped."
-              state key))
-      (when queued
-        (bordeaux-threads:signal-semaphore
-         (fluxer-channel-reaction-ready channel)))))
-  nil)
-
-(declaim (ftype (function (t) t) dequeue-reaction))
-
-(defun dequeue-reaction (channel)
-  "Return the next (KEY . STATE) for the reaction worker, or NIL."
-  (bordeaux-threads:with-lock-held ((fluxer-channel-reaction-lock channel))
-    (let ((key (pop (fluxer-channel-reaction-order channel))))
-      (when key
-        (let ((state (gethash key (fluxer-channel-reaction-pending channel))))
-          (remhash key (fluxer-channel-reaction-pending channel))
-          (cons key state))))))
-
-(declaim (ftype (function (t) null) fail-pending-reactions))
-
-(defun fail-pending-reactions (channel)
-  "Rewrite all queued :QUEUED/:PROCESSING reaction states to :FAILED (leaving :DELIVERED intact)."
-  (bordeaux-threads:with-lock-held ((fluxer-channel-reaction-lock channel))
-    (let ((states (fluxer-channel-reaction-pending channel))
-          (keys '()))
-      (maphash (lambda (key state)
-                 (when (member state '(:queued :processing))
-                   (push key keys)))
-               states)
-      (dolist (key keys)
-        (setf (gethash key states) :failed))))
-  nil)
-
-;;;; The one thread that applies them.
-
-(declaim (ftype (function (t) boolean) reaction-drain-expired-p))
-
-(defun reaction-drain-expired-p (channel)
-  "Return T when a stop's drain window has passed."
-  (let ((deadline (fluxer-channel-reaction-deadline channel)))
-    (and deadline
-         (fluxer-channel-reaction-stopping-p channel)
-         (>= (real-seconds) deadline))))
-
-(declaim (ftype (function (t) null) run-reaction-worker))
-
-(defun run-reaction-worker (channel)
-  "Drain queued reaction states until stopped and either empty or past +REACTION-DRAIN-SECONDS+."
-  (loop
-    (let ((entry (dequeue-reaction channel)))
-      (cond
-        (entry
-         (apply-reaction-state channel (car entry) (cdr entry)))
-        ((fluxer-channel-reaction-stopping-p channel)
-         (return))
-        (t
-         (bordeaux-threads:wait-on-semaphore
-          (fluxer-channel-reaction-ready channel)
-          :timeout +worker-wait-seconds+))))
-    (when (reaction-drain-expired-p channel)
-      (return)))
-  nil)
-
-(declaim (ftype (function (t) t) start-reaction-worker))
-
-(defun start-reaction-worker (channel)
-  "Reset the reaction state and start the one thread that applies it."
-  (setf (fluxer-channel-reaction-stopping-p channel) nil
-        (fluxer-channel-reaction-deadline channel) nil
-        (fluxer-channel-reaction-pending channel) (make-hash-table :test #'equal)
-        (fluxer-channel-reaction-order channel) nil
-        (fluxer-channel-reaction-applied channel) (make-hash-table :test #'equal)
-        (fluxer-channel-reaction-applied-order channel) nil
-        (fluxer-channel-reaction-worker channel)
-        (bordeaux-threads:make-thread
-         (lambda () (run-reaction-worker channel))
-         :name "enchiridion fluxer reactions"))
-  channel)
-
-(declaim (ftype (function (t) null) stop-reaction-worker))
-
-(defun stop-reaction-worker (channel)
-  "Mark pending reactions failed, drain up to +REACTION-DRAIN-SECONDS+, and bounded-join the reaction thread."
-  (let ((worker (fluxer-channel-reaction-worker channel)))
-    (when worker
-      (fail-pending-reactions channel)
-      (setf (fluxer-channel-reaction-stopping-p channel) t
-            (fluxer-channel-reaction-deadline channel)
-            (+ (real-seconds) +reaction-drain-seconds+))
-      (bordeaux-threads:signal-semaphore (fluxer-channel-reaction-ready channel))
-      (join-thread-bounded worker +reaction-stop-seconds+)
-      ;; Thread is stopped; avoid taking REACTION-LOCK in case it was destroyed while holding it.
-      (let ((left (length (fluxer-channel-reaction-order channel))))
-        (setf (fluxer-channel-reaction-pending channel) (make-hash-table :test #'equal)
-              (fluxer-channel-reaction-order channel) nil)
-        (when (plusp left)
-          (note "~D reaction~:P were not sent before the stop." left)))
-      (setf (fluxer-channel-reaction-worker channel) nil)))
-  nil)
-
-;;;; Outbound typing indicator: POST /channels/{channel_id}/typing keepalive.
-
-(declaim (ftype (function (string) string) typing-url))
-
-(defun typing-url (channel-id)
+(defun typing-url (channel-id base)
   "Return the POST typing indicator endpoint URL for CHANNEL-ID."
   (format nil "~A/channels/~A/typing"
-          +rest-base+
+          base
           (percent-encode-segment channel-id)))
 
-(declaim (ftype (function (string string) boolean) post-typing))
-
-(defun post-typing (token channel-id)
+(defun post-typing (token channel-id &optional (base +rest-base+))
   "Send one best-effort outbound typing indicator to CHANNEL-ID; return T on 2xx."
   (handler-case
       (progn
         (enchiridion.llm::bounded-http-request
          (enchiridion.llm:make-http-request
-          :url (typing-url channel-id)
+          :url (typing-url channel-id base)
           :headers (bot-headers token)
           :body ""
           :timeout +typing-timeout-seconds+)
@@ -2153,7 +1857,7 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
           (return))
         (let ((token (non-blank-string (fluxer-channel-token channel))))
           (when (and token target (channel-outbound-typing-p channel))
-            (post-typing token target)))
+            (post-typing token target (rest-base channel))))
         (let ((deadline (+ (real-seconds) +typing-refresh-seconds+)))
           (bordeaux-threads:with-lock-held (lock)
             (loop while (and (not (fluxer-channel-typing-stopping-p channel))
@@ -2175,7 +1879,7 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
   (setf (fluxer-channel-typing-worker channel)
         (bordeaux-threads:make-thread
          (lambda () (run-typing-worker channel))
-         :name "enchiridion fluxer typing"))
+         :name (format nil "enchiridion ~A typing" (enchiridion.channel:channel-name channel))))
   channel)
 
 (declaim (ftype (function (fluxer-channel) null) stop-typing-worker))
@@ -2207,16 +1911,21 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
     (setf (fluxer-channel-typing channel)
           (delete route (fluxer-channel-typing channel) :key #'car :test #'equal))))
 
-(declaim (ftype (function (fluxer-channel t) null) enqueue-inkbound))
+(declaim (ftype (function (fluxer-channel t) (values (or null keyword) t)) enqueue-inkbound))
 
 (defun enqueue-inkbound (channel data)
-  "Queue DATA, evicting the oldest waiting message if full."
+  "Queue DATA and return NIL on success, or the reason for refusal."
   (let ((dropped nil)
         (refused nil))
     (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
       (cond
         ((fluxer-channel-stopping-p channel) (setf refused :stopping))
         ((enchiridion.channel:channel-paused-p channel) (setf refused :paused))
+        ;; Never evict an acknowledged interaction from the Discord queue
+        ((and (eq (service channel) :discord)
+              (>= (length (fluxer-channel-pending channel)) +max-pending-messages+))
+         (incf (fluxer-channel-dropped channel))
+         (setf refused :busy))
         (t
          (when (>= (length (fluxer-channel-pending channel)) +max-pending-messages+)
            (setf dropped (pop (fluxer-channel-pending channel)))
@@ -2227,13 +1936,11 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
          (bordeaux-threads:condition-notify (fluxer-channel-pending-ready channel)))))
     (cond
       (refused
-       (note "the channel is ~(~A~), so a message was not queued." refused)
-       (enqueue-reaction channel (message-reaction-key data) :failed))
+       (note "the channel is ~(~A~), so a message was not queued." refused))
       (dropped
        (note "the queue is full, so the oldest waiting message was dropped (~D so far)."
-             (fluxer-channel-dropped channel))
-       (enqueue-reaction channel (message-reaction-key dropped) :failed))))
-  nil)
+             (fluxer-channel-dropped channel))))
+    (values refused dropped)))
 
 (defconstant +room-wake-spacing+ 15)
 (defconstant +room-max-wait+ 60)
@@ -2324,9 +2031,6 @@ Coalesces by replacing any queued state for KEY; drops with a log line if full."
             (funcall select (fluxer-channel-pending channel))
           (when claimed
             (setf (fluxer-channel-pending channel) waiting)
-            (dolist (data claimed)
-              (let ((key (message-reaction-key data)))
-                (when key (push key (fluxer-channel-active-reactions channel)))))
             (return (values claimed waited)))
           (let* ((now (funcall clock))
                  (typing-end (when (and deadline room-p)
@@ -2437,7 +2141,7 @@ and pulses the outbound typing indicator after each send so long work stays visi
           ((fluxer-channel-stopping-p channel)
            (error 'enchiridion.errors:tool-error
                   :tool "send-message"
-                  :detail "The Fluxer channel is stopping."))
+                  :detail "The channel is stopping."))
           ((>= sent limit)
            (error 'enchiridion.errors:tool-error
                   :tool "send-message"
@@ -2448,116 +2152,68 @@ and pulses the outbound typing indicator after each send so long work stays visi
                              (setf (car anchor-box) t)
                              anchor)))
              (send-reply channel target text :reply-to reply-to)
+             (pulse-typing-indicator channel)
              (incf sent)
              "Sent.")))))))
 
-(defun set-active-reactions (channel keys &optional route)
+(defun set-active-route (channel route)
+  "Record the active route and clear typing for one no longer waiting."
   (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
     (let ((active (fluxer-channel-active-route channel)))
       (unless (or route (member active (fluxer-channel-pending channel)
                                 :key #'inbound-route :test #'equal))
         (clear-typing channel active)))
-    (setf (fluxer-channel-active-reactions channel) keys
-          (fluxer-channel-active-route channel) route)))
+    (setf (fluxer-channel-active-route channel) route)))
 
 (declaim (ftype (function (fluxer-channel t &key (:burst list)) null) handle-inkbound))
 
 (defun handle-inkbound (channel data &key burst)
-  "Execute one turn for DATA (and any coalesced BURST messages) and send its reply,
-catching errors so the worker stays alive.
-Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
-  (let* ((*attachment-bytes-left* enchiridion.media:+max-bytes+)
+  "Answer one DM burst. Keep errors in the log, not in the conversation."
+  (let* ((*dm-service* (service channel))
+         (*attachment-bytes-left* enchiridion.media:+max-bytes+)
          (*attachment-count-left* enchiridion.media:+max-parts+)
-         (message (message-create->msg data))
-         (items (cons data burst))
-         (keys (loop for item in items
-                     for k = (message-reaction-key item)
-                     when k collect k))
          (route (inbound-route data))
-         (target (enchiridion.channel:msg-target message))
+         (target (text-field data :channel_id))
          (anchor (reply-anchor data))
          (anchor-box (list nil))
          (reuse (fluxer-channel-reuse channel))
-         (turn (fluxer-channel-turn channel))
-         (completed nil))
-    (when burst
-      (setf (enchiridion.channel:msg-burst message)
-            (mapcar #'burst-entry burst)))
+         (turn (fluxer-channel-turn channel)))
     (unwind-protect
-         (progn
-           (set-active-reactions channel keys route)
-           (dolist (k keys)
-             (enqueue-reaction channel k :processing))
-           (cond
-             ((not (functionp turn))
-              (note "there is no turn function, so ~A was not answered."
-                    (enchiridion.channel:message-digest message))
-              (dolist (k keys)
-                (enqueue-reaction channel k :failed)))
-             ((handler-case
-                  (let* ((enchiridion.channel:*turn-sender*
-                           (make-turn-sender channel target anchor anchor-box))
-                         (result (if (fluxer-channel-followups-p channel)
-                                     (funcall turn message (make-turn-steer channel route)
-                                              (enchiridion.channel:take-turn-work reuse route))
-                                     (funcall turn message))))
-                    (cond
-                      ((not (listp result))
-                       (note "the turn answered ~S, which is not a result plist."
-                             result)
-                       nil)
-                      ((not (getf result :ok-p))
-                       (note "the turn failed for ~A: ~A"
-                             (enchiridion.channel:message-digest message)
-                             (or (getf result :error) "no reason given"))
-                       nil)
-                      ((getf result :silent-p)
-                       (if (car anchor-box)
-                           (progn
-                             (when route
-                               (enchiridion.channel:remember-turn-work
-                                reuse route (getf result :work)))
-                             (ignore-errors
-                               (publish-turn-status channel message (getf result :status))))
-                           (note "chose not to reply to message ~A."
-                                 (enchiridion.channel:msg-id message)))
-                       t)
-                      ((not (non-blank-string (getf result :reply)))
-                       (note "the turn returned no reply for message ~A."
-                             (enchiridion.channel:msg-id message))
-                       nil)
-                      (t
-                       (handler-case
-                           (progn
-                             (send-reply channel
-                                         target
-                                         (getf result :reply)
-                                         :reply-to (unless (car anchor-box) anchor))
-                             (when route
-                               (enchiridion.channel:remember-turn-work reuse route (getf result :work)))
-                             (ignore-errors
-                               (publish-turn-status channel message (getf result :status)))
-                             t)
-                         (error (condition)
-                           (note "the reply for ~A did not finish: ~A"
-                                 (enchiridion.channel:message-digest message)
-                                 condition)
-                           nil)))))
-                (error (condition)
-                  (note "the turn for ~A signalled: ~A"
-                        (enchiridion.channel:message-digest message)
-                        condition)
-                  nil))
-              (dolist (claimed (fluxer-channel-active-reactions channel))
-                (enqueue-reaction channel claimed :delivered)))
-             (t
-              (dolist (claimed (fluxer-channel-active-reactions channel))
-                (enqueue-reaction channel claimed :failed))))
-           (setf completed t))
+         (handler-case
+             (progn
+               (set-active-route channel route)
+               (start-typing-indicator channel target)
+               (let* ((message (message-create->msg data))
+                      (enchiridion.channel:*turn-sender*
+                        (make-turn-sender channel target anchor anchor-box)))
+                 (setf (enchiridion.channel:msg-burst message) (mapcar #'burst-entry burst))
+                 (let* ((result (if (fluxer-channel-followups-p channel)
+                                    (funcall turn message (make-turn-steer channel route)
+                                             (enchiridion.channel:take-turn-work reuse route))
+                                    (funcall turn message)))
+                        (silent (getf result :silent-p))
+                        (reply (getf result :reply)))
+                   (cond
+                     ((not (getf result :ok-p))
+                      (note "the turn for ~A failed: ~A" (enchiridion.channel:msg-id message)
+                            (or (getf result :error) "no reply"))
+                      (send-turn-failure channel target (getf result :reason)))
+                     ((and silent (not (car anchor-box)))
+                      (note "chose not to reply to message ~A." (message-id data)))
+                     ((not (or silent (non-blank-string reply)))
+                      (note "the turn returned no reply for message ~A." (message-id data))
+                      (send-turn-failure channel target :failed))
+                     (t
+                      (unless silent
+                        (send-reply channel target reply :reply-to (unless (car anchor-box) anchor)))
+                      (when route
+                        (enchiridion.channel:remember-turn-work reuse route (getf result :work)))
+                      (ignore-errors (publish-turn-status channel message (getf result :status))))))))
+           (error (condition)
+             (note "the turn for ~A did not finish: ~A" (message-id data) condition)
+             (send-turn-failure channel target :failed)))
       (stop-typing-indicator channel)
-      ;; Leave active reactions if destroyed mid-turn so STOP-WORKER marks it failed.
-      (when completed
-        (set-active-reactions channel nil))))
+      (set-active-route channel nil)))
   nil)
 
 (declaim (ftype (function (fluxer-channel room-batch) null) handle-room-batch))
@@ -2598,7 +2254,7 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
             :degraded-p (>= count +room-judge-failure-alert-threshold+)))))
 
 (defun handle-room-batch (channel batch)
-  "Reply to the platform route without entering the DM turn or reaction paths."
+  "Reply to the platform route without entering the DM turn path."
   (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
     (cond
       ((room-batch-mentioned-p batch)
@@ -2635,6 +2291,11 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
     (error (condition) (note "the room turn failed (~A)." (type-of condition))))
   nil)
 
+(defmethod process-inbound ((channel fluxer-channel) data)
+  (if (room-batch-p data)
+      (handle-room-batch channel data)
+      (handle-inkbound channel data :burst (collect-dm-burst channel data))))
+
 (declaim (ftype (function (fluxer-channel) null) run-worker))
 
 (defun run-worker (channel)
@@ -2642,10 +2303,7 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
   (loop for data = (claim-inkbound channel :wait-p t :track-p t)
         while data
         do (unwind-protect
-                (if (room-batch-p data)
-                    (handle-room-batch channel data)
-                    (let ((burst (collect-dm-burst channel data)))
-                      (handle-inkbound channel data :burst burst)))
+                (process-inbound channel data)
              (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
                (setf (fluxer-channel-handling-p channel) nil
                      (fluxer-channel-active-route channel) nil))))
@@ -2673,23 +2331,25 @@ Marks :DELIVERED only after all reply chunks succeed; otherwise marks :FAILED."
 
 (declaim (ftype (function (fluxer-channel) null) stop-worker))
 
+(defgeneric discard-pending-items (channel items)
+  (:documentation "Handle queued inbound items cleared when CHANNEL stops."))
+
+(defmethod discard-pending-items ((channel fluxer-channel) items)
+  (declare (ignore channel items))
+  nil)
+
 (defun stop-worker (channel)
-  "Set STOPPING-P, wake and bounded-join the turn worker, and mark any destroyed or queued
-messages :FAILED. Must run before STOP-REACTION-WORKER so failure markers can be drained."
+  "Set STOPPING-P, wake and bounded-join the turn worker, and clear queued messages."
   (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
     (setf (fluxer-channel-stopping-p channel) t)
     (bordeaux-threads:condition-notify (fluxer-channel-pending-ready channel)))
   (let ((worker (fluxer-channel-worker channel))
-        (abandoned nil)
-        (active nil)
         (waiting nil))
     (when worker
-      (setf abandoned (join-thread-bounded worker +stop-join-seconds+)
-            (fluxer-channel-worker channel) nil))
+      (join-thread-bounded worker +stop-join-seconds+)
+      (setf (fluxer-channel-worker channel) nil))
     (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
-      (setf active (fluxer-channel-active-reactions channel)
-            (fluxer-channel-active-reactions channel) nil
-            waiting (fluxer-channel-pending channel)
+      (setf waiting (fluxer-channel-pending channel)
             (fluxer-channel-pending channel) nil
             (fluxer-channel-room-pending channel) nil
             (fluxer-channel-room-ready channel) nil
@@ -2698,13 +2358,9 @@ messages :FAILED. Must run before STOP-REACTION-WORKER so failure markers can be
             (fluxer-channel-handling-p channel) nil
             (fluxer-channel-active-route channel) nil
             (fluxer-channel-typing channel) nil))
-    (when abandoned
-      (dolist (key active)
-        (enqueue-reaction channel key :failed)))
-    (dolist (data waiting)
-      (enqueue-reaction channel (message-reaction-key data) :failed))
     (when waiting
-      (note "~D waiting message~:P dropped at the stop." (length waiting))))
+      (note "~D waiting message~:P dropped at the stop." (length waiting))
+      (ignore-errors (discard-pending-items channel waiting))))
   nil)
 
 ;;;; Read-thread frame handlers (must stay non-blocking so heartbeats never stall).
@@ -2890,6 +2546,45 @@ Does not reset reconnect attempts (handled by NEXT-ATTEMPT after +RECONNECT-STAB
 
 (declaim (ftype (function (fluxer-channel t) null) offer-message))
 
+(defparameter +dm-overload-cooldown-seconds+ 15
+  "Minimum seconds between overload notices to the same DM channel.")
+
+(defun maybe-notify-dm-overload (channel target reason)
+  "Send a rate-limited off-gateway busy/paused notice for a rejected DM."
+  (let ((token (fluxer-channel-token channel))
+        (now (real-seconds))
+        (should-send nil))
+    (when (and (non-blank-string token) (non-blank-string target))
+      (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
+        (setf (fluxer-channel-notice-threads channel)
+              (remove-if-not #'bordeaux-threads:thread-alive-p
+                             (fluxer-channel-notice-threads channel)))
+        (let ((entry (assoc target (fluxer-channel-busy-notified channel) :test #'equal)))
+          (when (and (not (fluxer-channel-stopping-p channel))
+                     (< (length (fluxer-channel-notice-threads channel)) 2)
+                     (or (null entry)
+                         (>= (- now (cdr entry)) +dm-overload-cooldown-seconds+)))
+            (if entry
+                (setf (cdr entry) now)
+                (push (cons target now) (fluxer-channel-busy-notified channel)))
+            (setf should-send t)
+            (let ((text (if (eq reason :paused)
+                            "I'm paused right now."
+                            (turn-failure-message :busy)))
+                  (http-fn enchiridion.llm::*http-request-function*))
+              (push (bordeaux-threads:make-thread
+                     (lambda ()
+                       (let ((*send-channel* channel)
+                             (*send-deadline* (+ (real-seconds) 5))
+                             (enchiridion.llm::*http-request-function* http-fn))
+                         (handler-case
+                             (post-message token target text nil :suppress-mentions-p t)
+                           (error (condition)
+                             (note "DM overload notice failed (~A)." (type-of condition))))))
+                     :name "enchiridion dm overload notice")
+                    (fluxer-channel-notice-threads channel)))))))
+    should-send))
+
 (defun offer-message (channel data)
   "Route room events separately and enqueue only allowlisted DMs for DM processing."
   (cond
@@ -2911,9 +2606,14 @@ Does not reset reconnect attempts (handled by NEXT-ATTEMPT after +RECONNECT-STAB
                 (when (and (bot-author-p data) (fluxer-channel-dm-bot-p channel))
                   (return-from offer-message nil))
                 (setf (fluxer-channel-dm-bot-p channel) (bot-author-p data))
-                (when target (setf (fluxer-channel-last-dm-target channel) target))))
-            (enqueue-reaction channel (message-reaction-key data) :queued)
-            (enqueue-inkbound channel data))
+                (when target (setf (fluxer-channel-last-dm-target channel) target)))
+              (multiple-value-bind (refused dropped) (enqueue-inkbound channel data)
+                (when (and target (member refused '(:busy :paused)))
+                  (maybe-notify-dm-overload channel target refused))
+                (when (and dropped (consp dropped))
+                  (let ((dropped-target (non-blank-string (text-field dropped :channel_id))))
+                    (when dropped-target
+                      (maybe-notify-dm-overload channel dropped-target :busy)))))))
        (enchiridion.errors:unauthorized (condition)
          (note "~A" condition))
        (error (condition)
@@ -2958,6 +2658,12 @@ resumed sessions keep their existing cursor."
           (push (cons route (real-seconds)) (fluxer-channel-typing channel))
           (bordeaux-threads:condition-notify (fluxer-channel-pending-ready channel)))))))
 
+(defmethod dispatch-event ((channel fluxer-channel) frame)
+  (cond
+    ((ready-p frame) (note-ready channel frame))
+    ((message-create-p frame) (offer-message channel (frame-data frame)))
+    ((equal "TYPING_START" (getf frame :t)) (note-typing channel (frame-data frame)))))
+
 (declaim (ftype (function (fluxer-channel t) null) handle-dispatch))
 
 (defun handle-dispatch (channel frame)
@@ -2968,11 +2674,7 @@ Checks READY session change before filtering so a stale cursor cannot drop a new
   (multiple-value-bind (sequence fresh-p)
       (advance-sequence (fluxer-channel-sequence channel) (frame-seq frame))
     (setf (fluxer-channel-sequence channel) sequence)
-    (when fresh-p
-      (cond
-        ((ready-p frame) (note-ready channel frame))
-        ((message-create-p frame) (offer-message channel (frame-data frame)))
-        ((equal "TYPING_START" (getf frame :t)) (note-typing channel (frame-data frame))))))
+    (when fresh-p (dispatch-event channel frame)))
   nil)
 
 (declaim (ftype (function (fluxer-channel t) boolean) current-socket-p))
@@ -2982,6 +2684,10 @@ Checks READY session change before filtering so a stale cursor cannot drop a new
 Ignores late frames from destroyed prior sockets so they cannot corrupt the live sequence cursor."
   (let ((current (fluxer-channel-socket channel)))
     (or (null current) (eq current socket))))
+
+(defmethod invalid-session ((channel fluxer-channel) socket resumable-p)
+  (declare (ignore resumable-p))
+  (note-invalid-session channel socket))
 
 (declaim (ftype (function (fluxer-channel fluxer-socket t) null) handle-text))
 
@@ -2993,13 +2699,12 @@ Ignores late frames from destroyed prior sockets so they cannot corrupt the live
           (let ((frame (parse-frame text)))
             (cond
               ((null frame)
-               (note "dropped a frame that is not a JSON object: ~A"
-                     (short-text text 120)))
+               (note "dropped a frame that is not a JSON object."))
               ((eql +op-hello+ (frame-op frame)) (note-hello socket frame))
               ((eql +op-heartbeat+ (frame-op frame)) (send-heartbeat channel socket))
               ((eql +op-heartbeat-ack+ (frame-op frame)) (note-ack socket))
               ((eql +op-invalid-session+ (frame-op frame))
-               (note-invalid-session channel socket))
+               (invalid-session channel socket (frame-data frame)))
               ((eql +op-reconnect+ (frame-op frame)) (note-reconnect-requested socket))
               ((eql +op-dispatch+ (frame-op frame)) (handle-dispatch channel frame))
               (t nil)))))
@@ -3069,7 +2774,9 @@ to detect half-open transports."
             (wait-for-close socket (min 1.0 (- due now)))
             (progn
               (send-heartbeat channel socket)
-              (setf sent (get-universal-time))
+              (when (or (not sent) (and (fluxer-socket-last-ack socket)
+                                        (>= (fluxer-socket-last-ack socket) sent)))
+                (setf sent (get-universal-time)))
               (setf interval (or (fluxer-socket-heartbeat-interval socket)
                                  interval))
               (incf beat)
@@ -3094,6 +2801,9 @@ to detect half-open transports."
         (close-code-note (fluxer-socket-close-code socket)))
   nil)
 
+(defmethod gateway-address ((channel fluxer-channel))
+  (discover-gateway (fluxer-channel-token channel)))
+
 (declaim (ftype (function (fluxer-channel) t) connect-once))
 
 (defun connect-once (channel)
@@ -3101,8 +2811,10 @@ to detect half-open transports."
   (let ((socket nil))
     (unwind-protect
          (progn
-           (let ((url (discover-gateway (fluxer-channel-token channel))))
-             (when url
+           (let ((url (gateway-address channel)))
+             (when (eq url :auth-failed)
+               (return-from connect-once 4004))
+             (when (stringp url)
                (setf socket (open-socket channel url))))
            (when socket
              (setf (fluxer-channel-socket channel) socket)
@@ -3126,6 +2838,9 @@ to detect half-open transports."
   (and (integerp code)
        (not (null (member code +fatal-close-codes+)))))
 
+(defmethod retry-session-p ((channel fluxer-channel) code)
+  (not (fatal-close-p code)))
+
 (declaim (ftype (function (fluxer-channel integer) null) sleep-backoff))
 
 (defun sleep-backoff (channel attempt)
@@ -3138,15 +2853,18 @@ to detect half-open transports."
 
 ;;;; The protocol.
 
-(declaim (ftype (function (fluxer-channel) null) shutdown))
-
-(defun shutdown (channel)
-  "Idempotently close the socket, stop the turn worker, stop typing, and drain the reaction worker.
-Stops the turn worker before the reaction worker so failure markers can still be sent."
+(defmethod shutdown ((channel fluxer-channel))
+  "Idempotently close the socket and stop the turn, typing, and notice workers."
   (close-socket (fluxer-channel-socket channel))
   (stop-worker channel)
   (stop-typing-worker channel)
-  (stop-reaction-worker channel)
+  (let ((deadline (+ (real-seconds) +stop-join-seconds+))
+        (threads (bordeaux-threads:with-lock-held ((fluxer-channel-pending-lock channel))
+                   (prog1 (fluxer-channel-notice-threads channel)
+                     (setf (fluxer-channel-notice-threads channel) nil)))))
+    (dolist (thread threads)
+      (unless (eq thread (bordeaux-threads:current-thread))
+        (join-thread-bounded thread (max 0 (- deadline (real-seconds)))))))
   nil)
 
 (defmethod enchiridion.channel:channel-start ((channel fluxer-channel) &key config)
@@ -3157,16 +2875,19 @@ Fatal close codes stop retrying immediately."
     (setf (fluxer-channel-config channel) config))
   (let ((token (resolve-token :name (channel-token-env channel))))
     (unless token
-      (note "no bot token: set ~A, or :token-env in the :fluxer section."
-            (channel-token-env channel))
+      (note "no bot token: set ~A for ~A."
+            (channel-token-env channel) (enchiridion.channel:channel-name channel))
       (setf (enchiridion.channel:channel-live-p channel) nil
-            (enchiridion.channel:channel-state channel) :failed)
+            (enchiridion.channel:channel-state channel) :unavailable
+            (enchiridion.channel::channel-start-error channel)
+            (format nil "missing bot token (~A)" (channel-token-env channel)))
       (return-from enchiridion.channel:channel-start channel))
     (setf (fluxer-channel-token channel) token))
   (unless (functionp (fluxer-channel-turn channel))
     (note "no turn function is injected, so there is nothing to answer with.")
     (setf (enchiridion.channel:channel-live-p channel) nil
-          (enchiridion.channel:channel-state channel) :failed)
+          (enchiridion.channel:channel-state channel) :unavailable
+          (enchiridion.channel::channel-start-error channel) "no turn handler")
     (return-from enchiridion.channel:channel-start channel))
   (setf (fluxer-channel-stopping-p channel) nil
         (fluxer-channel-attempt channel) 0
@@ -3175,7 +2896,6 @@ Fatal close codes stop retrying immediately."
         (fluxer-channel-room-pending channel) nil
         (fluxer-channel-room-ready channel) nil
         (fluxer-channel-room-probe-seen-p channel) nil
-        (fluxer-channel-active-reactions channel) nil
         (fluxer-channel-active-route channel) nil
         (fluxer-channel-typing channel) nil
         ;; Clear any stale socket so CURRENT-SOCKET-P does not misclassify frames.
@@ -3183,13 +2903,12 @@ Fatal close codes stop retrying immediately."
         (enchiridion.channel:channel-live-p channel) t
         (enchiridion.channel:channel-state channel) :live)
   (enchiridion.channel:clear-turn-work (fluxer-channel-reuse channel))
-  ;; Start reaction and typing workers before turn worker so queued messages have consumers.
-  (start-reaction-worker channel)
+  ;; Start the typing worker before the turn worker so outbound typing is ready.
   (start-typing-worker channel)
   (setf (fluxer-channel-worker channel)
         (bordeaux-threads:make-thread
          (lambda () (run-worker channel))
-         :name "enchiridion fluxer worker"))
+         :name (format nil "enchiridion ~A worker" (enchiridion.channel:channel-name channel))))
   (let ((outcome
           (unwind-protect
                (loop
@@ -3205,10 +2924,11 @@ Fatal close codes stop retrying immediately."
                    (cond
                      ((null code)
                       (note "could not open a gateway connection."))
-                     ((fatal-close-p code)
-                      (note "the gateway refused the session: ~A. Not retrying."
-                            (close-code-note code))
-                      (return :failed))
+                     ((not (retry-session-p channel code))
+                      (let ((reason (close-code-note code)))
+                        (note "the gateway refused the session: ~A. Not retrying." reason)
+                        (setf (enchiridion.channel::channel-start-error channel) reason)
+                        (return :unavailable)))
                      (t
                       (note "the gateway connection ended: ~A."
                             (close-code-note code))))
@@ -3224,7 +2944,7 @@ Fatal close codes stop retrying immediately."
             (shutdown channel))))
     (setf (enchiridion.channel:channel-live-p channel) nil
           (enchiridion.channel:channel-state channel)
-          (if (eq outcome :stopped) :stopped :failed)))
+          (if (member outcome '(:stopped :unavailable)) outcome :failed)))
   channel)
 
 (defmethod enchiridion.channel:channel-stop ((channel fluxer-channel))
@@ -3239,7 +2959,7 @@ Fatal close codes stop retrying immediately."
   "Send TEXT to DM channel TARGET and return the accepted message IDs."
   (unless (fluxer-channel-token channel)
     (error 'enchiridion.errors:configuration-error
-           :key "fluxer"
+           :key (enchiridion.channel:channel-name channel)
            :detail "the channel is not started, so there is no token to send with."))
   (send-reply channel target text :reply-to reply-to))
 

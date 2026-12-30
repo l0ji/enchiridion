@@ -74,6 +74,22 @@
            (setf done t))
       (if stream (close stream :abort (not done)) (sb-posix:close fd)))))
 
+(defun preserve-owner-if-root (fd path)
+  "When running as root, align FD's owner/group with existing PATH or its parent directory."
+  (when (zerop (sb-posix:getuid))
+    (let* ((target (merge-pathnames path))
+           (stat (or (let ((info (ignore-errors (sb-posix:lstat (uiop:native-namestring target)))))
+                       (when (and info (= (logand (sb-posix:stat-mode info) #o170000) #o100000))
+                         info))
+                     (ignore-errors
+                       (sb-posix:stat (uiop:native-namestring
+                                       (uiop:pathname-directory-pathname target)))))))
+      (when stat
+        (let ((uid (sb-posix:stat-uid stat))
+              (gid (sb-posix:stat-gid stat)))
+          (when (or (plusp uid) (plusp gid))
+            (ignore-errors (sb-posix:fchown fd uid gid))))))))
+
 (defun atomic-write-utf8 (path writer &key mode)
   "Call WRITER on a private sibling file and replace PATH on success."
   (let ((path (merge-pathnames path)))
@@ -84,6 +100,7 @@
                                            (uiop:pathname-directory-pathname path))))
       (unwind-protect
            (progn
+             (preserve-owner-if-root fd path)
              (write-utf8-fd fd writer mode)
              (sb-posix:rename temporary (uiop:native-namestring path)))
         (ignore-errors (sb-posix:unlink temporary)))))

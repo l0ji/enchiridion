@@ -359,6 +359,16 @@ message-operator refuses, accept the refusal and do not retry.")
 (defvar *turn-private-p* t
   "True while the active turn came from a private operator conversation.")
 
+(defun turn-channel-line (channel private-p)
+  "Describe the active CHANNEL and audience for the system prompt."
+  (case channel
+    (:discord (if private-p "Channel: discord (private DM)" "Channel: discord (public channel)"))
+    (:fluxer (if private-p "Channel: fluxer (private DM)" "Channel: fluxer (public channel)"))
+    (:cli "Channel: cli (local terminal)")
+    (:http "Channel: http (webhook)")
+    (:sleep "Channel: sleep (background pass)")
+    (t (format nil "Channel: ~(~A~)" channel))))
+
 (defun turn-prompt-text (agent tools channel allow-silence-p steer reuse-p
                          &key (private-p t))
   (let* ((text (prompt-text (agent-snapshot agent)))
@@ -373,6 +383,7 @@ message-operator refuses, accept the refusal and do not retry.")
           (progn
             (format stream "~%~%~A"
                     (if private-p +operator-privacy-note+ +operator-public-note+))
+            (format stream "~%~A" (turn-channel-line channel private-p))
             (let* ((key (if (eq channel :discord) channel :fluxer))
                    (options (enchiridion:channel-config key))
                    (id (enchiridion.channel::channel-operator-user key options))
@@ -381,7 +392,9 @@ message-operator refuses, accept the refusal and do not retry.")
                                      (enchiridion.channel:person-profile options :cli "local")))))
               (when profile
                 (format stream "~%Speaker: ~A" (first profile)))))
-          (write-string " Do not disclose sensitive information in replies." stream))
+          (progn
+            (write-string " Do not disclose sensitive information in replies." stream)
+            (format stream "~%~A" (turn-channel-line channel private-p))))
       (unless (eq channel :sleep)
         (format stream "~%~%~A" +live-style-note+))
       (when allow-silence-p
@@ -1214,23 +1227,29 @@ SENT-AT dates the sender's clock; without it the line claims only NOW."
       (format nil "[now ~A]" (prompt-timestamp now))))
 
 (defun history-message (entry)
-  "Return one (ROLE BODY TS) history row as the message the model sees.
-A user row with TS is prefixed with it, so a gap between messages stays visible;
+  "Return one (ROLE BODY TS [ID [CHANNEL]]) history row as the message the model sees.
+A user row carries its channel and timestamp when present;
 an assistant row is replayed exactly as it was said."
-  (let ((role (first entry))
-        (body (enchiridion.llm.secrets:scrub (second entry)))
-        (ts (third entry))
-        (parts (and (string= (first entry) "user")
-                    *turn-store*
-                    (bounded-media-parts
-                     (enchiridion.media:recall *turn-store* *turn-route*
-                                                (fourth entry))))))
+  (let* ((role (first entry))
+         (body (enchiridion.llm.secrets:scrub (second entry)))
+         (ts (third entry))
+         (channel (fifth entry))
+         (ch-label (when (and channel (not (equal channel "")))
+                     (string-downcase (string channel))))
+         (parts (and (string= (first entry) "user")
+                     *turn-store*
+                     (bounded-media-parts
+                      (enchiridion.media:recall *turn-store* *turn-route*
+                                                 (fourth entry))))))
     (if (string= role "assistant")
         (enchiridion.llm:assistant-message body)
         (enchiridion.llm:user-message
-         (if (and (integerp ts) (plusp ts))
-             (format nil "[~A] ~A" (prompt-timestamp ts) body)
-             body)
+         (let ((dated (if (and (integerp ts) (plusp ts))
+                          (format nil "[~A] ~A" (prompt-timestamp ts) body)
+                          body)))
+           (if ch-label
+               (format nil "[~A] ~A" ch-label dated)
+               dated))
          :parts parts))))
 
 (defun turn-tool-definitions (agent route)
@@ -1340,7 +1359,7 @@ messages coalesced with TEXT into this turn."
                       :session (or (and session (session-id session)) "default")
                       :limit enchiridion.memory:*recent-turn-count*
                       :chars enchiridion.memory:*recent-window-chars*
-                      :with-time t :with-id t)))
+                      :with-time t :with-id t :with-channel t)))
           (retrieved (when (and store (not (eq channel :sleep)))
                        (multiple-value-list
                         (enchiridion.memory:retrieve-for-turn
@@ -1406,6 +1425,7 @@ messages coalesced with TEXT into this turn."
                                    (agent-directory agent))))
            (rounds 0)
            (pre-stop-continuations 0)
+           (empty-retries 0)
            (tool-failure-counts (make-hash-table :test #'equal))
            (wrapped-up nil)
            (last-words nil)
@@ -1478,7 +1498,9 @@ messages coalesced with TEXT into this turn."
                                backend
                                (append request
                                        (list (enchiridion.llm:user-message
-                                              "A tool round encountered an error. Answer the user directly using what you already have without calling more tools.")))
+                                              (format nil "A model round failed (~A). Answer the user directly in your own words using what you already have, and mention what failed if relevant, without calling more tools."
+                                                      (enchiridion.llm.secrets:scrub
+                                                       (enchiridion.errors:condition-report-line condition))))))
                                model nil)
                             (error ()
                               (if (and (stringp last-words) (plusp (length last-words)))
@@ -1546,6 +1568,23 @@ messages coalesced with TEXT into this turn."
                     (keep-newest (session-turns session) +session-turns-keep+)))
             (unless (blank-text-p text)
               (setf last-words text))
+            (when (and (not wrapped-up)
+                       (null calls)
+                       (not silent-p)
+                       (blank-text-p text)
+                       (not (eq channel :sleep))
+                       (< empty-retries 1))
+              (incf empty-retries)
+              (enchiridion.log:log-warn
+               :kernel "empty reply on ~(~A~) (round ~D); prompting model to reply"
+               channel rounds)
+              (setf messages
+                    (append messages
+                            (list (enchiridion.llm:user-message
+                                   (if allow-silence-p
+                                       "Your previous response was empty. Reply directly to the user, call an enchiridion_* tool if you need information, or explain if something blocked you (use [enchiridion:no-reply] only if you intentionally choose to stay silent)."
+                                       "Your previous response was empty. Reply directly to the user, call an enchiridion_* tool if you need information, or explain if something blocked you.")))))
+              (return-from round))
             (when (or wrapped-up (null calls))
               (let* ((pre-stop (enchiridion.hooks:run-hooks
                                 :pre-stop

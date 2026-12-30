@@ -1252,3 +1252,69 @@
              (ok (= 5 (getf (third rows) :authority)))))
       (enchiridion.memory.store:close-store store)
       (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(deftest turns-expose-active-channel-and-history-channels ()
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-channel-vis-~D/" (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (store (enchiridion.memory.store:open-store
+                 :path (merge-pathnames "memory.db" directory)))
+         (backend (make-fake-backend))
+         (agent (enchiridion.kernel:make-agent
+                 :backend backend
+                 :blocks (list (make-test-block "identity"))
+                 :tools-p nil))
+         (session (enchiridion.kernel:make-session :agent agent)))
+    (unwind-protect
+         (progn
+           (enchiridion.kernel:run-turn agent "hello on discord"
+                                        :channel :discord :private-p t
+                                        :session session :store store)
+           (let ((sys1 (enchiridion.llm:message-content (first (fake-backend-transcript backend)))))
+             (ok (search "Channel: discord (private DM)" sys1)))
+           (enchiridion.kernel:run-turn agent "switching to fluxer"
+                                        :channel :fluxer :private-p t
+                                        :session session :store store)
+           (let* ((transcript (fake-backend-transcript backend))
+                  (sys2 (enchiridion.llm:message-content (first transcript)))
+                  (earlier (find-if (lambda (m)
+                                      (and (string= "user" (enchiridion.llm:message-role m))
+                                           (search "hello on discord"
+                                                   (enchiridion.llm:message-content m))))
+                                    (butlast transcript))))
+             (ok (search "Channel: fluxer (private DM)" sys2))
+             (ok earlier)
+             (ok (search "[discord]" (enchiridion.llm:message-content earlier))))
+           (enchiridion.kernel:run-turn agent "public ask"
+                                        :channel :discord :private-p nil
+                                        :session session :store store)
+           (ok (search "Channel: discord (public channel)"
+                       (enchiridion.llm:message-content (first (fake-backend-transcript backend))))))
+      (enchiridion.memory.store:close-store store)
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+(defstruct empty-then-reply-backend
+  (calls 0 :type integer)
+  (transcripts '() :type list))
+
+(defmethod enchiridion.llm:complete ((backend empty-then-reply-backend) messages &key model tools budget)
+  (declare (ignore model tools budget))
+  (incf (empty-then-reply-backend-calls backend))
+  (push messages (empty-then-reply-backend-transcripts backend))
+  (if (= 1 (empty-then-reply-backend-calls backend))
+      (enchiridion.llm::%make-completion :text "" :model "fake" :stop-reason "end_turn")
+      (enchiridion.llm::%make-completion :text "Recovered reply." :model "fake" :stop-reason "stop")))
+
+(deftest empty-non-silent-reply-retries-once-with-feedback ()
+  (let* ((backend (make-empty-then-reply-backend))
+         (agent (enchiridion.kernel:make-agent :backend backend :tools-p nil)))
+    (multiple-value-bind (completion proposal silent-p)
+        (enchiridion.kernel:run-turn agent "Hello?" :channel :discord :allow-silence-p t)
+      (declare (ignore proposal))
+      (ng silent-p)
+      (ok (= 2 (empty-then-reply-backend-calls backend)))
+      (ok (equal "Recovered reply." (enchiridion.llm:completion-text completion)))
+      (let ((retry-msg (car (last (first (empty-then-reply-backend-transcripts backend))))))
+        (ok (search "previous response was empty"
+                    (enchiridion.llm:message-content retry-msg)))))))

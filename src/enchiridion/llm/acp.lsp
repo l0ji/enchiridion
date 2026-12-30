@@ -163,6 +163,7 @@
   (stop-reason "" :type string)
   (done-p nil :type boolean)
   (cancelled-p nil :type boolean)
+  (denied-permissions '() :type list)
   (error-message nil :type (or null string))
   (error-code nil :type (or null integer))
   (lock (bordeaux-threads:make-lock "acp-prompt-run"))
@@ -297,6 +298,24 @@
       (when (and (stringp candidate) (plusp (length candidate)))
         candidate))))
 
+(defun acp-bridged-tool-allowed-p (conn tool-name)
+  "Return T when TOOL-NAME matches a bridged session tool, including AGY's
+disambiguated server-name form mcp_enchiridion-bridge_<hash>_enchiridion_<tool>."
+  (let ((allowed (acp-connection-session-allowed-tools conn)))
+    (or (gethash tool-name allowed)
+        (let ((prefix "mcp_enchiridion-bridge_"))
+          (when (and (> (length tool-name) (length prefix))
+                     (string= tool-name prefix :end1 (length prefix)))
+            (let* ((tail (subseq tool-name (length prefix)))
+                   (sep (position #\_ tail)))
+              (when (and sep (plusp sep) (< (1+ sep) (length tail)))
+                (let ((tag (subseq tail 0 sep))
+                      (rest (subseq tail (1+ sep))))
+                  (and (every #'alphanumericp tag)
+                       (>= (length rest) 12)
+                       (string= rest "enchiridion_" :end1 12)
+                       (gethash rest allowed))))))))))
+
 (defun acp-permission-allowed-p (conn params)
   "Return T only when the active run is not cancelled and PARAMS is permitted via
 explicit :AUTO-APPROVE-PERMISSIONS-P, :ALLOWED-PERMISSIONS, or bridged session tools.
@@ -308,7 +327,7 @@ Unknown permission requests are denied by default."
       (t
        (let ((tool-name (acp-permission-tool-name params)))
          (when tool-name
-           (not (null (or (gethash tool-name (acp-connection-session-allowed-tools conn))
+           (not (null (or (acp-bridged-tool-allowed-p conn tool-name)
                           (member tool-name (acp-connection-allowed-permissions conn)
                                   :test #'string=))))))))))
 
@@ -335,10 +354,15 @@ Unknown permission requests are denied by default."
                                        (search "allow" kind)
                                        (search "reject" kind)))
                           (setf chosen-id oid)))))
-         (let ((tc (and (hash-table-p params) (gethash "toolCall" params))))
+         (let ((tc (and (hash-table-p params) (gethash "toolCall" params)))
+               (approved-p (and allow-p chosen-id)))
+           (when (and run (not cancelled-p) (not approved-p))
+             (let ((denied-name (or (acp-permission-tool-name params) "unknown")))
+               (bordeaux-threads:with-lock-held ((acp-prompt-run-lock run))
+                 (pushnew denied-name (acp-prompt-run-denied-permissions run) :test #'string=))))
            (enchiridion.log:log-info
             :llm "ACP permission ~A: name=~A title=~A"
-            (if (and allow-p chosen-id) "approved" "denied")
+            (if approved-p "approved" "denied")
             (or (and (hash-table-p tc) (gethash "name" tc)) "?")
             (or (and (hash-table-p tc) (gethash "title" tc)) "?")))
          (let ((res (make-hash-table :test #'equal))
@@ -635,10 +659,14 @@ Unknown permission requests are denied by default."
       (setf (gethash "type" tb) "text"
             (gethash "text" tb) text)
       (push tb blocks))
-    ;; Attach binary media parts from the trailing user message when supported.
-    (let ((last-user (find "user" (reverse messages) :key #'message-role :test #'string=)))
-      (when last-user
-        (dolist (part (message-parts last-user))
+    ;; Attach binary media parts from all trailing consecutive user messages when supported.
+    (let ((trailing-users '()))
+      (dolist (m (reverse messages))
+        (if (string= (message-role m) "user")
+            (push m trailing-users)
+            (when trailing-users (return))))
+      (dolist (user-msg trailing-users)
+        (dolist (part (message-parts user-msg))
           (case (enchiridion.media:part-kind part)
             (:image
              (when (acp-connection-supports-image-p conn)
@@ -715,11 +743,18 @@ Unknown permission requests are denied by default."
               (pushnew sname eager-names :test #'string=))))
         (setf (gethash "enabledTools" agy-meta) #()
               (gethash "eagerMcpServers" agy-meta) (coerce (nreverse eager-names) 'vector))
-        (when (and (plusp (length system-prompt))
-                   (acp-connection-supports-system-prompt-meta-p conn))
-          (let ((sp (make-hash-table :test #'equal)))
-            (setf (gethash "append" sp) system-prompt
-                  (gethash "systemPrompt" agy-meta) sp)))
+        (let ((effective-system
+                (if (acp-connection-mcp-bridge conn)
+                    (if (plusp (length system-prompt))
+                        (format nil "~A~%~%Host note: built-in ACP tools (such as run_command) are blocked by the host sandbox; use the enchiridion_* MCP tools instead."
+                                system-prompt)
+                        "Host note: built-in ACP tools (such as run_command) are blocked by the host sandbox; use the enchiridion_* MCP tools instead.")
+                    system-prompt)))
+          (when (and (plusp (length effective-system))
+                     (acp-connection-supports-system-prompt-meta-p conn))
+            (let ((sp (make-hash-table :test #'equal)))
+              (setf (gethash "append" sp) effective-system
+                    (gethash "systemPrompt" agy-meta) sp))))
         (setf (gethash "antigravity" meta) agy-meta
               (gethash "cwd" params) (or (acp-connection-cwd conn)
                                          (namestring (uiop:ensure-directory-pathname
@@ -948,7 +983,41 @@ Unknown permission requests are denied by default."
                                       (not (acp-connection-supports-system-prompt-meta-p conn))))))
                    (setf resume-run (acp-start-prompt conn blocks))))))))
         ;; Wait outside ACP-CONNECTION-LOCK so ACP-CLOSE can interrupt promptly.
-        (let ((res (acp-wait-for-yield-or-done conn resume-run chosen-model)))
+        ;; If a blocked permission caused an empty reply, inform the model and retry once.
+        (let ((res (acp-wait-for-yield-or-done conn resume-run chosen-model))
+              (active-run resume-run))
+          (loop for attempt from 0 below 2
+                while (and (null (completion-tool-calls res))
+                           (zerop (length (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                                       (or (completion-text res) "")))))
+                do (let ((denied (bordeaux-threads:with-lock-held ((acp-prompt-run-lock active-run))
+                                   (reverse (acp-prompt-run-denied-permissions active-run)))))
+                     (unless denied (return))
+                     (enchiridion.log:log-info
+                      :llm "ACP prompt empty after denied tool(s) (~{~A~^, ~}); sending feedback to model (attempt ~D)"
+                      denied (1+ attempt))
+                     (let* ((feedback
+                              (format nil "The host blocked your tool permission request (~{~A~^, ~}). Built-in ACP tools are unavailable here; use the enchiridion_* MCP tools instead (for example enchiridion_shell, enchiridion_read-file, enchiridion_search, enchiridion_memory) or answer the user directly."
+                                      denied))
+                            (tb (make-hash-table :test #'equal)))
+                       (setf (gethash "type" tb) "text"
+                             (gethash "text" tb) feedback)
+                       (let ((next-run
+                               (bordeaux-threads:with-lock-held ((acp-connection-lock conn))
+                                 (when (and (acp-connection-session-id conn)
+                                            (null (acp-connection-active-run conn)))
+                                   (acp-start-prompt conn (vector tb))))))
+                         (unless next-run (return))
+                         (setf active-run next-run)
+                         (let* ((next-res (acp-wait-for-yield-or-done conn active-run chosen-model))
+                                (merged (copy-completion next-res)))
+                           (setf (completion-input-tokens merged)
+                                 (+ (completion-input-tokens res)
+                                    (completion-input-tokens next-res))
+                                 (completion-output-tokens merged)
+                                 (+ (completion-output-tokens res)
+                                    (completion-output-tokens next-res))
+                                 res merged))))))
           (when (null (completion-tool-calls res))
             (bordeaux-threads:with-lock-held ((acp-connection-lock conn))
               (setf (acp-connection-sent-messages conn) fingerprints)))

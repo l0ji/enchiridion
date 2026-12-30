@@ -187,9 +187,10 @@ to 6 seconds.)*
    ```
 
 3. Run `enchiridion serve` and DM the bot. Only the sole allowed user or the
-   allowlisted `:operator-user` can run commands or start private turns. Omit
-   `:guild-id` for DMs only. With a guild ID, startup replaces **all of this
-   app's commands in that guild**. Global commands are not changed.
+   allowlisted `:operator-user` can run commands or start private turns. Startup
+   registers global DM-only commands (`contexts: [1]`, `integration_types: [0]`)
+   so slash commands work in operator DMs with the bot, and with `:guild-id` set
+   also replaces **all of this app's commands in that guild**.
 
 ### Commands
 

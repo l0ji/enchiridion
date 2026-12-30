@@ -627,8 +627,14 @@ turn: the builtins still work, and the agent is told what happened."
         (format *error-output* "~&enchiridion: agent code did not load: ~A~%"
                 condition)
         (finish-output *error-output*)))
-    (setf (context-session context)
-          (enchiridion.kernel:make-session :agent (context-agent context)))
+    (let ((resumed (and (context-store context)
+                        (ignore-errors
+                          (enchiridion.memory.store:latest-operator-session-id
+                           (context-store context))))))
+      (setf (context-session context)
+            (if resumed
+                (enchiridion.kernel:make-session :agent (context-agent context) :id resumed)
+                (enchiridion.kernel:make-session :agent (context-agent context)))))
     (setf (context-started-p context) t))
   context)
 

@@ -686,6 +686,24 @@ with :ID, :STARTED, :ENDED, and :TURNS."
                 LIMIT ?"
               (list limit)))
 
+(declaim (ftype (function (t) (or null string)) latest-operator-session-id))
+
+(defun latest-operator-session-id (store)
+  "Return the most recent private operator session ID in STORE, or NIL."
+  (when store
+    (let* ((row (first (query-rows
+                        store
+                        "SELECT session FROM episodes
+                          WHERE role IN ('user', 'assistant')
+                            AND channel IN ('cli', 'fluxer', 'discord')
+                            AND provenance IN ('owner', 'agent')
+                            AND session <> ''
+                          ORDER BY id DESC
+                          LIMIT 1")))
+           (id (and row (field row "session"))))
+      (when (and (stringp id) (plusp (length id)))
+        id))))
+
 (declaim (ftype (function (store t) integer) delete-session))
 
 (defun delete-session (store id)

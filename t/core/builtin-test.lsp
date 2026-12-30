@@ -593,3 +593,16 @@
         (ok (= 2 calls) "initial redirect plus final page, no re-fetch on page 2")
         (ok (search "[web fetch: https://example.com/final/page chars 0-7200" page1))
         (ok (search "[web fetch: https://example.com/final/page chars 7200-9000" page2))))))
+
+(deftest paperclip-write-keeps-readable-mode ()
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-pc-mode-~D/" (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname (enchiridion.compat:temp-directory)))))
+         (path (merge-pathnames "paperclips.jsonl" directory)))
+    (unwind-protect
+         (progn
+           (enchiridion.tools.builtin:create-paperclip
+            "harness" "mode check" "keep paperclips readable" :path path)
+           (ok (= #o644 (enchiridion.compat:file-mode path))))
+      (ignore-errors (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))

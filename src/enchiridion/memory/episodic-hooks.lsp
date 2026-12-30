@@ -19,17 +19,18 @@ Return the effective parameter plist."
   *memory-parameters*)
 
 (declaim (ftype (function (t &key (:session t) (:limit integer) (:chars integer)
-                                  (:with-time boolean) (:with-id boolean))
+                                  (:with-time boolean) (:with-id boolean)
+                                  (:with-channel boolean))
                            list)
                 conversation-window))
 
 (defun conversation-window (store &key (session "default")
                                         (limit *recent-turn-count*)
                                         (chars *recent-window-chars*)
-                                        (with-time nil) (with-id nil))
+                                        (with-time nil) (with-id nil) (with-channel nil))
   "Return recent user/assistant turns for SESSION, oldest first.
 Each is a (ROLE . TEXT) pair, or a (ROLE TEXT TS) list when WITH-TIME is set.
-WITH-ID appends the episode ID to timed entries.
+WITH-ID appends the episode ID; WITH-CHANNEL appends the channel name.
 Bounded by both LIMIT turns and CHARS total characters; excludes :sleep and memory rows."
   (unless session (return-from conversation-window nil))
   (let ((rows (enchiridion.memory.store:recent-turns
@@ -48,10 +49,13 @@ Bounded by both LIMIT turns and CHARS total characters; excludes :sleep and memo
               (progn (incf used (length body))
                      (incf taken)
                      (push (if with-time
-                               (let ((ts (enchiridion.memory.store:turn-row-ts row)))
-                                  (if with-id
-                                      (list role body ts (enchiridion.memory.store:turn-row-id row))
-                                      (list role body ts)))
+                               (let ((ts (enchiridion.memory.store:turn-row-ts row))
+                                     (id (enchiridion.memory.store:turn-row-id row))
+                                     (ch (enchiridion.memory.store:turn-row-channel row)))
+                                 (cond ((and with-id with-channel) (list role body ts id ch))
+                                       (with-id (list role body ts id))
+                                       (with-channel (list role body ts nil ch))
+                                       (t (list role body ts))))
                                (cons role body))
                            kept))))))
     ;; Rows arrive newest first; pushing yields oldest-first order.

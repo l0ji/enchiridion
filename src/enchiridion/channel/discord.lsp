@@ -80,7 +80,7 @@
 
 ;;;; Command registration and interaction webhooks.
 
-(declaim (ftype (function () vector) command-definitions)
+(declaim (ftype (function (&key (:integration-types t) (:contexts t)) vector) command-definitions)
          (ftype (function (t) (values string list boolean &rest t)) parse-command)
          (ftype (function (t) string) digest-prompt)
          (ftype (function (t t string list) string) run-admin-command)
@@ -144,6 +144,8 @@
       (setf (registration-state channel) :pending
             (registration-error channel) nil))
     (let ((delays *registration-retry-delays*)
+          (guild-done (null guild))
+          (dm-done nil)
           (done nil))
       (unwind-protect
            (loop
@@ -151,9 +153,16 @@
                (return nil))
              (handler-case
                  (progn
-                   (request :put (format nil "/applications/~A/guilds/~A/commands" application guild)
-                            :token (gateway::fluxer-channel-token channel)
-                            :data (command-definitions))
+                   (unless guild-done
+                     (request :put (format nil "/applications/~A/guilds/~A/commands" application guild)
+                              :token (gateway::fluxer-channel-token channel)
+                              :data (command-definitions))
+                     (setf guild-done t))
+                   (unless dm-done
+                     (request :put (format nil "/applications/~A/commands" application)
+                              :token (gateway::fluxer-channel-token channel)
+                              :data (command-definitions :integration-types #(0) :contexts #(1)))
+                     (setf dm-done t))
                    (bordeaux-threads:with-lock-held ((gateway::fluxer-channel-pending-lock channel))
                      (setf (registered channel) key
                            (registration-state channel) :ok
@@ -285,7 +294,7 @@
                       (requests channel)))))))
 
 (defstruct interaction
-  id token application author name arguments private-p replied-p
+  id token application author name arguments private-p dm-p replied-p
   (received-at (gateway::real-seconds))
   deadline)
 
@@ -398,7 +407,8 @@
          ;; Only an actual DM may set the proactive target; carry audience separately
          (message (channel:normalize :channel :discord :id (interaction-id interaction)
                                      :author (interaction-author interaction)
-                                     :private-p (not (null (interaction-private-p interaction)))
+                                     :private-p (not (null (or (interaction-private-p interaction)
+                                                               (interaction-dm-p interaction))))
                                      :text (interaction-prompt channel interaction)))
          (result (handler-case (funcall (gateway::fluxer-channel-turn channel) message)
                    (error () nil))))
@@ -467,18 +477,30 @@
           (gateway::note "Discord /~A failed (~A)." name (type-of condition))
           "I couldn't finish that command.")))))
 
+(defun interaction-user (data)
+  "Return the invoking user plist from a guild (:member :user) or DM (:user) interaction."
+  (or (getf (getf data :member) :user)
+      (getf data :user)))
+
 (defun build-interaction-from-data (data)
-  (let ((user (getf (getf data :member) :user)))
+  (let ((user (interaction-user data)))
     (make-interaction :id (getf data :id)
                       :token (getf data :token)
                       :application (getf data :application_id)
-                      :author (getf user :id))))
+                      :author (getf user :id)
+                      :dm-p (null (getf data :guild_id)))))
 
 (defun authorized-interaction-p (channel data)
-  (let ((user (getf (getf data :member) :user)))
+  (let* ((user (interaction-user data))
+         (guild (getf data :guild_id))
+         (dm-channel (getf data :channel))
+         (location-ok (if guild
+                          (and (guild-id channel) (equal (guild-id channel) guild))
+                          (or (null dm-channel) (eql 1 (getf dm-channel :type 1))))))
     (and (eql 1 (getf (getf data :data) :type 1))
-         (guild-id channel) (equal (guild-id channel) (getf data :guild_id))
+         location-ok
          (application channel) (equal (application channel) (getf data :application_id))
+         user
          (not (getf user :bot))
          (operator-p channel (getf user :id)))))
 
@@ -526,7 +548,7 @@
 (defun schedule-registration (channel)
   (let ((app (application channel))
         (guild (guild-id channel)))
-    (when (and app guild)
+    (when app
       (bordeaux-threads:with-lock-held ((gateway::fluxer-channel-pending-lock channel))
         (unless (or (gateway::fluxer-channel-stopping-p channel)
                     (eq (registration-state channel) :ok)

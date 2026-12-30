@@ -57,10 +57,20 @@
       (ok (equal "https://discord.com/api/v10/gateway/bot" (getf (pop calls) :url)))
       (dc::register-commands channel "789" "456")
       (dc::register-commands channel "789" "456")
-      (ok (= 1 (length calls)))
-      (ok (eq :put (getf (first calls) :method)))
-      (ok (search "/applications/789/guilds/456/commands" (getf (first calls) :url)))
-      (ok (find "ask" (body (first calls)) :key (lambda (row) (getf row :name)) :test #'equal)))
+      (ok (= 2 (length calls)))
+      (let ((guild-call (find "/applications/789/guilds/456/commands" calls
+                              :key (lambda (c) (getf c :url)) :test #'search))
+            (dm-call (find "/applications/789/commands" calls
+                           :key (lambda (c) (getf c :url)) :test #'search)))
+        (ok (and guild-call (eq :put (getf guild-call :method))))
+        (ok (and dm-call (eq :put (getf dm-call :method))))
+        (let ((guild-ask (find "ask" (body guild-call) :key (lambda (row) (getf row :name)) :test #'equal))
+              (dm-ask (find "ask" (body dm-call) :key (lambda (row) (getf row :name)) :test #'equal)))
+          (ok guild-ask)
+          (ng (getf guild-ask :contexts))
+          (ok dm-ask)
+          (ok (equal '(0) (getf dm-ask :integration_types)))
+          (ok (equal '(1) (getf dm-ask :contexts))))))
     (setf (gateway::fluxer-channel-session-id channel) "s"
           (gateway::fluxer-channel-session-ended channel) (get-universal-time)
           (dc::resume-url channel) "wss://resume.discord.gg?v=10&encoding=json")
@@ -465,3 +475,44 @@
                        (search "paused" (or (getf (body call) :content) ""))))
                 calls))
       (channel:channel-stop channel))))
+
+(deftest dm-slash-commands-register-authorize-and-run-privately ()
+  (let* ((seen-private :unset)
+         (channel (fixture (lambda (message)
+                                   (setf seen-private (channel:msg-private-p message))
+                                   '(:ok-p t :reply "Private DM reply.")))))
+    (with-requests (calls)
+      ;; DM-only registration (nil guild) still registers global BOT_DM commands.
+      (let ((dm-only (dc:make-discord-channel
+                      :config '(:channels (:discord (:allowed-users ("123")) (:token-env "T"))))))
+        (setf (gateway::fluxer-channel-token dm-only) "tok"
+              (dc::application dm-only) "789")
+        (ok (dc::register-commands dm-only "789" nil))
+        (ok (= 1 (length calls)))
+        (ok (search "/applications/789/commands" (getf (first calls) :url))))
+      ;; Operator DM interaction (no guild_id, top-level :user, DM channel type 1).
+      (let ((dm-ask (list :type 2 :id "901" :token "dm-tok" :application_id "789"
+                          :channel '(:id "dm-ch" :type 1)
+                          :user '(:id "123")
+                          :data (list :name "ask" :type 1
+                                      :options (list (list :name "prompt" :value "hi from dm")))))
+            (non-op-dm (list :type 2 :id "902" :token "dm-tok2" :application_id "789"
+                             :channel '(:id "dm-ch2" :type 1)
+                             :user '(:id "999")
+                             :data '(:name "health" :type 1)))
+            (group-dm (list :type 2 :id "903" :token "dm-tok3" :application_id "789"
+                            :channel '(:id "gdm-ch" :type 3)
+                            :user '(:id "123")
+                            :data '(:name "health" :type 1))))
+        (ok (dc::authorized-interaction-p channel dm-ask))
+        (ng (dc::authorized-interaction-p channel non-op-dm))
+        (ng (dc::authorized-interaction-p channel group-dm))
+        (setf calls nil)
+        (dc::handle-interaction channel dm-ask)
+        (gateway::process-inbound channel (gateway::claim-inkbound channel))
+        (let ((ack (find "/interactions/901/dm-tok/callback" calls
+                         :key (lambda (c) (getf c :url)) :test #'search)))
+          (ok ack)
+          ;; Persistent DM reply (not ephemeral flag 64), but private prompt visibility.
+          (ng (getf (getf (body ack) :data) :flags))
+          (ok (eq t seen-private)))))))

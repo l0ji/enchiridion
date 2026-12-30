@@ -298,21 +298,30 @@
               (coerce (mapcar #'option-definition options) 'vector))))
     table))
 
-(defun command-definition (spec)
+(defun command-definition (spec &key integration-types contexts)
   "Return SPEC as a Discord application command hash table."
   (let ((table (make-hash-table :test #'equal)))
     (setf (gethash "name" table) (getf spec :name)
           (gethash "description" table) (getf spec :description)
           (gethash "type" table) 1)
+    (when integration-types
+      (setf (gethash "integration_types" table) integration-types))
+    (when contexts
+      (setf (gethash "contexts" table) contexts))
     (let ((options (getf spec :options)))
       (when options
         (setf (gethash "options" table)
               (coerce (mapcar #'option-definition options) 'vector))))
     table))
 
-(defun command-definitions ()
+(defun command-definitions (&key integration-types contexts)
   "Return the Discord application command definitions as a vector of hash tables."
-  (coerce (mapcar #'command-definition +commands+) 'vector))
+  (coerce (mapcar (lambda (spec)
+                    (command-definition spec
+                                        :integration-types integration-types
+                                        :contexts contexts))
+                  +commands+)
+          'vector))
 
 ;;;; Interaction parsing.
 

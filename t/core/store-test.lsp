@@ -1024,3 +1024,25 @@ itself is what proves the trigger ran."
            (enchiridion.memory:write-state directory (enchiridion.memory:default-state))
            (ok (= #o600 (enchiridion.compat:file-mode state))))
       (ignore-errors (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))
+
+(deftest latest-operator-session-id-skips-sleep-and-external-turns ()
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (merge-pathnames
+                      (format nil "enchiridion-latest-sess-~D/" (random most-positive-fixnum))
+                      (uiop:ensure-directory-pathname *default-pathname-defaults*))))
+         (db (merge-pathnames "memory.db" directory)))
+    (unwind-protect
+         (let ((store (enchiridion.memory.store:open-store :path db)))
+           (unwind-protect
+                (progn
+                  (ng (enchiridion.memory.store:latest-operator-session-id store))
+                  (enchiridion.memory.store:record-turn store :session "sess-op" :role "user" :body "hi"
+                                                        :channel :discord :private-p t)
+                  (enchiridion.memory.store:record-turn store :session "sess-sleep" :role "user" :body "tick"
+                                                        :channel :sleep :private-p nil)
+                  (enchiridion.memory.store:record-turn store :session "sess-http" :role "user" :body "hook"
+                                                        :channel :http :private-p nil)
+                  (ok (equal "sess-op"
+                             (enchiridion.memory.store:latest-operator-session-id store))))
+             (enchiridion.memory.store:close-store store)))
+      (ignore-errors (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))))

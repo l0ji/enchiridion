@@ -369,3 +369,57 @@
                       (enchiridion.errors:http-deadline-exceeded (c) c))))
         (ok caught)
         (ok (enchiridion.llm::acp-prompt-run-cancelled-p run))))))
+
+(deftest acp-disambiguated-bridge-tools-and-burst-media ()
+  (testing "acp-permission-allowed-p accepts disambiguated enchiridion-bridge tool names and rejects native tools"
+    (let* ((conn (enchiridion.llm:acp-backend))
+           (allowed (enchiridion.llm::acp-connection-session-allowed-tools conn)))
+      (setf (gethash "enchiridion_paperclip" allowed) t
+            (gethash "mcp_enchiridion-bridge_enchiridion_paperclip" allowed) t)
+      (flet ((req (name)
+               (let ((p (make-hash-table :test #'equal))
+                     (tc (make-hash-table :test #'equal)))
+                 (setf (gethash "name" tc) name
+                       (gethash "toolCall" p) tc)
+                 p)))
+        (ok (enchiridion.llm::acp-permission-allowed-p
+             conn (req "mcp_enchiridion-bridge_enchiridion_paperclip")))
+        (ok (enchiridion.llm::acp-permission-allowed-p
+             conn (req "mcp_enchiridion-bridge_5b7ebfb7_enchiridion_paperclip")))
+        (ng (enchiridion.llm::acp-permission-allowed-p
+             conn (req "mcp_enchiridion-bridge_5b7ebfb7_run_command")))
+        (ng (enchiridion.llm::acp-permission-allowed-p
+             conn (req "run_command"))))))
+  (testing "denied permission requests are recorded on the active run"
+    (let* ((conn (enchiridion.llm:acp-backend))
+           (run (enchiridion.llm::make-acp-prompt-run :rpc-id 1 :session-id "s1"))
+           (msg (make-hash-table :test #'equal))
+           (params (make-hash-table :test #'equal))
+           (tc (make-hash-table :test #'equal))
+           (opt (make-hash-table :test #'equal)))
+      (setf (enchiridion.llm::acp-connection-active-run conn) run
+            (gethash "name" tc) "run_command"
+            (gethash "title" tc) "sqlite3 memory.db"
+            (gethash "kind" opt) "reject_once"
+            (gethash "optionId" opt) "reject"
+            (gethash "toolCall" params) tc
+            (gethash "options" params) (vector opt)
+            (gethash "id" msg) 9
+            (gethash "method" msg) "session/request_permission"
+            (gethash "params" msg) params)
+      (ignore-errors (enchiridion.llm::acp-handle-incoming-request conn msg))
+      (ok (member "run_command" (enchiridion.llm::acp-prompt-run-denied-permissions run)
+                  :test #'string=))))
+  (testing "build-acp-prompt-blocks includes image parts from earlier messages in a trailing user burst"
+    (let* ((conn (enchiridion.llm:acp-backend))
+           (img (make-instance 'enchiridion.media::part
+                               :kind :image :mime "image/png" :name "shot.png"
+                               :bytes (make-array 4 :element-type '(unsigned-byte 8)
+                                                    :initial-contents '(137 80 78 71))))
+           (msgs (list (enchiridion.llm:assistant-message "earlier")
+                       (enchiridion.llm:user-message "look at this" :parts (list img))
+                       (enchiridion.llm:user-message "follow-up line"))))
+      (setf (enchiridion.llm::acp-connection-supports-image-p conn) t)
+      (let ((blocks (enchiridion.llm::build-acp-prompt-blocks conn msgs nil)))
+        (ok (= 2 (length blocks)))
+        (ok (string= "image" (gethash "type" (aref blocks 1))))))))

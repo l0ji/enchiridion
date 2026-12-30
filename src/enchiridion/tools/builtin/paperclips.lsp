@@ -127,6 +127,7 @@
                               #o600)))
       (unwind-protect
            (progn
+             (preserve-owner-if-root fd lock)
              (loop until (zerop (paperclip-flock fd 2))
                    unless (= (sb-alien:get-errno) sb-posix:eintr)
                      do (error "Could not lock ~A (errno ~D)." lock (sb-alien:get-errno)))
@@ -141,7 +142,8 @@
    path (lambda (stream)
           (dolist (entry entries)
             (write-string (com.inuoe.jzon:stringify (paperclip-to-hash entry)) stream)
-            (terpri stream)))))
+            (terpri stream)))
+   :mode #o644))
 
 (declaim (ftype (function (&key (:status t) (:path t)) list) list-paperclips))
 

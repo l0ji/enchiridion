@@ -399,7 +399,7 @@ before text reaches models, transcripts, or channels."))
    ;; Store path resolution and lifecycle.
    #:*store-path* #:default-store-path #:store-file-p
    #:open-store #:close-store #:store-path
-   #:record-turn #:turn-row #:session-count #:recent-sessions #:delete-session
+   #:record-turn #:turn-row #:session-count #:recent-sessions #:latest-operator-session-id #:delete-session
    ;; Turn row accessors.
    #:turn-row-id #:turn-row-session #:turn-row-role #:turn-row-body
    #:turn-row-model #:turn-row-channel #:turn-row-ts
